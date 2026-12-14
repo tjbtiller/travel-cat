@@ -1,0 +1,302 @@
+#!/usr/bin/env bash
+# simulate-firstboot.sh — run a built image's own first-boot code on the build host.
+#
+# The image's squashfs is extracted into a bubblewrap sandbox and its MIPS binaries
+# run under qemu-user: board_detect + config_generate (preinit), `wifi config` with a
+# canned radio inventory, the ieee80211 hotplug chain, uci_apply_defaults lifted
+# verbatim from the image's /etc/init.d/boot, and tc-api as a CGI. Every run starts
+# from the pristine ROM rootfs, which is exactly the state after a factory reset.
+# What this cannot prove (real radios, netifd, LEDs, buttons) is listed in
+# docs/IMAGE-MANIFEST.md. No hardware, no root; secrets are compared, never printed.
+#
+# Usage:
+#   tools/simulate-firstboot.sh boot <image.bin> [identity.tar.gz]   first boot of that image
+#   tools/simulate-firstboot.sh validate <image.bin>...              official 25.12.6 sysupgrade validator
+#   tools/simulate-firstboot.sh http <image.bin>                     boot, then serve it with its own uhttpd
+#   tools/simulate-firstboot.sh all                                  everything, on images/ as built
+# Needs: bwrap qemu-mipsel-static unsquashfs curl jq unshare.
+#
+# Guest processes are spawned through binfmt_misc, registered inside a private user
+# + mount namespace (kernel >= 6.7), so every MIPS ELF the scripts exec runs under
+# qemu with no root and nothing visible outside this shell.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+PROFILE=cudy_tr1200-v1
+WORK=$PWD/build/sim
+REF=images/upstream/openwrt-25.12.6-ramips-mt76x8-$PROFILE-squashfs-sysupgrade.bin
+QEMU=$(command -v qemu-mipsel-static) || { echo "need qemu-mipsel-static (qemu-user-static)" >&2; exit 1; }
+for t in bwrap unsquashfs curl jq unshare; do command -v "$t" >/dev/null || { echo "need $t" >&2; exit 1; }; done
+
+if [ -z "${TRAVELCAT_SIM_BINFMT:-}" ]; then
+  exec unshare --user --map-root-user --mount --propagation private env TRAVELCAT_SIM_BINFMT=1 "$0" "$@"
+fi
+BINFMT=$(mktemp -d)
+trap 'umount "$BINFMT" 2>/dev/null; rmdir "$BINFMT" 2>/dev/null' EXIT
+mount -t binfmt_misc binfmt_misc "$BINFMT" || { echo "cannot mount binfmt_misc in a user namespace (needs kernel >= 6.7)" >&2; exit 1; }
+# MIPS32 little-endian ELF: match e_ident[0..6] plus e_type/e_machine; bytes 7, 8 and the
+# padding are don't-care (OpenWrt's ELF headers carry an ABI version byte there).
+printf '%s\n' ":qemu-mipsel:M::\x7f\x45\x4c\x46\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x08\x00:\xff\xff\xff\xff\xff\xff\xff\x00\x00\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:$(realpath "$QEMU"):OCF" > "$BINFMT/register"
+
+sqfs_offset() {  # first "hsqs" in the image that is a valid squashfs superblock
+  local off
+  while read -r off; do
+    unsquashfs -s -o "$off" "$1" >/dev/null 2>&1 && { echo "$off"; return 0; }
+  done < <(grep -abo 'hsqs' "$1" | cut -d: -f1)
+  echo "no squashfs in $1" >&2; return 1
+}
+
+extract_rootfs() {  # <image> <dest>
+  rm -rf "$2"; mkdir -p "$2"
+  # creating device nodes is the only thing that fails for a non-root unsquashfs
+  unsquashfs -q -no-xattrs -d "$2" -o "$(sqfs_offset "$1")" "$1" >/dev/null 2>&1 || true
+  [ -x "$2/bin/busybox" ] || { echo "extract failed: $1" >&2; exit 1; }
+}
+
+prepare_inputs() {
+  mkdir -p "$WORK/fake-sys/class/ieee80211/phy0" "$WORK/fake-sys/class/ieee80211/phy1"
+  printf '%s\n' 00:11:22:33:44:55 > "$WORK/fake-sys/class/ieee80211/phy0/macaddress"
+  printf '%s\n' 00:11:22:33:44:56 > "$WORK/fake-sys/class/ieee80211/phy1/macaddress"
+  # what wifi-detect.uc writes for the two TR1200 radios. Paths are illustrative;
+  # only real hardware can produce this file, which is why it is canned here.
+  cat > "$WORK/radios.json" <<'EOF'
+{ "phy0": { "path": "platform/10300000.wmac",
+            "info": { "antenna_rx": 3, "antenna_tx": 3, "radios": [],
+                      "bands": { "2G": { "ht": true, "max_width": 40, "default_channel": 1 } } } },
+  "phy1": { "path": "1e140000.pcie/pci0000:00/0000:00:00.0/0000:01:00.0",
+            "info": { "antenna_rx": 15, "antenna_tx": 15, "radios": [],
+                      "bands": { "5G": { "ht": true, "vht": true, "max_width": 80, "default_channel": 36 } } } } }
+EOF
+}
+
+sandbox() {  # sandbox <root> <guest-script> [bwrap options...]  — image binaries under qemu
+  local root=$1 script=$2; shift 2
+  bwrap --die-with-parent --new-session \
+    --bind "$root" / --proc /proc --dev /dev --tmpfs /tmp \
+    --setenv PATH /usr/sbin:/usr/bin:/sbin:/bin \
+    --ro-bind "$QEMU" /qemu --ro-bind "$script" /guest.sh --ro-bind "$WORK/fake-sys" /sys \
+    --chdir / "$@" \
+    /qemu -L / /bin/busybox sh /guest.sh
+}
+run_guest() {  # run_guest <root> <guest-script> [args...]  — isolated, no network
+  sandbox "$@" --unshare-all --ro-bind "$WORK/radios.json" /inputs-radios.json --ro-bind "$PWD/images" /images
+}
+
+guest_lib() {  # shared guest-side helpers, prepended to every guest script
+  cat <<'EOF'
+PASS=0; FAIL=0
+ck() {  # ck <label> <got> <want> [secret]
+  if [ "$2" = "$3" ]; then PASS=$((PASS+1)); echo "  PASS $1"
+  else
+    FAIL=$((FAIL+1))
+    if [ "$4" = secret ]; then echo "  FAIL $1 (value hidden)"
+    else echo "  FAIL $1: got '$2' want '$3'"; fi
+  fi
+}
+newroot() {  # what procd/preinit hand the boot scripts
+  umask 022
+  mkdir -p /tmp/sysinfo /tmp/.uci /var/run /var/lock /var/log /var/tmp /tmp/resolv.conf.d
+  chmod 0700 /tmp/.uci; touch /var/log/wtmp /var/log/lastlog
+  echo cudy,tr1200-v1 > /tmp/sysinfo/board_name
+  echo "Cudy TR1200 v1" > /tmp/sysinfo/model
+}
+EOF
+}
+
+guest_boot() {  # first boot; $1 = identity tar to unpack first (stage2 of `sysupgrade -f`), or empty
+  guest_lib
+  echo "IDENTITY='$1'"
+  cat <<'EOF'
+newroot
+[ -s /etc/travelcat/unit.conf ] && ROM_ID=yes || ROM_ID=no
+[ -n "$IDENTITY" ] && tar -C / -xzf "$IDENTITY"
+if [ -s /etc/travelcat/unit.conf ]; then MODE=identity; . /etc/travelcat/unit.conf; else MODE=generic; fi
+if [ "$ROM_ID" = yes ]; then EXP=rom; elif [ -n "$IDENTITY" ]; then EXP=overlay; else EXP=none; fi
+case $EXP in rom|overlay) EXP_WANT=identity;; *) EXP_WANT=generic;; esac
+ck "identity source ($EXP) decides the mode" "$MODE" "$EXP_WANT"
+if [ "$MODE" = identity ]; then EXP_SSID=$TC_SSID; EXP_ENC=sae-mixed; EXP_STATE=enabled; EXP_HOST=$TC_HOSTNAME; EXP_LAN=192.168.77.1/24
+else EXP_SSID=OpenWrt; EXP_ENC=none; EXP_STATE=disabled; EXP_HOST=OpenWrt; EXP_LAN=192.168.1.1/24; fi
+
+echo "[1/5] preinit: board_detect + config_generate (image's own scripts)"
+/bin/board_detect /tmp/board.json >/dev/null && mv /tmp/board.json /etc/board.json
+/bin/config_generate >/dev/null
+if [ "$MODE" = identity ]; then
+  ck "board.json system.hostname"       "$(jq -r .system.hostname /etc/board.json)" "$TC_HOSTNAME"
+  ck "board.json network.lan.ipaddr"    "$(jq -r .network.lan.ipaddr /etc/board.json)" 192.168.77.1
+  ck "board.json wlan.defaults.ssid"    "$(jq -r .wlan.defaults.ssids.all.ssid /etc/board.json)" "$TC_SSID"
+  ck "board.json wlan.defaults.key"     "$(jq -r .wlan.defaults.ssids.all.key /etc/board.json)" "$TC_PSK" secret
+  ck "board.json wlan.defaults.enc"     "$(jq -r .wlan.defaults.ssids.all.encryption /etc/board.json)" sae-mixed
+  ck "board.json wlan.defaults.country" "$(jq -r .wlan.defaults.country /etc/board.json)" US
+else
+  # stock board.json has no hostname (config_generate falls back to "OpenWrt")
+  ck "board.json untouched by 90-travelcat-identity" \
+     "$(jq -c '{sys:.system.hostname,lan:.network.lan.ipaddr,wlan:(.wlan.defaults//null)}' /etc/board.json)" \
+     '{"sys":null,"lan":null,"wlan":null}'
+fi
+ck "no credentials baked (root password is a bench step)" "$(jq 'has("credentials")' /etc/board.json)" false
+ck "system hostname" "$(uci -q get system.@system[0].hostname)" "$EXP_HOST"
+ck "lan proto"       "$(uci -q get network.lan.proto)" static
+ck "lan ipaddr CIDR" "$(uci -q get network.lan.ipaddr)" "$EXP_LAN"
+
+echo "[2/5] wifi config: real wifi-detect.uc + real mac80211.uc, canned radio inventory"
+ucode /usr/share/hostap/wifi-detect.uc
+ck "wlan.defaults survive wifi-detect cleanup" "$(jq '(.wlan.defaults.ssids.all.ssid // null) != null' /etc/board.json)" \
+   "$([ "$MODE" = identity ] && echo true || echo false)"
+[ -f /etc/config/wireless ] || touch /etc/config/wireless
+jq '.wlan += input' /etc/board.json /inputs-radios.json > /etc/board.json.new && mv /etc/board.json.new /etc/board.json
+ucode /lib/wifi/mac80211.uc | uci -q batch
+ck "two radios generated" "$(uci show wireless | grep -c '=wifi-device')" 2
+for r in radio0 radio1; do
+  ck "$r AP ssid"       "$(uci -q get wireless.default_$r.ssid)" "$EXP_SSID"
+  ck "$r AP encryption" "$(uci -q get wireless.default_$r.encryption)" "$EXP_ENC"
+  ck "$r AP key"        "$(uci -q get wireless.default_$r.key)" "$([ "$MODE" = identity ] && echo "$TC_PSK" || echo '')" secret
+  ck "$r AP state"      "$([ "$(uci -q get wireless.default_$r.disabled)" = 1 ] && echo disabled || echo enabled)" "$EXP_STATE"
+  ck "$r country"       "$(uci -q get wireless.$r.country)" "$([ "$MODE" = identity ] && echo US || echo '')"
+done
+
+echo "[3/5] ieee80211 hotplug chain via the image's hotplug-call (stock scripts, then ours)"
+for phy in phy0 phy1; do
+  ACTION=add DEVPATH=/devices/virtual/ieee80211/$phy HOTPLUG_TYPE=ieee80211 /sbin/hotplug-call ieee80211 2>/dev/null
+done
+ck "ieee80211w=1 on both APs" "$(uci -q get wireless.default_radio0.ieee80211w)/$(uci -q get wireless.default_radio1.ieee80211w)" \
+   "$([ "$MODE" = identity ] && echo 1/1 || echo /)"
+ck "AP identity intact after hotplug" "$(uci -q get wireless.default_radio1.ssid)" "$EXP_SSID"
+
+echo "[4/5] uci_apply_defaults, lifted verbatim from the image's /etc/init.d/boot"
+eval "$(sed -n '/^uci_apply_defaults() {/,/^}/p' /etc/init.d/boot)"
+uci_apply_defaults >/dev/null 2>/tmp/uad.err; cd /
+if [ "$MODE" = identity ]; then
+  ck "travel.cat A record"   "$(uci -q get dhcp.@dnsmasq[0].address)" /travel.cat/192.168.77.1
+  ck "DHCPv4 server on lan"  "$(uci -q get dhcp.lan.dhcpv4)" server
+  ck "uhttpd http only"      "$(uci -q get uhttpd.main.listen_http)|$(uci -q get uhttpd.main.listen_https)" "0.0.0.0:80|"
+  ck "dropbear bound to lan" "$(uci -q get dropbear.@dropbear[0].Interface)" lan
+else
+  ck "generic: no travel.cat"   "$(uci -q get dhcp.@dnsmasq[0].address)" ""
+  ck "generic: dropbear unbound" "$(uci -q get dropbear.@dropbear[0].Interface)" ""
+fi
+ck "60-travelcat-identity consumed" "$([ -e /etc/uci-defaults/60-travelcat-identity ] && echo present || echo removed)" removed
+ck "/luci/ target exists" "$([ -e /www/luci ] && echo yes || echo no)" yes
+ck "sysupgrade keep list carries /etc/travelcat" "$(cat /lib/upgrade/keep.d/travelcat 2>/dev/null)" /etc/travelcat
+
+echo "[5/5] tc-api as CGI"
+state() { REQUEST_METHOD=GET QUERY_STRING=op=state /www/cgi-bin/tc-api 2>/dev/null | tail -n 1; }
+s=$(state)
+ck "state is JSON"          "$(echo "$s" | jq -r 'type' 2>/dev/null)" object
+ck "walkthrough_done=false" "$(echo "$s" | jq -r .walkthrough_done)" false
+if [ "$MODE" = identity ]; then
+  ck "state cat name"  "$(echo "$s" | jq -r .cat)" "$TC_CAT_NAME"
+  ck "state hostname"  "$(echo "$s" | jq -r .hostname)" "$TC_HOSTNAME"
+fi
+ck "state dns/tier defaults" "$(echo "$s" | jq -r '"\(.dns_profile)/\(.tier)"')" adguard/simple
+r=$(REQUEST_METHOD=POST QUERY_STRING=op=walkthrough.done /www/cgi-bin/tc-api 2>/dev/null | tail -n 1)
+ck "POST walkthrough.done ok" "$r" '{"ok":true}'
+ck "walkthrough_done in uci"  "$(uci -q get travelcat.config.walkthrough_done)" 1
+ck "no tmpfs walkthrough flag" "$([ -e /var/run/travelcat/walkthrough.done ] && echo yes || echo no)" no
+
+echo "evidence (uci, keys stripped):"
+for p in wireless system network dhcp uhttpd dropbear travelcat; do uci show "$p" 2>/dev/null; done \
+  | grep -v -e '\.key=' -e 'dhcpv6\|ra_\|\.ra=' -e '=dhcp$\|dhcp\.[a-z0-9]*=dhcp\|\.interface=\|\.start=\|\.limit=\|\.leasetime=\|\.domain=\|odhcpd\|rpcd\|\.log_' \
+  | sed 's/^/    /'
+[ "$FAIL" -eq 0 ] || { echo "uci_apply_defaults stderr (tail):"; tail -n 15 /tmp/uad.err | sed 's/^/    /'; }
+echo "RESULT $MODE ($EXP): pass=$PASS fail=$FAIL"
+[ "$FAIL" -eq 0 ]
+EOF
+}
+
+guest_reboot() {  # second boot of an already-booted root: fresh tmpfs, state must persist
+  guest_lib
+  cat <<'EOF'
+newroot
+s=$(REQUEST_METHOD=GET QUERY_STRING=op=state /www/cgi-bin/tc-api 2>/dev/null | tail -n 1)
+ck "walkthrough_done survives reboot (fresh tmpfs)" "$(echo "$s" | jq -r .walkthrough_done)" true
+ck "flag lives in /etc/config (flash), not tmpfs" "$(grep -c "walkthrough_done '1'" /etc/config/travelcat)" 1
+eval "$(sed -n '/^uci_apply_defaults() {/,/^}/p' /etc/init.d/boot)"
+uci_apply_defaults 2>/dev/null; cd /
+ck "second uci_apply_defaults finds nothing of ours" "$([ -e /etc/uci-defaults/60-travelcat-identity ] && echo present || echo removed)" removed
+s=$(REQUEST_METHOD=GET QUERY_STRING=op=state /www/cgi-bin/tc-api 2>/dev/null | tail -n 1)
+ck "walkthrough_done still true" "$(echo "$s" | jq -r .walkthrough_done)" true
+echo "RESULT reboot: pass=$PASS fail=$FAIL"
+[ "$FAIL" -eq 0 ]
+EOF
+}
+
+do_boot() {  # <label> <image> [identity tar, sandbox path]
+  echo "== first boot: $1"
+  extract_rootfs "$2" "$WORK/$1/root"
+  guest_boot "${3:-}" > "$WORK/guest-boot.sh"
+  run_guest "$WORK/$1/root" "$WORK/guest-boot.sh"
+}
+
+do_validate() {  # <image>... — inside the OFFICIAL 25.12.6 rootfs: its validator is what hop 3 runs
+  local root="$WORK/official/root" binds=() names="" img
+  echo "== sysupgrade validator (official 25.12.6 rootfs, board cudy,tr1200-v1)"
+  extract_rootfs "$REF" "$root"
+  for img in "$@"; do binds+=(--ro-bind "$PWD/$img" "/images/$(basename "$img")"); names="$names /images/$(basename "$img")"; done
+  {
+    guest_lib; echo "newroot"; echo "for img in$names; do"
+    cat <<'EOF'
+  /usr/libexec/validate_firmware_image "$img" > /tmp/valid.json 2>/tmp/err
+  ck "$(basename "$img"): valid/forceable" \
+     "$(jsonfilter -i /tmp/valid.json -e '@.valid')/$(jsonfilter -i /tmp/valid.json -e '@.forceable')" true/true
+  echo "        $(tr '\n' ';' </tmp/err | cut -c1-200)"
+done
+echo "RESULT validate: pass=$PASS fail=$FAIL"
+[ "$FAIL" -eq 0 ]
+EOF
+  } > "$WORK/guest-validate.sh"
+  sandbox "$root" "$WORK/guest-validate.sh" --unshare-all --dir /images "${binds[@]}"
+}
+
+do_http() {  # <image> — boot it, then serve with the image's own uhttpd; curl from the host
+  local root="$WORK/http/root" port pid code bad=0 i
+  echo "== http: the booted image served by its own uhttpd, fetched as travel.cat"
+  extract_rootfs "$1" "$root"
+  guest_boot "" > "$WORK/guest-boot.sh"
+  run_guest "$root" "$WORK/guest-boot.sh" | tail -n 1
+  while :; do port=$(( 20000 + RANDOM % 40000 )); (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null || break; done
+  echo "exec /usr/sbin/uhttpd -f -h /www -r travel.cat -x /cgi-bin -p 127.0.0.1:$port" > "$WORK/guest-http.sh"
+  sandbox "$root" "$WORK/guest-http.sh" --unshare-user --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try \
+    > "$WORK/http.log" 2>&1 &
+  pid=$!
+  trap 'kill $pid 2>/dev/null || true' EXIT
+  local res=(--resolve "travel.cat:$port:127.0.0.1" -s)
+  for ((i = 0; i < 150; i++)); do curl "${res[@]}" -o /dev/null "http://travel.cat:$port/" && break; sleep 0.2; done
+  get() { curl "${res[@]}" -o "$WORK/body" -w '%{http_code}' "http://travel.cat:$port$1"; }
+  ok() { if [ "$2" = "$3" ]; then echo "  PASS $1 -> $2"; else echo "  FAIL $1 -> $2 (want $3)"; bad=$((bad+1)); fi; }
+  code=$(get /);                              ok "/ (redirect)" "$code" 200;  echo "      points at /travelcat/: $(grep -c '/travelcat/' "$WORK/body")"
+  code=$(get /travelcat/);                    ok "/travelcat/ (PWA index)" "$code" 200; echo "      $(stat -c %s "$WORK/body") bytes, apple-mobile-web-app-title present: $(grep -c apple-mobile-web-app-title "$WORK/body")"
+  code=$(get /travelcat/js/app.js);           ok "/travelcat/js/app.js" "$code" 200
+  code=$(get /travelcat/icons/icon-192.png);  ok "/travelcat/icons/icon-192.png" "$code" 200
+  code=$(get '/cgi-bin/tc-api?op=state');     ok "/cgi-bin/tc-api?op=state" "$code" 200; echo "      $(jq -c '{walkthrough_done,cat}' "$WORK/body" 2>/dev/null || echo 'not JSON')"
+  code=$(get /luci/);                         ok "/luci/ reaches LuCI (not 404)" "$([ "$code" = 404 ] && echo 404 || echo served)" served; echo "      status $code"
+  kill $pid 2>/dev/null || true; wait $pid 2>/dev/null || true; trap - EXIT
+  echo "RESULT http: $( [ "$bad" -eq 0 ] && echo all-served || echo "$bad failed")"
+  [ "$bad" -eq 0 ]
+}
+
+A=images/travelcat-25.12.6-unit-A-sysupgrade.bin
+B=images/travelcat-25.12.6-unit-B-sysupgrade.bin
+G=images/travelcat-25.12.6-unit-generic-sysupgrade.bin
+BAD=0
+case "${1:-all}" in
+  boot)    [ $# -ge 2 ] || { echo "usage: $0 boot <image> [identity.tar.gz]" >&2; exit 2; }
+           mkdir -p "$WORK"; prepare_inputs; do_boot "$(basename "$2" .bin)" "$2" "${3:-}" ;;
+  validate) [ $# -ge 2 ] || { echo "usage: $0 validate <image>..." >&2; exit 2; }
+           mkdir -p "$WORK"; do_validate "${@:2}" ;;
+  http)    mkdir -p "$WORK"; prepare_inputs; do_http "${2:-$A}" ;;
+  all)
+    mkdir -p "$WORK"; prepare_inputs
+    do_boot unit-A "$A" || BAD=$((BAD+1))
+    do_boot unit-B "$B" || BAD=$((BAD+1))
+    do_boot generic "$G" || BAD=$((BAD+1))
+    do_boot generic-plus-identity-A "$G" /images/travelcat-identity-A.tar.gz || BAD=$((BAD+1))
+    echo "== reboot: unit-A"
+    guest_reboot > "$WORK/guest-reboot.sh"
+    run_guest "$WORK/unit-A/root" "$WORK/guest-reboot.sh" || BAD=$((BAD+1))
+    do_validate "$A" "$B" "$G" "$REF" || BAD=$((BAD+1))
+    do_http "$A" || BAD=$((BAD+1))
+    echo "== simulation: $([ "$BAD" -eq 0 ] && echo GREEN || echo "$BAD step(s) FAILED")"
+    [ "$BAD" -eq 0 ]
+    ;;
+  *) echo "usage: $0 [boot <image> [identity.tar.gz] | validate <image>... | http <image> | all]" >&2; exit 2 ;;
+esac

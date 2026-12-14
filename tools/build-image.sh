@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# build-image.sh — assemble Travel Cat firmware with the official OpenWrt ImageBuilder.
+#
+# One recipe, three images (all in images/, gitignored):
+#   A        per-unit image, identity in ROM: re-arms after ANY reset (the product image)
+#   B        same, for the other unit
+#   generic  no identity. Arm it at flash time with its identity tar:
+#              sysupgrade -n -f travelcat-identity-<A|B>.tar.gz <generic image>
+#            NOT reset-proof (the identity lives only in the overlay).
+#
+# Usage: tools/build-image.sh [A|B|generic|all]        default: all
+# Needs: make curl tar zstd jq sha256sum; network for the ImageBuilder + package indexes.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+OPENWRT=25.12.6
+TARGET=ramips/mt76x8
+PROFILE=cudy_tr1200-v1
+# DESIGN-named components + what the overlay itself needs (jq for tc-api, curl for the
+# probe/speed chip). travelmate pulls neither dnsmasq-full nor coreutils-nohup.
+PACKAGES="travelmate https-dns-proxy jq curl uhttpd uhttpd-mod-ubus luci luci-app-travelmate luci-app-https-dns-proxy"
+
+BASE="https://downloads.openwrt.org/releases/$OPENWRT/targets/$TARGET"
+IB_FILE="openwrt-imagebuilder-$OPENWRT-ramips-mt76x8.Linux-x86_64.tar.zst"
+IB_DL=imagebuilder/dl
+IB_DIR=imagebuilder/ib
+BUILD=build
+OUT=images
+
+ensure_imagebuilder() {
+  [ -f "$IB_DIR/Makefile" ] && return
+  echo "== staging ImageBuilder $OPENWRT"
+  mkdir -p "$IB_DL"
+  curl -fsSL --retry 3 -o "$IB_DL/sha256sums" "$BASE/sha256sums"
+  [ -f "$IB_DL/$IB_FILE" ] || curl -fL --retry 3 -o "$IB_DL/$IB_FILE" "$BASE/$IB_FILE"
+  ( cd "$IB_DL" && grep -F " *$IB_FILE" sha256sums | sha256sum -c - )
+  rm -rf "$IB_DIR" "$IB_DIR.tmp"
+  mkdir "$IB_DIR.tmp"
+  tar --zstd -xf "$IB_DL/$IB_FILE" -C "$IB_DIR.tmp" --strip-components=1
+  mv "$IB_DIR.tmp" "$IB_DIR"
+}
+
+# stage_overlay <dir> <A|B|generic>
+stage_overlay() {
+  local dir=$1 unit=$2
+  rm -rf "$dir"
+  mkdir -p "$dir/www/travelcat"
+  cp -a files/. "$dir/"
+  cp -a web/. "$dir/www/travelcat/"          # PWA is served from /www/travelcat (DESIGN §7)
+  [ "$unit" = generic ] && return
+  mkdir -p "$dir/etc/travelcat"
+  install -m 600 "identities/unit-$unit.conf" "$dir/etc/travelcat/unit.conf"
+  install -m 600 "identities/unit-$unit.json" "$dir/etc/travelcat/unit.json"
+}
+
+build_one() {
+  local unit=$1 stage="$BUILD/overlay-$1" bin="$BUILD/out-$1"
+  # "unit-A"/"unit-B" on purpose: the two images differ only by identity and must
+  # never be told apart by memory. Profile is in the image metadata (board: cudy_tr1200-v1).
+  local name="travelcat-$OPENWRT-unit-$1-sysupgrade"
+  if [ "$unit" != generic ] && { [ ! -s "identities/unit-$unit.conf" ] || [ ! -s "identities/unit-$unit.json" ]; }; then
+    echo "identities/unit-$unit.{conf,json} missing — run tools/gen-identity.sh first" >&2
+    exit 1
+  fi
+  echo "== building $unit"
+  stage_overlay "$stage" "$unit"
+  rm -rf "$bin"
+  make -C "$IB_DIR" image PROFILE="$PROFILE" PACKAGES="$PACKAGES" \
+       FILES="$PWD/$stage" BIN_DIR="$PWD/$bin"
+  mkdir -p "$OUT"
+  cp "$bin/"*-squashfs-sysupgrade.bin "$OUT/$name.bin"
+  cp "$bin/"*.manifest "$OUT/$name.manifest"
+  if [ "$unit" != generic ]; then
+    # identity tar for `sysupgrade -f` onto the generic image; byte-reproducible like the image
+    tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner -cf - \
+        -C "$stage" etc/travelcat/unit.conf etc/travelcat/unit.json | gzip -n -9 > "$OUT/travelcat-identity-$unit.tar.gz"
+  fi
+  echo "   $(stat -c '%s' "$OUT/$name.bin") bytes  $OUT/$name.bin"
+}
+
+# official 25.12.6 images for the stock->OpenWrt hops, verified against the release's sha256sums
+ensure_upstream() {
+  local f
+  mkdir -p "$OUT/upstream"
+  [ -s "$OUT/upstream/upstream-sha256sums" ] || curl -fsSL --retry 3 -o "$OUT/upstream/upstream-sha256sums" "$BASE/sha256sums"
+  for f in openwrt-$OPENWRT-ramips-mt76x8-$PROFILE-squashfs-sysupgrade.bin \
+           openwrt-$OPENWRT-ramips-mt76x8-$PROFILE-initramfs-kernel.bin; do
+    [ -s "$OUT/upstream/$f" ] || curl -fL --retry 3 -o "$OUT/upstream/$f" "$BASE/$f"
+  done
+  ( cd "$OUT/upstream" && sha256sum -c upstream-sha256sums --ignore-missing --quiet )
+}
+
+targets=${1:-all}
+case "$targets" in
+  all) list="A B generic" ;;
+  A|B|generic) list=$targets ;;
+  *) echo "usage: $0 [A|B|generic|all]" >&2; exit 2 ;;
+esac
+ensure_imagebuilder
+ensure_upstream
+for t in $list; do build_one "$t"; done
+( cd "$OUT" && sha256sum travelcat-* > SHA256SUMS )
+echo "== $OUT/SHA256SUMS"
+cat "$OUT/SHA256SUMS"
