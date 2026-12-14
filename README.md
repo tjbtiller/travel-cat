@@ -23,6 +23,7 @@ docs/
   BUILD-PLAN.md   Dec 16 execution plan, bench checklist, owner decisions
   IMAGE-MANIFEST.md  What was built, from what, and what is proven vs bench-only
   FLASH-CHEAT.md  The Dec 16 bench card: flash, first boot, checks, re-arm, fallbacks
+  USB-MODES.md    What the one USB port can do: ethernet uplink, phone tether, LTE, media stick — verified 25.12.6 package names + realistic throughput
 web/              The PWA (vanilla JS, no build toolchain, uhttpd-served)
 files/            OpenWrt image overlay: board.d identity hook, uci-defaults, init scripts, CGI bridge
 identities/       Per-unit identity templates + generator (PSKs at flash time, never in git)
