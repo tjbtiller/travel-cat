@@ -1,0 +1,638 @@
+#!/bin/sh
+# tc-state — Travel Cat's network engine (DESIGN §2.3, §3).
+#
+# One long-running process (procd service, /etc/init.d/tc-state) that is the ONLY writer of
+#   /var/run/travelcat/state.json   the single truth the CGI/PWA, the LED and diagnostics read
+#   the white status LED            /sys/class/leds/white:* (the red power LED is never touched)
+#   dnsmasq's forwarders, the https-dns-proxy instance and its config
+#   /etc/config/travelcat           the settings the PWA changes
+# and the ONLY consumer of the action spool /var/run/travelcat/cmd/ that tc-api appends to.
+# The engine owns dnsmasq because nothing else may: a profile switch racing the captive-portal
+# dance is how a travel router ends up "connected" with no DNS (DESIGN §3.1, §9).
+#
+# Usage: tc-state         one pass every $TICK seconds, forever
+#        tc-state drain   consume the action spool once and exit (no network, no LED)
+#
+# Time is seconds since boot (/proc/uptime), so NTP jumps cannot move it. The intervals are the
+# design's; tools/simulate-tcstate.sh shortens them through the environment.
+# BusyBox on this image sleeps in whole seconds only, which is why the blink patterns run in ucode.
+
+RUN=/var/run/travelcat
+SPOOL=$RUN/cmd
+STATE=$RUN/state.json
+NETWORKS=$RUN/networks.json
+TOKEN=$RUN/admin.token
+
+TICK=${TC_TICK:-10}                 # seconds between passes; state.json is rewritten every pass
+PROBE_EVERY=${TC_PROBE_EVERY:-60}   # captive probe while ASSOCIATED/ONLINE; every pass while PORTAL
+DOH_EVERY=${TC_DOH_EVERY:-60}       # DoH watchdog while ONLINE
+SCAN_EVERY=${TC_SCAN_EVERY:-30}     # wifi scan while OFFLINE, for the PWA's picker
+
+CAPTIVE_URL='http://captive.apple.com/hotspot-detect.html'   # the endpoint iOS itself uses
+DOH_PORT=5353
+DOH_QUERY='AAABAAABAAAAAAAAB2V4YW1wbGUDY29tAAABAAE'           # example.com A, RFC 8484 GET
+DNSMASQ='dhcp.@dnsmasq[0]'
+# one https-dns-proxy instance: the active profile, on 127.0.0.1:$DOH_PORT (DESIGN §3)
+DOHCFG=https-dns-proxy.travelcat
+NL='
+'
+
+# white status LED, DESIGN §2.3 table — milliseconds, alternating on/off
+LED_PAT_OFFLINE='150,150,150,2550'    # slow double-blink, every 3 s
+LED_PAT_ASSOCIATED='1000,1000'        # breathing (slow pulse); a gpio-led cannot dim, so a slow blink
+LED_PAT_PORTAL='100,100,100,1700'     # quick double-blink, every 2 s
+LED_PAT_UPDATE='150,150'              # rapid blink while a package update installs
+BLINK_SRC='import * as fs from "fs";
+let led = "@LED@", on = "@ON@", pat = [@PAT@];
+for (let i = 0; ; i = (i + 1) % length(pat)) {
+	fs.writefile(led, (i % 2 == 0) ? on : "0");
+	sleep(pat[i] / 1000);
+}'
+
+# ---- state ---------------------------------------------------------------------------------------------
+state=OFFLINE uplink_ssid="" portal_url="" profile=adguard degraded=0 led_night=0 iface=trm_wwan cat_name=""
+UP=0 probe_at=0 force_probe=1 miss=0 portal_seen="" doh_at=0 doh_fail=0 doh_ok=0 doh_on=0 dns_cur=""
+scan_at=0 obs_last="" obs_assoc=0 obs_ipv4=0 obs_ssid="" upd_count=0 upd_running=0
+LED="" LED_ON=255 led_cur="" blink_pid=""
+
+# shellcheck source=/dev/null
+. /usr/share/libubox/jshn.sh
+
+log() { logger -t tc-state "$*"; }
+now() { read -r UP _ < /proc/uptime; UP=${UP%%.*}; }
+
+# ---- DNS profiles (DESIGN §3) ---------------------------------------------------------------------------
+# name -> DoH endpoint | plain servers. 'router' has no entry: it means DHCP-learned DNS.
+profile_info() {
+	case "$1" in
+	adguard)    echo 'https://dns.adguard-dns.com/dns-query|94.140.14.14,94.140.15.15' ;;
+	cloudflare) echo 'https://cloudflare-dns.com/dns-query|1.1.1.1,1.0.0.1' ;;
+	google)     echo 'https://dns.google/dns-query|8.8.8.8,8.8.4.4' ;;
+	quad9)      echo 'https://dns.quad9.net/dns-query|9.9.9.9,149.112.112.112' ;;
+	esac
+}
+profile_ok() {
+	case "$1" in adguard|cloudflare|google|quad9|router) return 0 ;; esac
+	return 1
+}
+
+# ---- probes ---------------------------------------------------------------------------------------------
+# -> PROBE = ok | portal | unreach, portal_seen = where the network sent us instead (DESIGN §2.2)
+probe() {
+	local out
+	PROBE=unreach portal_seen=""
+	out=$(curl -s -m 5 -o "$RUN/probe.body" -w '%{http_code} %{redirect_url}' "$CAPTIVE_URL") || return 0
+	portal_seen=${out#* }
+	if [ "${out%% *}" = 200 ] && [ -z "$portal_seen" ] && grep -q 'Success' "$RUN/probe.body" 2>/dev/null; then
+		PROBE=ok
+	else
+		PROBE=portal
+		[ -n "$portal_seen" ] || portal_seen=$CAPTIVE_URL
+	fi
+}
+
+doh_ok() {   # $1 = profile: does its DoH endpoint answer a real query? Asked at the plain IP directly,
+	local info url host ip   # so the answer does not depend on which DNS dnsmasq is on right now.
+	info=$(profile_info "$1")
+	url=${info%%|*} host=${url#https://} host=${host%%/*} ip=${info#*|} ip=${ip%%,*}
+	[ "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H 'accept: application/dns-message' \
+		--resolve "$host:443:$ip" "https://$host/dns-query?dns=$DOH_QUERY")" = 200 ]
+}
+
+admin_granted() {   # the side-switch handler touches $TOKEN; a grant is 60 s old at most (DESIGN §4)
+	[ -f "$TOKEN" ] && [ $(( $(date +%s) - $(date -r "$TOKEN" +%s 2>/dev/null || echo 0) )) -le 60 ]
+}
+
+# ---- DNS enforcement ------------------------------------------------------------------------------------
+dnsmasq_apply() {   # $1 = noresolv ('' or 1), $2 = forwarders; both empty = DHCP-learned DNS (resolvfile)
+	uci -q delete "$DNSMASQ".noresolv
+	uci -q delete "$DNSMASQ".server
+	[ -z "$1" ] || uci set "$DNSMASQ".noresolv="$1"
+	local s
+	# shellcheck disable=SC2086   # one forwarder per word: the splitting is the point
+	for s in $2; do uci add_list "$DNSMASQ".server="$s"; done
+	uci commit dhcp
+	/etc/init.d/dnsmasq reload >/dev/null 2>&1
+}
+
+doh_start() {   # $1 = profile. Same command again is a no-op, a changed endpoint restarts the instance.
+	local info url boot
+	info=$(profile_info "$1")
+	url=${info%%|*} boot=${info#*|}
+	if [ "$url" != "$(uci -q get $DOHCFG.resolver_url)" ] || [ "$boot" != "$(uci -q get $DOHCFG.bootstrap_dns)" ]; then
+		uci set $DOHCFG=https-dns-proxy
+		uci set $DOHCFG.resolver_url="$url"
+		uci set $DOHCFG.bootstrap_dns="$boot"
+		uci set $DOHCFG.listen_addr=127.0.0.1
+		uci set $DOHCFG.listen_port="$DOH_PORT"
+		uci commit https-dns-proxy
+	fi
+	/etc/init.d/https-dns-proxy start >/dev/null 2>&1
+	doh_on=1
+}
+
+doh_stop() {
+	[ "$doh_on" = 1 ] || return 0
+	/etc/init.d/https-dns-proxy stop >/dev/null 2>&1
+	doh_on=0
+}
+
+dns_assert() {   # the portal-vs-privacy dance (DESIGN §3.1) and the degraded fallback (§3.2),
+	local want=dhcp   # re-asserted whenever the answer changes
+	[ "$state" = ONLINE ] && [ "$profile" != router ] && [ "$degraded" = 0 ] && want="doh:$profile"
+	[ "$want" = "$dns_cur" ] && return 0
+	case $want in
+	dhcp)
+		dnsmasq_apply '' ''   # DHCP DNS first, then the proxy goes: dnsmasq never points at a dead listener
+		doh_stop
+	;;
+	doh:*)
+		# An encrypted profile is only switched in once its endpoint has answered; otherwise the
+		# network's DNS carries on and the chip says so.
+		if doh_ok "$profile"; then
+			doh_start "$profile"
+			dnsmasq_apply 1 "127.0.0.1#$DOH_PORT"
+		else
+			degraded=1 doh_fail=0 doh_ok=0
+			log "private DNS unreachable: using the network's DNS"
+			want=dhcp
+		fi
+		doh_at=$UP
+	;;
+	esac
+	dns_cur=$want
+}
+
+doh_watch() {   # DESIGN §3.2 — two consecutive failures fall back, two recoveries come back
+	[ "$state" = ONLINE ] && [ "$profile" != router ] || return 0
+	local due=0
+	[ $((UP - doh_at)) -ge "$DOH_EVERY" ] && due=1
+	[ "$UP" -gt "$doh_at" ] || due=0   # a change is confirmed on the next pass, not next minute
+	if [ "$degraded" = 1 ]; then [ "$doh_ok" -gt 0 ] && due=1; else [ "$doh_fail" -gt 0 ] && due=1; fi
+	[ "$due" = 1 ] || return 0
+	doh_at=$UP
+	if doh_ok "$profile"; then
+		doh_fail=0
+		if [ "$degraded" = 1 ]; then
+			doh_ok=$((doh_ok + 1))
+			if [ "$doh_ok" -ge 2 ]; then
+				degraded=0 doh_ok=0
+				log "private DNS is back: '$profile' re-asserted"
+			fi
+		fi
+	else
+		doh_ok=0 doh_fail=$((doh_fail + 1))
+		if [ "$degraded" = 0 ] && [ "$doh_fail" -ge 2 ]; then
+			degraded=1 doh_fail=0
+			log "private DNS unreachable: using the network's DNS"
+		fi
+	fi
+	dns_assert
+}
+
+# ---- LED renderer ---------------------------------------------------------------------------------------
+led_find() {   # white:status on the TR1200; a board without one simply has no status LED
+	LED=""
+	for LED in /sys/class/leds/white:*; do [ -d "$LED" ] && break; LED=""; done
+	[ -z "$LED" ] || LED_ON=$(cat "$LED/max_brightness" 2>/dev/null)
+	case "$LED_ON" in ''|*[!0-9]*) LED_ON=255 ;; esac
+}
+
+kill_blinker() {
+	[ -n "$blink_pid" ] || return 0
+	kill "$blink_pid" 2>/dev/null
+	wait "$blink_pid" 2>/dev/null
+	blink_pid=""
+}
+
+led_blink() {   # $1 = on,off,… milliseconds; a background process, so a pattern never blocks the loop
+	kill_blinker
+	[ -n "$LED" ] || return 0
+	local src=$BLINK_SRC
+	# BusyBox ash pattern substitution
+	# shellcheck disable=SC3060
+	src=${src//@LED@/$LED/brightness}
+	# shellcheck disable=SC3060
+	src=${src//@ON@/$LED_ON}
+	# shellcheck disable=SC3060
+	src=${src//@PAT@/$1}
+	( exec ucode -e "$src" ) >/dev/null 2>&1 &
+	blink_pid=$!
+}
+
+led_render() {   # the DESIGN §2.3 table; night mode wins (LED off, the state stays in the PWA)
+	local want=$state pat
+	[ "$upd_running" = 1 ] && want=UPDATE
+	[ "$led_night" = 1 ] && want=NIGHT
+	[ "$want" = "$led_cur" ] && return 0
+	led_cur=$want
+	echo "$want" > "$RUN/led.mode"
+	[ -n "$LED" ] || return 0
+	case $want in
+	ONLINE) kill_blinker; echo "$LED_ON" > "$LED/brightness" ;;
+	NIGHT) kill_blinker; echo 0 > "$LED/brightness" ;;
+	*)
+		case $want in
+		OFFLINE) pat=$LED_PAT_OFFLINE ;;
+		ASSOCIATED) pat=$LED_PAT_ASSOCIATED ;;
+		PORTAL) pat=$LED_PAT_PORTAL ;;
+		*) pat=$LED_PAT_UPDATE ;;
+		esac
+		led_blink "$pat"
+	;;
+	esac
+}
+
+# ---- what the world looks like --------------------------------------------------------------------------
+read_cfg() {
+	profile=$(uci -q get travelcat.config.dns_profile)
+	profile_ok "$profile" || profile=adguard
+	led_night=$(uci -q get travelcat.config.led_night)
+	iface=$(uci -q get travelmate.global.trm_iface)
+	iface=${iface:-trm_wwan}
+}
+
+observe() {   # -> obs_assoc (associated at L2?), obs_ipv4 (a lease?), obs_ssid
+	local sta ifname sig st
+	obs_assoc=0 obs_ipv4=0 obs_ssid=""
+	sta=$(ubus -t 5 -S call network.wireless status 2>/dev/null |
+		jsonfilter -ql1 -e '@.*.interfaces[@.config.mode="sta"].ifname' -e '@.*.interfaces[@.config.mode="sta"].config.ssid')
+	case "$sta" in ?*"$NL"?*) ifname=${sta%%"$NL"*} ;; *) return 0 ;; esac   # no live station
+	sig=$(ubus -t 5 -S call iwinfo info "{\"device\":\"$ifname\"}" 2>/dev/null | jsonfilter -ql1 -e '@.signal')
+	case "$sig" in ''|*[!0-9-]*) return 0 ;; esac
+	[ "$sig" -ge -120 ] 2>/dev/null || return 0   # an unassociated station reports no usable signal
+	obs_assoc=1 obs_ssid=${sta#*"$NL"}
+	st=$(ubus -t 5 -S call "network.interface.$iface" status 2>/dev/null |
+		jsonfilter -q -e '@.up' -e '@["ipv4-address"][0].address')
+	case "$st" in "true$NL"?*) obs_ipv4=1 ;; esac
+}
+
+scan_now() {   # refresh the picker's list from the radios, in the background: a scan takes seconds
+	[ -f "$RUN/scan.running" ] && return 0
+	now; scan_at=$UP
+	touch "$RUN/scan.running"
+	( d=$RUN/scan.$$
+	rm -rf "$d"; mkdir -p "$d"
+	# per radio: ssid, signal, whether any encryption is on. Two passes on purpose: jq 1.8 aborts on
+	# input_filename under --slurp. Then one entry per SSID: strongest hit, four bars, best radio.
+	for r in $(uci show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.]*\)=wifi-device$/\1/p'); do
+		ubus -t 30 -S call iwinfo scan "{\"device\":\"$r\"}" 2>/dev/null |
+			jq -c --arg r "$r" '[.results[]? | select((.ssid // "") != "")
+				| {ssid, signal, radio: $r, locked: (.encryption.enabled // false)}]' > "$d/$r.list" 2>/dev/null ||
+			rm -f "$d/$r.list"
+	done
+	echo '[]' > "$d/none.list"
+	jq -sc 'add | group_by(.ssid) | sort_by(-.[0].signal)
+		| map(max_by(.signal) | {ssid, bars: (if .signal >= -60 then 4 elif .signal >= -72 then 3
+		     elif .signal >= -82 then 2 else 1 end), locked, radio})' "$d"/*.list > "$d/networks.json" 2>/dev/null &&
+		mv -f "$d/networks.json" "$NETWORKS"
+	rm -rf "$d" "$RUN/scan.running" ) >/dev/null 2>&1 &
+}
+
+# ---- the state file -------------------------------------------------------------------------------------
+publish() {   # written whole or not at all (rename): no reader ever sees half a file
+	json_init
+	json_add_string state "$state"
+	if [ -n "$uplink_ssid" ]; then json_add_string uplink_ssid "$uplink_ssid"; else json_add_null uplink_ssid; fi
+	if [ -n "$portal_url" ]; then json_add_string portal_url "$portal_url"; else json_add_null portal_url; fi
+	json_add_string dns_profile "$profile"
+	json_add_boolean dns_degraded "$degraded"
+	json_add_int uptime "$UP"
+	if [ -n "$cat_name" ]; then json_add_string cat "$cat_name"; else json_add_null cat; fi
+	json_add_object update
+	json_add_boolean available "$([ "$upd_count" -gt 0 ] && echo 1 || echo 0)"   # jshn booleans are 0/1
+	json_add_int count "$upd_count"
+	json_add_boolean running "$upd_running"
+	json_close_object
+	json_compact
+	json_dump > "$RUN/state.json.tmp" 2>/dev/null && mv -f "$RUN/state.json.tmp" "$STATE"
+	json_cleanup
+}
+
+# ---- actions from tc-api (single consumer: every spool file is handled once, then removed) --------------
+body() { jsonfilter -i "$1" -e "@.body.$2" 2>/dev/null; }
+
+text_ok() {   # $1: at most $2 bytes, no control characters
+	[ "$(printf '%s' "$1" | wc -c)" -le "$2" ] && ! printf '%s' "$1" | grep -q '[[:cntrl:]]'
+}
+
+cfg_commit() {   # uci writes committed files 0600; tc-api reads this one unprivileged, and nothing in it is a secret
+	uci commit travelcat && chmod 0644 /etc/config/travelcat
+}
+
+job_busy() {   # $1 = flag holding the pass a job started in, $2 = seconds after which a crashed job's flag is stale
+	local t=0
+	[ -f "$1" ] && read -r t _ < "$1"
+	[ $((UP - ${t:-0})) -lt "$2" ] && return 0
+	rm -f "$1"
+	return 1
+}
+
+job_check() {   # DESIGN §4.1: refresh the package index — nothing more. Leaves the list update.install may install;
+	now; echo "$UP" > "$RUN/update.check"   # kernel and kmod packages are never in it: the kernel is firmware
+	( if apk update --timeout 20 >/dev/null 2>&1 &&
+	   apk list --upgradable > "$RUN/update.raw" 2>/dev/null &&
+	   apk info > "$RUN/update.installed" 2>/dev/null; then
+		grep -v -E '^(kmod-|kernel)' "$RUN/update.raw" > "$RUN/update.upgradable"
+		# "name-version arch …" back to names, by the longest installed name each line starts with
+		awk 'NR == FNR { n[NR] = $0; next }
+		     { best = ""
+		       for (i in n) if (index($1, n[i] "-") == 1 && length(n[i]) > length(best)) best = n[i]
+		       if (best != "") print best }' "$RUN/update.installed" "$RUN/update.upgradable" > "$RUN/update.pkgs.new" &&
+		mv -f "$RUN/update.pkgs.new" "$RUN/update.pkgs" &&
+		wc -l < "$RUN/update.pkgs" > "$RUN/update.count"
+		log "update check: $(cat "$RUN/update.count" 2>/dev/null || echo '?') package(s)"
+	else
+		log "update check failed"
+	fi
+	rm -f "$RUN/update.raw" "$RUN/update.installed" "$RUN/update.upgradable" "$RUN/update.pkgs.new" "$RUN/update.check" ) >/dev/null 2>&1 &
+}
+
+act_dns_set() {
+	local p
+	p=$(body "$1" profile)
+	profile_ok "$p" || { log "action refused: dns.set with an unknown profile"; return; }
+	uci set travelcat.config.dns_profile="$p"
+	cfg_commit
+}
+
+# travelmate's own shape: an `uplink` section in its config plus a `trm_uplinkN` station per radio
+# (f_addsta in travelmate-functions.sh). The station starts disabled; travelmate enables it to connect.
+uplink_add() {   # $1 radio, $2 ssid, $3 encryption, $4 key
+	local r=$1 ssid=$2 s sta n=1
+	s=""
+	for s in $(uci -q show travelmate | sed -n 's/^travelmate\.\([^.]*\)=uplink$/\1/p'); do
+		[ "$(uci -q get "travelmate.$s.ssid")" = "$ssid" ] && [ "$(uci -q get "travelmate.$s.device")" = "$r" ] && break
+		s=""
+	done
+	if [ -n "$s" ]; then
+		uci set "travelmate.$s.enabled=1"
+	else
+		s=$(uci add travelmate uplink)
+		uci set "travelmate.$s.device=$r"
+		uci set "travelmate.$s.ssid=$ssid"
+		uci set "travelmate.$s.enabled=1"
+	fi
+	sta=""
+	for sta in $(uci -q show wireless | sed -n 's/^wireless\.\([^.]*\)=wifi-iface$/\1/p'); do
+		[ "$(uci -q get "wireless.$sta.mode")" = sta ] && [ "$(uci -q get "wireless.$sta.ssid")" = "$ssid" ] &&
+			[ "$(uci -q get "wireless.$sta.device")" = "$r" ] && break
+		sta=""
+	done
+	if [ -z "$sta" ]; then
+		while uci -q get "wireless.trm_uplink$n" >/dev/null; do n=$((n + 1)); done
+		sta=trm_uplink$n
+		uci set "wireless.$sta=wifi-iface"
+		uci set "wireless.$sta.mode=sta"
+		uci set "wireless.$sta.device=$r"
+		uci set "wireless.$sta.network=$iface"
+		uci set "wireless.$sta.ssid=$ssid"
+	fi
+	uci set "wireless.$sta.encryption=$3"
+	if [ -n "$4" ]; then uci set "wireless.$sta.key=$4"; else uci -q delete "wireless.$sta.key"; fi
+	uci set "wireless.$sta.disabled=1"
+}
+
+act_network_join() {
+	local f=$1 ssid psk enc=none radios r
+	ssid=$(body "$f" ssid)
+	psk=$(body "$f" psk)
+	if ! text_ok "$ssid" 32 || [ -z "$ssid" ]; then log "action refused: network.join needs an ssid"; return; fi
+	if [ -n "$psk" ]; then
+		if ! text_ok "$psk" 63 || [ "${#psk}" -lt 8 ]; then
+			log "action refused: network.join psk must be 8..63 characters"
+			return
+		fi
+		enc=psk2
+	fi
+	[ -n "$(uci -q get travelmate.global.trm_iface)" ] || /etc/init.d/travelmate setup >/dev/null 2>&1
+	iface=$(uci -q get travelmate.global.trm_iface)
+	[ -n "$iface" ] || { log "action refused: network.join could not set travelmate up"; return; }
+	# the radio where the last scan heard this SSID best; every radio if it heard it never
+	radios=$(jq -r --arg s "$ssid" '[.[] | select(.ssid == $s) | .radio] | unique | join(" ")' "$NETWORKS" 2>/dev/null)
+	[ -n "$radios" ] || radios=$(uci show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.]*\)=wifi-device$/\1/p' | tr '\n' ' ')
+	[ -n "$radios" ] || { log "action refused: network.join found no radio"; return; }
+	for r in $radios; do uplink_add "$r" "$ssid" "$enc" "$psk"; done
+	uci commit travelmate
+	uci commit wireless
+	/etc/init.d/travelmate restart >/dev/null 2>&1   # commits already restart it; this makes it certain
+	log "uplink added: '$ssid' on $radios"
+}
+
+act_network_forget() {
+	local f=$1 ssid s found=0
+	ssid=$(body "$f" ssid)
+	if ! text_ok "$ssid" 32 || [ -z "$ssid" ]; then log "action refused: network.forget needs an ssid"; return; fi
+	for s in $(uci -q show travelmate | sed -n 's/^travelmate\.\([^.]*\)=uplink$/\1/p'); do
+		if [ "$(uci -q get "travelmate.$s.ssid")" = "$ssid" ]; then uci -q delete "travelmate.$s"; found=1; fi
+	done
+	for s in $(uci -q show wireless | sed -n 's/^wireless\.\([^.]*\)=wifi-iface$/\1/p'); do
+		if [ "$(uci -q get "wireless.$s.mode")" = sta ] && [ "$(uci -q get "wireless.$s.ssid")" = "$ssid" ]; then
+			uci -q delete "wireless.$s"; found=1
+		fi
+	done
+	[ "$found" = 1 ] || { log "nothing to forget: '$ssid'"; return; }
+	uci commit travelmate
+	uci commit wireless
+	/etc/init.d/travelmate restart >/dev/null 2>&1
+	log "uplink forgotten: '$ssid'"
+}
+
+act_update_check() {
+	job_busy "$RUN/update.check" 600 && return 0
+	job_check
+}
+
+act_update_install() {   # packages only. The firmware itself is never flashed from here (DESIGN §4.1)
+	if job_busy "$RUN/update.running" 1800; then log "action refused: update.install already running"; return; fi
+	admin_granted || { log "action refused: update.install without an admin grant"; return; }
+	[ -s "$RUN/update.pkgs" ] || { log "action refused: update.install with nothing checked"; return; }
+	local pkgs
+	now; echo "$UP" > "$RUN/update.running"
+	pkgs=$(cat "$RUN/update.pkgs")
+	( # shellcheck disable=SC2086   # one package name per line: the splitting is the point
+	  if apk upgrade --timeout 60 $pkgs >/dev/null 2>&1; then
+		log "package update installed, rebooting"
+		reboot
+	else
+		log "package update failed"
+		rm -f "$RUN/update.running"
+	fi ) >/dev/null 2>&1 &
+}
+
+act_reboot() {   # nothing of ours runs long enough to be worth protecting — except a package update
+	if job_busy "$RUN/update.running" 1800; then log "action refused: reboot during a package update"; return; fi
+	log "rebooting"
+	reboot
+}
+
+act_walkthrough_done() {   # DESIGN §6: once per armed unit; a factory reset drops it with /etc/config
+	uci set travelcat.config.walkthrough_done=1
+	cfg_commit
+}
+
+act_rename() {   # greeting only — the SSID stays what the card says
+	local name
+	name=$(body "$1" family_name)
+	text_ok "$name" 40 || { log "action refused: rename"; return; }
+	if [ -n "$name" ]; then uci set travelcat.config.family_name="$name"; else uci -q delete travelcat.config.family_name; fi
+	cfg_commit
+}
+
+act_tier_set() {
+	local tier
+	tier=$(body "$1" tier)
+	case "$tier" in
+	simple|basic|advanced) ;;
+	*) log "action refused: tier.set with an unknown tier"; return ;;
+	esac
+	uci set travelcat.config.tier="$tier"
+	cfg_commit
+}
+
+act_led_set() {   # night mode: the LED stays off entirely, the state stays visible in the PWA
+	local night
+	night=$(body "$1" night)
+	if [ "$night" = true ]; then uci set travelcat.config.led_night=1; else uci set travelcat.config.led_night=0; fi
+	cfg_commit
+}
+
+drain_actions() {
+	local f op
+	for f in "$SPOOL"/*.json; do
+		[ -f "$f" ] || continue
+		op=${f##*/}; op=${op#*-*-}; op=${op%.json}   # <ts>-<pid>-<op>.json, named by tc-api
+		case $op in
+		*[!a-z.]*) op="?" ;;
+		esac
+		case $op in
+		dns.set) act_dns_set "$f" ;;
+		network.join) act_network_join "$f" ;;
+		network.forget) act_network_forget "$f" ;;
+		network.scan) scan_now ;;
+		portal.check) force_probe=1 ;;
+		update.check) act_update_check ;;
+		update.install) act_update_install ;;
+		reboot) act_reboot ;;
+		walkthrough.done) act_walkthrough_done ;;
+		rename) act_rename "$f" ;;
+		tier.set) act_tier_set "$f" ;;
+		led.set) act_led_set "$f" ;;
+		*) log "action refused: unknown op '$op'" ;;
+		esac
+		rm -f "$f"
+	done
+}
+
+# ---- the state machine (DESIGN §2.3) -------------------------------------------------------------------
+enter_state() {   # $1 = the new state
+	local old=$state
+	state=$1
+	doh_fail=0 doh_ok=0
+	[ "$state" = ONLINE ] || degraded=0   # not ONLINE means DHCP-learned DNS until it is ONLINE again
+	if [ "$state" = PORTAL ]; then
+		[ "$old" = PORTAL ] || portal_url=$portal_seen
+	else
+		portal_url=""
+	fi
+	[ "$state" = OFFLINE ] && [ "$old" != OFFLINE ] && scan_now
+	log "$old -> $state"
+}
+
+tick() {   # one pass: consume actions, look at the world, decide, enforce, publish
+	local new interval probe_now=0
+	drain_actions
+	now
+	read_cfg
+	observe
+	if [ "$obs_assoc$obs_ipv4|$obs_ssid" != "$obs_last" ]; then   # a new association or lease: probe at once
+		obs_last="$obs_assoc$obs_ipv4|$obs_ssid"
+		force_probe=1 miss=0
+	fi
+	uplink_ssid=$obs_ssid
+	if [ "$obs_assoc$obs_ipv4" = 11 ]; then
+		interval=$PROBE_EVERY
+		[ "$state" = PORTAL ] && interval=0   # the giftee just signed in; the card must flip within seconds
+		if [ "$force_probe" = 1 ] || [ $((UP - probe_at)) -ge "$interval" ]; then probe_now=1; fi
+	fi
+	force_probe=0
+	if [ "$probe_now" = 1 ]; then
+		probe_at=$UP
+		probe
+	fi
+	new=$state
+	if [ "$obs_assoc" = 0 ]; then
+		new=OFFLINE
+	else
+		[ "$obs_ipv4" = 1 ] || new=ASSOCIATED
+		if [ "$obs_ipv4" = 1 ] && [ "$probe_now" = 1 ]; then
+			case $PROBE in
+			ok) new=ONLINE miss=0 ;;
+			portal) new=PORTAL miss=0 ;;
+			unreach)
+				miss=$((miss + 1))
+				[ "$miss" -lt 2 ] || new=ASSOCIATED   # one lost probe proves nothing on hotel wifi
+			;;
+			esac
+		fi
+	fi
+	# no edge skips ASSOCIATED: an association that already has internet is entered, then judged
+	if [ "$state" = OFFLINE ] && [ "$new" != OFFLINE ] && [ "$new" != ASSOCIATED ]; then enter_state ASSOCIATED; fi
+	[ "$new" = "$state" ] || enter_state "$new"
+	dns_assert
+	doh_watch
+	[ "$state" = OFFLINE ] && [ $((UP - scan_at)) -ge "$SCAN_EVERY" ] && scan_now
+	read -r upd_count _ 2>/dev/null < "$RUN/update.count" || upd_count=0
+	case "$upd_count" in ''|*[!0-9]*) upd_count=0 ;; esac
+	upd_running=0
+	[ -f "$RUN/update.running" ] && upd_running=1
+	led_render
+	publish
+}
+
+adopt() {   # once per start: make this engine the only writer there is
+	mkdir -p "$RUN" "$SPOOL"
+	chmod 1777 "$SPOOL"   # tc-api runs unprivileged: anyone may enqueue, only this engine consumes
+	rm -f "$RUN/scan.running" "$RUN/update.check" "$RUN/update.running"
+	[ -s "$NETWORKS" ] || echo '[]' > "$NETWORKS"
+	cat_name=$(jsonfilter -i /etc/travelcat/unit.json -e '@.cat_name' 2>/dev/null)
+	now; scan_at=$((UP - SCAN_EVERY))
+	led_find
+	[ -z "$LED" ] || echo none > "$LED/trigger"   # detach whatever the stock led service attached
+	# https-dns-proxy's own init script rewrites dnsmasq's forwarders on start/stop (dhcp_backup,
+	# doh_server). With dnsmasq_config_update empty it never touches dhcp again; its stock
+	# Cloudflare/Google instances give way to the one instance dns_assert writes.
+	/etc/init.d/https-dns-proxy stop >/dev/null 2>&1
+	uci set https-dns-proxy.config.dnsmasq_config_update=''
+	while [ -n "$(uci -q get https-dns-proxy.@https-dns-proxy[0])" ]; do
+		uci -q delete https-dns-proxy.@https-dns-proxy[0]
+	done
+	uci commit https-dns-proxy
+	/etc/init.d/https-dns-proxy disable >/dev/null 2>&1
+	uci -q delete "$DNSMASQ".doh_server
+	uci -q delete "$DNSMASQ".doh_backup_server
+	uci -q delete "$DNSMASQ".doh_backup_noresolv
+	uci commit dhcp
+}
+
+case "${1:-}" in
+drain)
+	read_cfg
+	drain_actions
+;;
+"")
+	trap 'kill_blinker' EXIT
+	trap 'exit 0' TERM INT HUP
+	adopt
+	log "engine started"
+	while :; do
+		tick
+		sleep "$TICK" &
+		wait $!
+	done
+;;
+*)
+	echo "usage: tc-state [drain]" >&2
+	exit 2
+;;
+esac
