@@ -16,6 +16,7 @@ Non-negotiables:
 2. The giftee's entry point is a **gift card with two QR codes** (join wifi → open `travel.cat`).
 3. The device **cannot silently reflash itself**. All updates are one-click and watched.
 4. Cat personality in icon/mascot/microcopy; restraint everywhere else. Linear-clean.
+5. **Owner credentials are never embedded.** Nothing that leaves this bench contains a password to Tyler's own networks — not baked at build, not hidden in a partition, not shipped in a seed list. A lost or stolen gift router must be worthless against his home.
 
 ---
 
@@ -89,7 +90,7 @@ station interfaces, prioritized uplink list, auto-retry/re-association loop, wpa
 wiring. Our configuration on top:
 
 - `uplink` sections = **the known-network store**. Priority semantics:
-  1. `home` (owner-provisioned at bench time) — priority 1
+  1. `home` (the GIFTEE's own home network — learned at their first-run walkthrough via a 'this is home' action on the PWA, priority 1 thereafter; NEVER the owner's credentials — see Non-negotiable 5. If Tyler ever visits and wants his own network remembered, that is a deliberate post-flash, PWA-revocable opt-in entered on the device, never provisioned from the bench)
   2. remembered hotel/other networks — priority 10+
   3. **franchise seed list** — well-known chain SSIDs (`Hilton Honors`, `Marriott Bonvoy`,
      `Holiday Inn Resort`, `Best Western`, `Hampton Inn`, `Comfort Inn`, `Quality Inn`,
