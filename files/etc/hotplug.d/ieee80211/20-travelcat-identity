@@ -1,0 +1,18 @@
+#!/bin/sh
+# 20-travelcat-identity — finishes the AP sections that 10-wifi-detect has just
+# generated from board.json: WPA2/WPA3 mixed mode with optional management-frame
+# protection (DESIGN §2.1). Runs right after them, inside the same ieee80211
+# hotplug event, so nothing brings a radio up in between. No-op once the option
+# is in place; nothing to do on a unit without identity (generic image).
+[ "${ACTION}" = "add" ] || exit 0
+[ -s /etc/travelcat/unit.conf ] || exit 0
+
+changed=0
+for ifc in $(uci show wireless 2>/dev/null | sed -n "s/^wireless\.\([^.=]*\)=wifi-iface.*/\1/p"); do
+	if [ "$(uci -q get "wireless.${ifc}.ieee80211w")" != 1 ]; then
+		uci set "wireless.${ifc}.ieee80211w=1"
+		changed=1
+	fi
+done
+[ "$changed" = 1 ] && uci commit wireless
+exit 0

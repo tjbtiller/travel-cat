@@ -5,3 +5,7 @@ cards/
 images/
 *.log
 __pycache__/
+
+# image build artifacts — never commit (tools/build-image.sh)
+imagebuilder/
+build/

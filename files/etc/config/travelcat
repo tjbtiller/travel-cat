@@ -5,6 +5,11 @@ config travelcat 'config'
 	option tier 'simple'
 	option led_night '0'
 	option mac_policy 'stable-per-network'
+	# set to 1 by tc-api ?op=walkthrough.done; lives in uci (not tmpfs) so the
+	# walkthrough runs once per armed unit and survives reboots. A factory reset
+	# drops it with the rest of /etc/config; a PWA "reset to armed" must
+	# `uci delete travelcat.config.walkthrough_done` + commit (DESIGN §6).
+	option walkthrough_done '0'
 	# home uplink is seeded by the OWNER at bench time (BUILD-PLAN §3) as:
 	# config uplink 'home'
 	# 	option ssid ''       # filled on the bench, kept across re-arm
