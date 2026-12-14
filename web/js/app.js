@@ -301,9 +301,9 @@ async function tick() {
 $$('[data-go]').forEach((el) => { el.addEventListener('click', () => go(el.dataset.go)); });
 $('#chip-dns').onclick = () => go('#dns');
 $('#chip-speed').onclick = runSpeedTest;
-$('#btn-rescan').onclick = tick;
+$('#btn-rescan').onclick = () => { api('network.scan', {}); tick(); };   // the answer lands with the next polls
 $('#btn-open-portal').onclick = () => openPortal(S.state.portal_url);
-$('#btn-portal-check').onclick = tick;
+$('#btn-portal-check').onclick = () => { api('portal.check', {}); tick(); };
 $('#row-led').onclick = async () => {
   const night = !S.state.led_night;
   await api('led.set', { night });
@@ -330,7 +330,13 @@ $('#row-reset').onclick = async () => {
 };
 $('#btn-replay').onclick = () => { sessionStorage.removeItem('tc-wt-dismissed'); $('#walkthrough').hidden = false; wtInit(); };
 $('#wt-skip').addEventListener('click', () => sessionStorage.setItem('tc-wt-dismissed', '1'));
-document.addEventListener('visibilitychange', () => { if (!document.hidden) tick(); });
+// Back from the hotel's sign-in page (DESIGN §2.2): probe now, so the card flips within seconds.
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) {
+    if (S.state.state === 'PORTAL') api('portal.check', {});
+    tick();
+  }
+});
 
 renderRoute();
 tick();

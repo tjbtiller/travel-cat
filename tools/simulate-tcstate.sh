@@ -1,0 +1,723 @@
+#!/usr/bin/env bash
+# simulate-tcstate.sh — run tc-state on the build host, inside the image's own userland.
+#
+# The device under test is the image with this repo's files/ overlaid (what the next build ships),
+# first-booted by simulate-firstboot.sh's own code — whose checks run here too, on every staging.
+# The rootfs lives in a bubblewrap sandbox and its MIPS binaries run under qemu-user, so tc-state
+# runs on the image's own BusyBox ash, uci, jsonfilter, jshn and ucode. Everything it touches
+# outside its own files is a shim — curl (scripted answers), ubus (canned netifd / rpcd status),
+# the init scripts it drives (dnsmasq, https-dns-proxy, travelmate), apk, reboot, logger — and the
+# white status LED is a fake /sys. A shim records what it was told in build/sim-tcstate/mock/log,
+# so a scenario asserts on state.json, on that trace and on the uci the image's own uci wrote.
+# Every scenario starts from a pristine device: no hardware, no root, no network.
+#
+# What stays for the bench (docs/IMAGE-MANIFEST.md §7): real travelmate and radios — the ubus and
+# iwinfo answers here are invented — LED brightness and timing, uhttpd's privilege drop, apk
+# against real repositories, procd's respawn.
+#
+# Usage:
+#   tools/simulate-tcstate.sh [scenario ...]      default: all; `list` names them
+#   tools/simulate-tcstate.sh bench '<command>'   one command on a fresh device, engine off (for writing scenarios)
+# Needs: bwrap qemu-mipsel-static unsquashfs unshare jq, and an image at
+#   images/travelcat-25.12.6-unit-A-sysupgrade.bin (or $TRAVELCAT_SIM_IMAGE).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+IMG=${TRAVELCAT_SIM_IMAGE:-$PWD/images/travelcat-25.12.6-unit-A-sysupgrade.bin}
+# the design's intervals are 10 s / 60 s / 60 s / 30 s; the engine takes them from the environment
+TICK=1 PROBE_EVERY=3 DOH_EVERY=3 SCAN_EVERY=4
+
+# The namespace, the qemu registration, the sandbox and the first-boot code are simulate-firstboot.sh's.
+# shellcheck source=tools/simulate-firstboot.sh
+source tools/simulate-firstboot.sh
+sim_prologue "$@"
+B=$PWD/build/sim-tcstate
+
+# ---- the device: image + this repo's files/ + the shims -------------------------------------------------
+stage() {   # pristine: the image with this repo's files/ overlaid, first-booted the way the device does it
+  local out
+  [ -f "$IMG" ] || { echo "no image at $IMG — tools/build-image.sh, or set TRAVELCAT_SIM_IMAGE" >&2; exit 1; }
+  rm -rf "$B/pristine"; mkdir -p "$B"
+  extract_rootfs "$IMG" "$B/pristine"
+  cp -a files/. "$B/pristine/"   # what the next build ships in place of the image's copies
+  ln -sf ../init.d/tc-state "$B/pristine/etc/rc.d/S97tc-state"   # what the ImageBuilder does for an overlay init script
+  prepare_inputs; guest_boot "" > "$B/guest-boot.sh"
+  out=$(run_guest "$B/pristine" "$B/guest-boot.sh") || true
+  echo "== first boot of the image with this overlay (simulate-firstboot.sh's own checks): $(echo "$out" | tail -n 1)"
+  echo "$out" | grep -E '^  FAIL' || true
+  echo "$out" | tail -n 1 | grep -q 'fail=0$' || { echo "first boot failed — fix that first" >&2; exit 1; }
+  sed -i "s/^\toption walkthrough_done '1'$/\toption walkthrough_done '0'/" "$B/pristine/etc/config/travelcat"   # re-armed
+  mkdir -p "$B/pristine/tc-sim/shims" "$B/pristine/tc-sim/mock"
+  for s in dnsmasq https-dns-proxy travelmate; do
+    printf '#!/bin/sh\nexec /tc-sim/shims/initd %s "$@"\n' "$s" > "$B/pristine/etc/init.d/$s"; chmod 755 "$B/pristine/etc/init.d/$s"
+  done
+  cat > "$B/pristine/tc-sim/guest.sh" <<'EOF'
+#!/bin/sh
+# What procd hands a booting system (tmpfs runtime dirs), a console, then the engine exactly as
+# /etc/init.d/tc-state starts it.
+umask 022
+mkdir -p /tmp/run /tmp/lock /tmp/.uci /tmp/resolv.conf.d /tmp/run/travelmate /tc-sim/mock/out
+chmod 0700 /tmp/.uci
+[ -p /tc-sim/mock/console.in ] || mkfifo /tc-sim/mock/console.in
+TAB="$(printf '\t')"
+# console: run the command lines the host sends ("tag<TAB>command", one at a time) inside the sandbox
+(
+	while :; do
+		while IFS="$TAB" read -r tag cmd; do
+			[ -n "$tag" ] || continue
+			sh -c "$cmd" > "/tc-sim/mock/out/$tag" 2>&1
+			rc=$?; echo >> "/tc-sim/mock/out/$tag"; echo "rc=$rc" >> "/tc-sim/mock/out/$tag"
+		done < /tc-sim/mock/console.in
+	done
+) &
+if [ -n "$TC_SIM_CONSOLE_ONLY" ]; then while :; do sleep 3600; done; fi   # bench without the engine
+exec /usr/bin/tc-state
+EOF
+  cat > "$B/pristine/tc-sim/shims/initd" <<'EOF'
+#!/bin/sh
+# Stands in for /etc/init.d/<service>: records what tc-state asked for, and what the real init
+# script would make of the uci it was handed (read back with the image's own uci).
+M=/tc-sim/mock
+name=$1; shift
+echo "$name $*" >> "$M/log"
+case $name in
+dnsmasq)
+	echo "dnsmasq-conf noresolv=$(uci -q get dhcp.@dnsmasq[0].noresolv) server=$(uci -q get dhcp.@dnsmasq[0].server)" >> "$M/log" ;;
+https-dns-proxy)
+	case $1 in
+	disable) rm -f /etc/rc.d/S??https-dns-proxy /etc/rc.d/K??https-dns-proxy ;;   # what rc.common's disable does
+	start) echo "doh-instance url=$(uci -q get https-dns-proxy.travelcat.resolver_url) bootstrap=$(uci -q get https-dns-proxy.travelcat.bootstrap_dns) port=$(uci -q get https-dns-proxy.travelcat.listen_port) instances=$(uci -q show https-dns-proxy | grep -c '=https-dns-proxy$')" >> "$M/log" ;;
+	esac ;;
+travelmate)
+	case $1 in
+	setup)   # the uci part of the package's own setup(): the uplink interface, enabled
+		uci -q batch <<-EOC
+			set travelmate.global.trm_enabled="1"
+			set travelmate.global.trm_iface="trm_wwan"
+			set network.trm_wwan="interface"
+			set network.trm_wwan.proto="dhcp"
+			set network.trm_wwan.metric="100"
+			commit travelmate
+			commit network
+		EOC
+		;;
+	esac ;;
+esac
+exit 0
+EOF
+  cat > "$B/pristine/tc-sim/shims/curl" <<'EOF'
+#!/bin/sh
+# Scripted curl. The captive probe answers from $M/captive (ok | portal | anything else: timeout);
+# the DoH check from $M/doh (ok | anything else: timeout). Same output contract as curl -o/-w.
+M=/tc-sim/mock
+out=- w='' url=''
+while [ $# -gt 0 ]; do
+	case $1 in
+	-o) out=$2; shift ;;
+	-w) w=$2; shift ;;
+	-*) ;;
+	*) url=$1 ;;
+	esac
+	shift
+done
+echo "curl $url" >> "$M/log"
+case $url in
+*captive.apple.com*)
+	case "$(cat "$M/captive" 2>/dev/null)" in
+	ok) code=200 loc='' body='<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>' ;;
+	portal) code=302 loc='http://portal.example.net/login' body='<html>Sign in to the network</html>' ;;
+	*) exit 28 ;;
+	esac ;;
+*dns-query*)
+	[ "$(cat "$M/doh" 2>/dev/null)" = ok ] || exit 28
+	code=200 loc='' body='' ;;
+*) exit 6 ;;
+esac
+[ "$out" = - ] || printf '%s' "$body" > "$out"
+printf '%s' "$w" | sed -e "s|%{http_code}|$code|" -e "s|%{redirect_url}|$loc|"
+EOF
+  cat > "$B/pristine/tc-sim/shims/ubus" <<'EOF'
+#!/bin/sh
+# Canned ubus: what netifd (network.*) and rpcd's iwinfo object answer — the same calls
+# travelmate makes. A missing file is "object not found". `service set` is procd: the JSON is kept.
+M=/tc-sim/mock
+while [ $# -gt 0 ]; do
+	case $1 in -t) shift 2 ;; -*) shift ;; *) break ;; esac
+done
+[ "$1" = call ] || exit 1
+case $2 in
+network.wireless) exec cat "$M/ubus/wireless.json" 2>/dev/null ;;
+network.interface.*) exec cat "$M/ubus/ifstatus.json" 2>/dev/null ;;
+iwinfo)
+	case $3 in
+	info) exec cat "$M/ubus/info.json" 2>/dev/null ;;
+	scan) dev=$(printf '%s' "$4" | sed -n 's/.*"device"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+		echo "scan $dev" >> "$M/log"
+		[ -f "$M/ubus/scan-$dev.json" ] && exec cat "$M/ubus/scan-$dev.json"
+		exit 4 ;;
+	esac ;;
+service) echo "$4" >> "$M/procd.log" ;;
+esac
+exit 4
+EOF
+  cat > "$B/pristine/tc-sim/shims/apk" <<'EOF'
+#!/bin/sh
+# Scripted apk. `update` fails when $M/apk-update says fail; `list --upgradable` and `info` answer
+# from $M/upgradable and $M/installed in apk's own "name-version arch {repo} (licence) [tags]" shape.
+M=/tc-sim/mock
+case $1 in
+update) echo "apk update" >> "$M/log"; [ "$(cat "$M/apk-update" 2>/dev/null)" != fail ] ;;
+list) echo "apk list $2" >> "$M/log"; cat "$M/upgradable" 2>/dev/null ;;
+info) cat "$M/installed" 2>/dev/null ;;
+upgrade) shift; echo "apk upgrade $*" >> "$M/log"; sleep 4; echo 0 ;;
+*) exit 1 ;;
+esac
+EOF
+  printf '#!/bin/sh\necho "reboot" >> /tc-sim/mock/log\n' > "$B/pristine/tc-sim/shims/reboot"
+  printf '#!/bin/sh\necho "log: $*" >> /tc-sim/mock/log\n' > "$B/pristine/tc-sim/shims/logger"
+  chmod 755 "$B/pristine/tc-sim/guest.sh" "$B/pristine/tc-sim/shims/"*
+}
+
+# ---- the bench: start a fresh device, drive it, assert ---------------------------------------------------
+MOCK=$B/mock; LOG=$MOCK/log; LEDS=$B/leds; WHITE="$LEDS/white:status"
+STATE=$B/tmp/run/travelcat/state.json; SPOOL=$B/tmp/run/travelcat/cmd
+ENGINE_PID=; PASS=0; FAIL=0; OUT=; RC=
+
+ck() {   # ck <label> <got> <want>
+  if [[ $2 == "$3" ]]; then PASS=$((PASS + 1)); echo "  PASS $1"
+  else FAIL=$((FAIL + 1)); echo "  FAIL $1: got '$2' want '$3'"; fi
+}
+has() {   # has <label> <seconds> <command...> — until it succeeds
+  local label=$1 secs=$2 end=$((SECONDS + $2)); shift 2
+  while ((SECONDS < end)); do "$@" >/dev/null 2>&1 && { PASS=$((PASS + 1)); echo "  PASS $label"; return 0; }; sleep 0.1; done
+  FAIL=$((FAIL + 1)); echo "  FAIL $label (after ${secs}s)"; return 1
+}
+at_state() {   # at_state <label> <seconds> <jq filter on state.json>
+  local end=$((SECONDS + $2))
+  while ((SECONDS < end)); do
+    if [[ -f $STATE ]] && jq -e "$3" "$STATE" >/dev/null 2>&1; then PASS=$((PASS + 1)); echo "  PASS $1"; return 0; fi
+    sleep 0.1
+  done
+  FAIL=$((FAIL + 1)); echo "  FAIL $1 after ${2}s (state.json: $(cat "$STATE" 2>/dev/null))"; return 1
+}
+still() {   # still <label> <seconds> <jq filter> — holds for that long (no periodic transition)
+  local end=$((SECONDS + $2)) ok=yes
+  while ((SECONDS < end)); do jq -e "$3" "$STATE" >/dev/null 2>&1 || { ok=no; break; }; sleep 0.2; done
+  ck "$1" "$ok" yes
+}
+sval() { jq -r "$1" "$STATE" 2>/dev/null; }
+log_line() { grep -n -m1 -- "$1" "$LOG" | cut -d: -f1; }
+log_count() { grep -c -- "$1" "$LOG" || true; }
+spool_count() { find "$SPOOL" -maxdepth 1 -name '*.json' 2>/dev/null | wc -l; }
+rc_links() { find "$B/root/etc/rc.d" -maxdepth 1 -name "*$1*" | wc -l | tr -d ' '; }   # boot/shutdown links of a service
+count_reaches() { [[ $(log_count "$1") -ge $2 ]]; }   # for has: re-read every poll
+spool_empties() { [[ $(spool_count) -eq 0 ]]; }
+uptime_passes() { [[ $(sval .uptime) -gt $1 ]]; }
+
+shq() { printf "'%s'" "${1//\'/\'\\\'\'}"; }
+console() {   # console <tag> <command>: run inside the sandbox; OUT = stdout+stderr, RC = status
+  local tag=$1 cmd=$2 i line
+  rm -f "$MOCK/out/$tag"
+  # shellcheck disable=SC2016   # the quoting is the sandbox shell's to interpret
+  timeout 15 bash -c 'printf "%s\t%s\n" "$1" "$2" > "$3"' _ "$tag" "$cmd" "$MOCK/console.in" || { OUT=''; RC=timeout; return 1; }
+  for ((i = 0; i < 400; i++)); do
+    if [[ -f $MOCK/out/$tag ]]; then
+      line=$(tail -n 1 "$MOCK/out/$tag" 2>/dev/null)
+      if [[ $line == rc=?* ]]; then
+        RC=${line#rc=}; OUT=$(head -n -1 "$MOCK/out/$tag"); return 0
+      fi
+    fi
+    sleep 0.05
+  done
+  OUT=$(cat "$MOCK/out/$tag" 2>/dev/null); RC=timeout; return 1
+}
+drop_action() {   # drop_action <op> <body-json> — straight into the spool, the shape tc-api writes
+  (umask 077; printf '{"op":"%s","body":%s,"ts":%s}\n' "$1" "$2" "$(date +%s)" > "$SPOOL/9$(date +%s%N)-$$-$1.json")   # tc-api's umask
+}
+cgi() {   # cgi <tag> <op> [body] [method] — the real tc-api, the way uhttpd hands it a request
+  local tag=$1 op=$2 body=${3:-'{}'} method=${4:-POST}
+  if [[ $method == GET ]]; then console "$tag" "REQUEST_METHOD=GET QUERY_STRING=op=$op /www/cgi-bin/tc-api"
+  else console "$tag" "printf %s $(shq "$body") | REQUEST_METHOD=$method QUERY_STRING=op=$op /www/cgi-bin/tc-api"; fi
+  OUT=$(echo "$OUT" | tail -n 1)   # the JSON body; the CGI headers are above it
+}
+captive() { echo "$1" > "$MOCK/captive"; }
+doh() { echo "$1" > "$MOCK/doh"; }
+ifstatus() {   # the travelmate uplink interface: a lease or none
+  if [[ $1 == up ]]; then echo '{"up":true,"pending":false,"ipv4-address":[{"address":"10.1.2.3","mask":24}]}' > "$MOCK/ubus/ifstatus.json"
+  else echo '{"up":false,"pending":false,"ipv4-address":[]}' > "$MOCK/ubus/ifstatus.json"; fi
+}
+wifi() {   # wifi none | nosig | assoc — what network.wireless status and iwinfo info report
+  rm -f "$MOCK/ubus/info.json"
+  local sta=''
+  if [[ $1 != none ]]; then
+    sta='{"section":"trm_uplink1","ifname":"phy1-sta0","config":{"mode":"sta","ssid":"Hilton Honors","network":["trm_wwan"]}}'
+    if [[ $1 == assoc ]]; then echo '{"phyname":"phy1","signal":-52}' > "$MOCK/ubus/info.json"; else echo '{"phyname":"phy1","signal":-256}' > "$MOCK/ubus/info.json"; fi
+  fi
+  printf '{"radio0":{"up":true,"pending":false,"interfaces":[{"section":"default_radio0","ifname":"phy0-ap0","config":{"mode":"ap","ssid":"Mochi express"}}]},"radio1":{"up":true,"pending":false,"interfaces":[%s]}}\n' "$sta" > "$MOCK/ubus/wireless.json"
+}
+scan_results() {   # two radios' iwinfo scan: same SSID on both bands, one hidden, one open network
+  cat > "$MOCK/ubus/scan-radio0.json" <<'EOF'
+{"results":{"00:11:22:33:44:00":{"ssid":"Hilton Honors","signal":-67,"channel":6,"encryption":{"enabled":true,"wpa":[2],"authentication":["PSK"],"ciphers":["CCMP"]}},"00:11:22:33:44:01":{"ssid":"","signal":-50,"channel":11,"encryption":{"enabled":false}}}}
+EOF
+  cat > "$MOCK/ubus/scan-radio1.json" <<'EOF'
+{"results":[{"ssid":"Hilton Honors","ssid_hidden":false,"signal":-48,"channel":36,"encryption":{"enabled":true,"wpa":[2,3],"authentication":["PSK","SAE"],"ciphers":["CCMP"]}},{"ssid":"Cafe Free","signal":-77,"channel":40,"encryption":{"enabled":false}}]}
+EOF
+}
+reset_world() {   # a pristine device: fresh rootfs, empty tmpfs, defaults, LED off
+  rm -rf "$B/root" "$B/tmp" "$B/mock" "$B/leds" "$B/noleds"
+  cp -a "$B/pristine" "$B/root"
+  mkdir -p "$B/tmp/run/travelcat/cmd" "$B/mock/ubus" "$B/noleds" "$WHITE"
+  mkfifo "$MOCK/console.in"; : > "$LOG"
+  printf '0\n' > "$WHITE/brightness"; printf '255\n' > "$WHITE/max_brightness"; printf 'none\n' > "$WHITE/trigger"
+  mkdir -p "$LEDS/red:power"; printf '255\n' > "$LEDS/red:power/brightness"; printf 'boot\n' > "$LEDS/red:power/trigger"
+  captive fail; doh ok; wifi none; ifstatus down; scan_results
+}
+boot_box() {   # a device on the bench: the image's own userland, sealed, with a console
+  bwrap --die-with-parent --new-session --unshare-all \
+    --bind "$B/root" / --proc /proc --dev /dev --bind "$B/tmp" /tmp \
+    --bind "${LEDS_MOUNT:-$LEDS}" /sys/class/leds --bind "$MOCK" /tc-sim/mock \
+    --setenv PATH /tc-sim/shims:/usr/sbin:/usr/bin:/sbin:/bin --setenv LC_ALL C \
+    ${CONSOLE_ONLY:+--setenv TC_SIM_CONSOLE_ONLY 1} \
+    --setenv TC_TICK "$TICK" --setenv TC_PROBE_EVERY "$PROBE_EVERY" --setenv TC_DOH_EVERY "$DOH_EVERY" --setenv TC_SCAN_EVERY "$SCAN_EVERY" \
+    --chdir / \
+    /bin/sh /tc-sim/guest.sh > "$B/engine.out" 2>&1 &
+  ENGINE_PID=$!
+}
+boot_bench() { CONSOLE_ONLY=1 boot_box; }   # no engine: for driving tc-api and tc-api alone
+boot_engine() { CONSOLE_ONLY='' boot_box; }   # the engine, exactly as procd starts it
+stop_engine() { [[ -n $ENGINE_PID ]] && { kill "$ENGINE_PID" 2>/dev/null || true; wait "$ENGINE_PID" 2>/dev/null || true; }; ENGINE_PID=; }
+led_seen() {   # led_seen <samples>, 50 ms apart: what the white LED showed — "both" (blinking), "0", "255"
+  local i v seen=''
+  for ((i = 0; i < $1; i++)); do
+    v=$(head -c 3 "$WHITE/brightness" 2>/dev/null); v=${v//$'\n'/}
+    [[ $v == 0 || $v == 255 ]] && [[ " $seen " != *" $v "* ]] && seen="$seen $v"
+    sleep 0.05
+  done
+  case "$seen" in
+  ' 0 255' | ' 255 0') echo both ;;
+  ' 0') echo 0 ;;
+  ' 255') echo 255 ;;
+  *) echo "?($seen)" ;;
+  esac
+}
+online() {   # a normal online device, as fast as the engine gets there
+  wifi assoc; ifstatus up; captive ok
+  at_state "reaches ONLINE" 12 '.state == "ONLINE"'
+}
+run() {   # run <scenario>: a fresh device for each
+  local name=$1 p=$PASS f=$FAIL
+  echo "== $name"
+  stop_engine; reset_world
+  PROBE_EVERY=3 DOH_EVERY=3
+  if "scenario_$name"; then :; else echo "  (scenario aborted)"; fi
+  stop_engine
+  if ((FAIL > f)); then echo "  --- trace (mock/log, tail):"; tail -n 25 "$LOG" | cut -c1-200 | sed 's/^/    /'; fi
+  echo "RESULT $name: pass=$((PASS - p)) fail=$((FAIL - f))"
+}
+
+# ---- scenarios -------------------------------------------------------------------------------------------
+scenario_walk() {
+  boot_engine
+  at_state "no station → OFFLINE" 12 '.state == "OFFLINE"'
+  ck "state.json is a single line without newline breaks (tc-api embeds it whole)" "$(tr -cd '\n' < "$STATE" | wc -l | tr -d ' ')" 0
+  ck "state.json carries exactly the law's keys + update" "$(sval 'keys | sort | join(",")')" "cat,dns_degraded,dns_profile,portal_url,state,update,uplink_ssid,uptime"
+  ck "OFFLINE shape" "$(sval '[.uplink_ssid, .portal_url, .dns_profile, .dns_degraded, .update.available, .update.running, .cat] | map(tostring) | join(" ")')" "null null adguard false false false Mochi"
+  ck "uptime is seconds since boot" "$(sval '(.uptime | type) + " " + (.uptime > 10 | tostring)')" "number true"
+  has "engine start logged" 5 grep -q 'log: -t tc-state engine started' "$LOG"
+
+  wifi assoc; ifstatus down
+  at_state "associated, no lease → ASSOCIATED" 8 '.state == "ASSOCIATED"'
+  ck "uplink_ssid is the station's SSID" "$(sval .uplink_ssid)" "Hilton Honors"
+  has "transition logged" 3 grep -q 'OFFLINE -> ASSOCIATED' "$LOG"
+
+  ifstatus up; captive portal
+  at_state "lease + redirect → PORTAL" 8 '.state == "PORTAL"'
+  ck "portal_url is the redirect Location" "$(sval .portal_url)" "http://portal.example.net/login"
+  has "transition logged" 3 grep -q 'ASSOCIATED -> PORTAL' "$LOG"
+
+  local up0; up0=$(sval .uptime)
+  captive ok
+  at_state "sign-in done → ONLINE within seconds" 6 '.state == "ONLINE"'
+  ck "portal_url clears on ONLINE" "$(sval .portal_url)" "null"
+  ck "dns_degraded false" "$(sval .dns_degraded)" "false"
+  sleep 2.5
+  ck "state.json keeps being rewritten every pass" "$([[ $(sval .uptime) -ge $((up0 + 2)) ]] && echo yes || echo no)" yes
+
+  wifi none
+  at_state "wifi lost → OFFLINE" 6 '.state == "OFFLINE"'
+  has "transition logged" 3 grep -q 'ONLINE -> OFFLINE' "$LOG"
+
+  wifi nosig; ifstatus up; captive ok
+  still "a station that is not associated (no signal) is OFFLINE, lease or not" 3 '.state == "OFFLINE"'
+
+  wifi assoc
+  at_state "back → ONLINE" 8 '.state == "ONLINE"'
+  ck "no edge skips ASSOCIATED: entered first, then judged" "$(grep -- '->' "$LOG" | tail -n 2 | tr '\n' ';')" "log: -t tc-state OFFLINE -> ASSOCIATED;log: -t tc-state ASSOCIATED -> ONLINE;"
+
+  ifstatus down
+  at_state "lease lost → ASSOCIATED" 6 '.state == "ASSOCIATED"'
+  has "transition logged" 3 grep -q 'ONLINE -> ASSOCIATED' "$LOG"
+
+  ifstatus up; captive fail
+  still "probe unreachable → ASSOCIATED" 5 '.state == "ASSOCIATED"'
+  captive portal; at_state "redirect → PORTAL" 8 '.state == "PORTAL"'
+  captive fail
+  still "one lost probe keeps PORTAL" 2 '.state == "PORTAL"'
+  at_state "two lost probes → ASSOCIATED" 8 '.state == "ASSOCIATED"'
+  captive ok; at_state "→ ONLINE" 8 '.state == "ONLINE"'
+  captive portal; at_state "portal session expires → PORTAL" 8 '.state == "PORTAL"'
+  has "transition logged" 3 grep -q 'ONLINE -> PORTAL' "$LOG"
+  wifi none; at_state "wifi lost from PORTAL → OFFLINE" 6 '.state == "OFFLINE"'
+}
+
+scenario_adopt() {   # the engine makes itself the only writer of dnsmasq and the DoH proxy
+  reset_world; boot_bench   # what a boot leaves when the stock DoH service ran first
+  console s0 'uci set dhcp.@dnsmasq[0].noresolv=1; uci add_list dhcp.@dnsmasq[0].server="/use-application-dns.net/"; uci add_list dhcp.@dnsmasq[0].server="127.0.0.1#5053"; uci add_list dhcp.@dnsmasq[0].doh_server="127.0.0.1#5053"; uci set dhcp.@dnsmasq[0].doh_backup_noresolv=-1; uci commit dhcp'
+  ck "the setup: service enabled, its Cloudflare + Google instances, dnsmasq bent to them" "$(rc_links https-dns-proxy) $(grep -c '^config https-dns-proxy' "$B/root/etc/config/https-dns-proxy") $(grep -c -E 'doh_|noresolv|list server' "$B/root/etc/config/dhcp")" "2 2 5"
+  stop_engine; boot_engine
+  at_state "engine is up" 12 '.state == "OFFLINE"'
+  local order; order=$(grep -n -E '^https-dns-proxy (stop|disable)$' "$LOG" | cut -d: -f2- | tr '\n' ' ')
+  ck "stock DoH service stopped, then disabled at start" "$order" "https-dns-proxy stop https-dns-proxy disable "
+  ck "its boot and shutdown links are gone" "$(rc_links https-dns-proxy)" 0
+  ck "its instances are gone while not ONLINE" "$(grep -c '^config https-dns-proxy' "$B/root/etc/config/https-dns-proxy")" 0
+  ck "it will not rewrite dnsmasq any more" "$(sed -n "s/^	option dnsmasq_config_update '\(.*\)'$/\1/p" "$B/root/etc/config/https-dns-proxy")" ""
+  ck "dhcp has no DoH leftovers" "$(grep -c -E 'doh_|noresolv|list server' "$B/root/etc/config/dhcp")" 0
+  ck "dnsmasq was told: DHCP-learned" "$(log_count 'dnsmasq-conf noresolv= server=')" 1
+  ck "travel.cat record survives" "$(grep -c "list address '/travel.cat/192.168.77.1'" "$B/root/etc/config/dhcp")" 1
+  ck "action spool is anyone-writable, only the engine consumes" "$(stat -c %a "$SPOOL")" 1777
+}
+
+scenario_dns() {   # DESIGN §3: five profiles, one DoH instance, dnsmasq forwards only to it
+  boot_engine; online
+  ck "AdGuard is the default, on 127.0.0.1:5353" "$(log_count 'doh-instance url=https://dns.adguard-dns.com/dns-query bootstrap=94.140.14.14,94.140.15.15 port=5353 instances=1')" 1
+  ck "dnsmasq forwards only to it" "$(log_count 'dnsmasq-conf noresolv=1 server=127.0.0.1#5353')" 1
+  console c1 'uci -q get dhcp.@dnsmasq[0].noresolv; uci -q get dhcp.@dnsmasq[0].server; uci -q get dhcp.@dnsmasq[0].address; uci -q get dhcp.@dnsmasq[0].resolvfile'
+  ck "in uci: noresolv / server / travel.cat / resolvfile kept" "$(echo "$OUT" | tr '\n' ' ')" "1 127.0.0.1#5353 /travel.cat/192.168.77.1 /tmp/resolv.conf.d/resolv.conf.auto "
+  local p name url boot n=1
+  for p in 'cloudflare https://cloudflare-dns.com/dns-query 1.1.1.1,1.0.0.1' 'google https://dns.google/dns-query 8.8.8.8,8.8.4.4' \
+           'quad9 https://dns.quad9.net/dns-query 9.9.9.9,149.112.112.112'; do
+    read -r name url boot <<<"$p"; n=$((n + 1))
+    drop_action dns.set "{\"profile\":\"$name\"}"
+    at_state "dns.set $name lands in state.json" 6 ".dns_profile == \"$name\""
+    ck "…and the DoH instance is $name" "$(log_count "doh-instance url=$url bootstrap=$boot port=5353 instances=1")" 1
+    ck "…still one instance, dnsmasq still on it" "$(log_count 'dnsmasq-conf noresolv=1 server=127.0.0.1#5353')" "$n"
+  done
+  drop_action dns.set '{"profile":"router"}'
+  at_state "router's own = DHCP-learned" 6 '.dns_profile == "router"'
+  ck "proxy stopped after the switch back to DHCP DNS" "$(grep -n -E '^https-dns-proxy (stop|start)$' "$LOG" | tail -n 1 | cut -d: -f2)" "https-dns-proxy stop"
+  ck "no static forwarders left" "$(log_count 'dnsmasq-conf noresolv= server=')" 1
+  ck "not degraded (there is nothing to degrade)" "$(sval .dns_degraded)" "false"
+  drop_action dns.set '{"profile":"adguard"}'
+  at_state "back to AdGuard" 6 '.dns_profile == "adguard" and .dns_degraded == false'
+  ck "re-asserted" "$(log_count 'doh-instance url=https://dns.adguard-dns.com/dns-query')" 2
+  local n_quad; n_quad=$(log_count 'curl https://dns.quad9.net'); sleep 3
+  ck "no DoH check while on 'router'" "$(log_count 'curl https://dns.quad9.net')" "$n_quad"
+}
+
+scenario_portal_dance() {   # DESIGN §3.1: DHCP DNS while ASSOCIATED/PORTAL, the profile back on ONLINE
+  boot_engine; wifi assoc; ifstatus down
+  at_state "ASSOCIATED" 8 '.state == "ASSOCIATED"'
+  ck "ASSOCIATED: DHCP-learned DNS, proxy stopped" "$(log_count 'dnsmasq-conf noresolv= server=') $(log_count '^https-dns-proxy start$')" "1 0"
+  ifstatus up; captive portal; at_state "PORTAL" 8 '.state == "PORTAL"'
+  ck "PORTAL: still no encrypted DNS" "$(log_count '^https-dns-proxy start$')" 0
+  captive ok; at_state "ONLINE" 6 '.state == "ONLINE"'
+  ck "ONLINE: proxy started" "$(log_count '^https-dns-proxy start$')" 1
+  ck "ONLINE: dnsmasq on the proxy" "$(log_count 'dnsmasq-conf noresolv=1 server=127.0.0.1#5353')" 1
+  ck "dns_degraded false" "$(sval .dns_degraded)" "false"
+  captive portal; at_state "session expires → PORTAL" 8 '.state == "PORTAL"'
+  ck "PORTAL: forwarders cleared again" "$(log_count 'dnsmasq-conf noresolv= server=')" 2
+  ck "PORTAL: proxy stopped again" "$(log_count '^https-dns-proxy stop$')" 2
+  local s1 d1 d2 k2 order=no
+  s1=$(grep -n '^https-dns-proxy start$' "$LOG" | head -n 1 | cut -d: -f1); d1=$(grep -n 'dnsmasq-conf noresolv=1' "$LOG" | head -n 1 | cut -d: -f1)
+  d2=$(grep -n 'dnsmasq-conf noresolv= server=' "$LOG" | tail -n 1 | cut -d: -f1); k2=$(grep -n '^https-dns-proxy stop$' "$LOG" | tail -n 1 | cut -d: -f1)
+  [[ $s1 -lt $d1 && $d1 -lt $d2 && $d2 -lt $k2 ]] && order=yes
+  ck "in: the proxy listens before dnsmasq points at it; out: dnsmasq leaves before it stops" "$order (lines $s1 $d1 $d2 $k2)" "yes (lines $s1 $d1 $d2 $k2)"
+  captive ok; at_state "ONLINE again" 6 '.state == "ONLINE"'
+  ck "profile re-asserted" "$(log_count '^https-dns-proxy start$') $(log_count 'doh-instance url=https://dns.adguard-dns.com/dns-query')" "2 2"
+}
+
+scenario_degraded() {   # DESIGN §3.2: two failures → the network's DNS + the chip; two recoveries → back
+  boot_engine; wifi assoc; ifstatus up; captive ok; doh ok
+  at_state "ONLINE with the endpoint answering" 12 '.state == "ONLINE"' and .dns_degraded == false
+  local n0; n0=$(log_count 'curl https://dns.adguard-dns.com')
+  doh fail
+  has "first failed check happens" 8 count_reaches 'curl https://dns.adguard-dns.com' "$((n0 + 1))"
+  ck "one failure is not a verdict" "$(sval .dns_degraded)" "false"
+  at_state "second failure → degraded" 8 '.dns_degraded == true'
+  ck "dnsmasq fell back to DHCP-learned DNS" "$(log_count 'dnsmasq-conf noresolv= server=')" 1
+  ck "proxy stopped" "$(log_count '^https-dns-proxy stop$')" 2
+  has "logged for the owner" 2 grep -q 'private DNS unreachable' "$LOG"
+  still "still ONLINE (the giftee keeps browsing)" 2 '.state == "ONLINE" and .dns_degraded == true'
+  doh ok
+  at_state "endpoint back → profile re-asserted" 12 '.dns_degraded == false'
+  ck "proxy started again" "$(log_count '^https-dns-proxy start$')" 2
+  has "logged for the owner" 2 grep -q 'private DNS is back' "$LOG"
+
+  wifi none; at_state "offline" 6 '.state == "OFFLINE"'
+  doh fail; captive ok; wifi assoc; ifstatus up
+  at_state "endpoint dead on arrival: ONLINE, degraded, never a dead DNS" 12 '.state == "ONLINE" and .dns_degraded == true'
+  ck "the profile was never switched in" "$(log_count '^https-dns-proxy start$') $(log_count 'dnsmasq-conf noresolv=1')" "2 2"
+  ck "state still names the chosen profile" "$(sval '[.dns_profile, .dns_degraded] | join(" ")')" "adguard true"
+  has "spool empty" 1 spool_empties
+}
+
+scenario_actions() {
+  # Part A — the engine is not running: what tc-api leaves in the spool can be inspected before tc-state drains it
+  reset_world; boot_bench
+  drop_action network.scan '{}'
+  console x0 '/usr/bin/tc-state drain'   # so the first join knows which radio hears the network
+  has "picker list from a scan" 10 jq -e 'length > 0' "$B/tmp/run/travelcat/networks.json"
+  cgi a1 dns.set '{"profile":"cloudflare"}'
+  ck "POST dns.set is queued" "$OUT" '{"ok":true,"queued":true}'
+  cgi a2 walkthrough.done '{}'; ck "POST walkthrough.done is queued (the CGI commits nothing itself)" "$OUT" '{"ok":true,"queued":true}'
+  cgi a3 network.join '{"ssid":"Hilton Honors","psk":"hotel-psk-123"}'
+  cgi a4 network.join '{"ssid":"Bad Pass","psk":"short"}'
+  cgi a5 rename '{"family_name":"Miller"}'
+  cgi a6 tier.set '{"tier":"basic"}'
+  cgi a7 tier.set '{"tier":"boss"}'
+  cgi a8 led.set '{"night":true}'
+  cgi a11 reboot '{}'
+  drop_action dns.set '{"profile":"nope"}'
+  cgi a9 update.install '{}'
+  ck "update.install without the slider: refused, nothing queued" "$OUT" '{"error":"admin","hint":"flip the side switch (60s)"}'
+  cgi a10 speedtest '{}'; ck "an op no engine implements is not queued" "$OUT" '{"error":"unknown op"}'
+  cgi a12 state '{}' GET
+  ck "GET state before any engine ran still answers a complete shape" "$(echo "$OUT" | jq -c '[.state, .walkthrough_done, .dns_profile, .cat, (.networks | length)]')" '["OFFLINE",false,"adguard","Mochi",2]'
+  ck "ten actions wait in the spool" "$(spool_count)" 10
+  ck "spool files are owner-only (a join carries a PSK)" "$(find "$SPOOL" -name '*.json' -perm /044 | wc -l)" 0
+  ck "spool file is the JSON tc-state parses" "$(cat "$SPOOL"/*-walkthrough.done.json | jq -c '[.op, .body, (.ts | type)]')" '["walkthrough.done",{},"number"]'
+  ck "and each is complete: written under a hidden name, renamed whole" "$(find "$SPOOL" -name '.*' | wc -l)" 0
+  stop_engine
+
+  # Part B — the engine drains: applied or refused, never left behind
+  boot_engine
+  has "spool drained" 10 spool_empties
+  at_state "first pass published" 10 '.state == "OFFLINE"'
+  ck "dns.set applied: state.json" "$(sval .dns_profile)" "cloudflare"
+  ck "dns.set applied: uci" "$(sed -n "s/^	option dns_profile '\(.*\)'$/\1/p" "$B/root/etc/config/travelcat")" "cloudflare"
+  ck "bad profile refused: uci keeps one profile, the log says why" "$(grep -c "dns_profile" "$B/root/etc/config/travelcat") $(log_count 'action refused: dns.set with an unknown profile')" "1 1"
+  ck "settings file stays readable by the unprivileged CGI" "$(stat -c %a "$B/root/etc/config/travelcat")" 644
+  ck "walkthrough.done persisted by the engine" "$(grep -c "walkthrough_done '1'" "$B/root/etc/config/travelcat")" 1
+  ck "rename + tier.set persisted" "$(grep -c -E "family_name 'Miller'|option tier 'basic'" "$B/root/etc/config/travelcat")" 2
+  ck "bad tier refused" "$(grep -c "option tier 'boss'" "$B/root/etc/config/travelcat") $(log_count 'action refused: tier.set with an unknown tier')" "0 1"
+  ck "led.set persisted (night)" "$(grep -c "led_night '1'" "$B/root/etc/config/travelcat")" 1
+  ck "night mode: LED off, and says so" "$(tr -d '\n' < "$WHITE/brightness") $(tr -d '\n' < "$B/tmp/run/travelcat/led.mode")" "0 NIGHT"
+  # shellcheck disable=SC2016   # quoted for the sandbox shell: $(…) and \n are its business
+  console b1 'for s in $(uci show travelmate | sed -n "s/^travelmate\.\([^.]*\)=uplink$/\1/p"); do echo "uplink $s $(uci -q get travelmate.$s.device) $(uci -q get travelmate.$s.ssid) $(uci -q get travelmate.$s.enabled)"; done; for s in $(uci show wireless | sed -n "s/^wireless\.\([^.]*\)=wifi-iface$/\1/p"); do echo "sta $s $(uci -q get wireless.$s.device) $(uci -q get wireless.$s.mode) $(uci -q get wireless.$s.ssid) $(uci -q get wireless.$s.encryption) key=$(uci -q get wireless.$s.key) net=$(uci -q get wireless.$s.network) disabled=$(uci -q get wireless.$s.disabled)"; done'
+  ck "network.join: travelmate set up on first use" "$(log_count 'travelmate setup') $(sed -n "s/^	option trm_enabled '\(.*\)'$/\1/p" "$B/root/etc/config/travelmate") $(sed -n "s/^	option trm_iface '\(.*\)'$/\1/p" "$B/root/etc/config/travelmate")" "1 1 trm_wwan"
+  # shellcheck disable=SC2016   # quoted for the sandbox shell: $(…) and \n are its business
+  ck "network.join: travelmate's own shape — an uplink section and a station, on the radio the scan heard best" "$(echo "$OUT" | grep -E '^(uplink|sta trm_uplink)')" "$(printf 'uplink @uplink[0] radio1 Hilton Honors 1\nsta trm_uplink1 radio1 sta Hilton Honors psk2 key=hotel-psk-123 net=trm_wwan disabled=1')"
+  ck "the AP interfaces are not touched" "$(echo "$OUT" | grep -c '^sta default_radio')" 2
+  ck "the PSK never reaches the log" "$(grep -c 'hotel-psk' "$LOG")" 0
+  ck "network.join with a short PSK refused, nothing added" "$(cat "$B/root/etc/config/travelmate" "$B/root/etc/config/wireless" | grep -c 'Bad Pass') $(log_count 'action refused: network.join psk must be 8..63 characters')" "0 1"
+  ck "travelmate restarted to pick the uplink up" "$(log_count 'travelmate restart')" 1
+  ck "reboot: straight" "$(log_count 'log: -t tc-state rebooting') $(log_count '^reboot$')" "1 1"
+
+  cgi b2 led.set '{"night":false}'
+  has "night mode off: the state's pattern is back" 6 grep -q '^OFFLINE$' "$B/tmp/run/travelcat/led.mode"
+  local n0; n0=$(log_count '^scan radio1$')
+  cgi b3 network.scan '{}'
+  has "scan asked of both radios" 10 bash -c "grep -q '^scan radio0$' '$LOG' && test \$(grep -c '^scan radio1$' '$LOG') -gt $n0"
+  has "picker list: one entry per SSID, strongest hit, four bars" 10 jq -e '. == [{"ssid":"Hilton Honors","bars":4,"locked":true,"radio":"radio1"},{"ssid":"Cafe Free","bars":2,"locked":false,"radio":"radio1"}]' "$B/tmp/run/travelcat/networks.json"
+  cgi b4 state '{}' GET
+  ck "GET state serves the picker list through the CGI" "$(echo "$OUT" | jq -c '.networks')" '[{"ssid":"Hilton Honors","bars":4,"locked":true,"radio":"radio1","current":false},{"ssid":"Cafe Free","bars":2,"locked":false,"radio":"radio1","current":false}]'
+  cgi b5 network.join '{"ssid":"Cafe Free"}'
+  has "open network joined" 8 count_reaches '^travelmate restart$' 2
+  # shellcheck disable=SC2016   # quoted for the sandbox shell: $(…) and \n are its business
+  console b6 'for s in $(uci show travelmate | sed -n "s/^travelmate\.\([^.]*\)=uplink$/\1/p"); do echo "uplink $s $(uci -q get travelmate.$s.device) $(uci -q get travelmate.$s.ssid)"; done; for s in $(uci show wireless | sed -n "s/^wireless\.\([^.]*\)=wifi-iface$/\1/p"); do echo "sta $s $(uci -q get wireless.$s.device) $(uci -q get wireless.$s.ssid) $(uci -q get wireless.$s.encryption) key=$(uci -q get wireless.$s.key)"; done'
+  # shellcheck disable=SC2016   # quoted for the sandbox shell: $(…) and \n are its business
+  ck "open uplink: encryption none, no key, on the radio it was heard on" "$(echo "$OUT" | grep -E '^(uplink|sta trm_uplink)' | sort)" "$(printf 'sta trm_uplink1 radio1 Hilton Honors psk2 key=hotel-psk-123\nsta trm_uplink2 radio1 Cafe Free none key=\nuplink @uplink[0] radio1 Hilton Honors\nuplink @uplink[1] radio1 Cafe Free')"
+  cgi b7 network.forget '{"ssid":"Hilton Honors"}'
+  has "forgotten" 10 grep -q "uplink forgotten: 'Hilton Honors'" "$LOG"
+  # shellcheck disable=SC2016   # quoted for the sandbox shell: $(…) and \n are its business
+  console b8 'echo "$(uci show travelmate | grep -c "Hilton Honors") $(uci show wireless | grep -c "Hilton Honors") $(uci show travelmate | grep -c "Cafe Free")"'
+  ck "its uplink and station are gone; the other network stays" "$OUT" "0 0 1"
+  ck "travelmate restarted after each change" "$(log_count 'travelmate restart')" 3
+
+  # portal.check: a forced probe with nothing else changed (PROBE_EVERY is far away here)
+  PROBE_EVERY=600; stop_engine; boot_engine
+  online
+  captive portal
+  still "no periodic probe due: ONLINE stays until asked" 2 '.state == "ONLINE"'
+  drop_action portal.check '{}'
+  at_state "portal.check forces the probe → PORTAL" 5 '.state == "PORTAL"'
+}
+
+scenario_led() {   # the DESIGN §2.3 table, on the white LED; the red one is never touched
+  boot_engine
+  has "OFFLINE pattern" 8 grep -q '^OFFLINE$' "$B/tmp/run/travelcat/led.mode"
+  ck "OFFLINE: slow double-blink (a background process toggles the LED)" "$(led_seen 68)" both
+  ck "the stock trigger is detached" "$(tr -d '\n' < "$WHITE/trigger")" none
+  wifi assoc; ifstatus down
+  has "ASSOCIATED pattern" 8 grep -q '^ASSOCIATED$' "$B/tmp/run/travelcat/led.mode"
+  ck "ASSOCIATED: slow pulse" "$(led_seen 48)" both
+  ifstatus up; captive portal; at_state "PORTAL" 8 '.state == "PORTAL"'
+  ck "PORTAL pattern" "$(tr -d '\n' < "$B/tmp/run/travelcat/led.mode")" PORTAL
+  ck "PORTAL: quick double-blink" "$(led_seen 48)" both
+  captive ok; at_state "ONLINE" 6 '.state == "ONLINE"'
+  ck "ONLINE pattern" "$(tr -d '\n' < "$B/tmp/run/travelcat/led.mode")" ONLINE
+  ck "ONLINE: solid, no blinker left running" "$(led_seen 30)" 255
+  drop_action led.set '{"night":true}'
+  has "night mode" 6 grep -q '^NIGHT$' "$B/tmp/run/travelcat/led.mode"
+  ck "night mode: LED off entirely" "$(led_seen 24)" 0
+  drop_action led.set '{"night":false}'
+  has "morning again" 6 grep -q '^ONLINE$' "$B/tmp/run/travelcat/led.mode"
+  ck "red power LED untouched" "$(tr -d '\n' < "$LEDS/red:power/brightness") $(tr -d '\n' < "$LEDS/red:power/trigger")" "255 boot"
+}
+
+scenario_update() {   # DESIGN §4.1: check counts packages; install is packages only and needs the slider
+  boot_engine
+  cat > "$MOCK/upgradable" <<'EOF'
+busybox-1.37.0-r7 mipsel_24kc {feeds/base/utils/busybox} (GPL-2.0) [installed]
+kmod-nft-core-6.12.112-r1 mipsel_24kc {feeds/base/kernel/linux} (GPL-2.0) [installed]
+curl-8.23.0-r2 mipsel_24kc {feeds/base/network/curl} (GPL-2.0) [installed]
+kernel-6.12.112-r2 mipsel_24kc {feeds/base/kernel/linux} (GPL-2.0) [installed]
+EOF
+  printf '%s\n' busybox curl kmod-nft-core base-files libcurl4 > "$MOCK/installed"
+  drop_action update.check '{}'
+  at_state "update.check: count in state.json" 10 '.update.count == 2 and .update.available == true and .update.running == false'
+  ck "apk update && apk list --upgradable, then names resolved with apk info" "$(grep -o -E '^apk (update|list --upgradable)$' "$LOG" | tr '\n' ' ')" "apk update apk list --upgradable "
+  ck "kernel and kmods are never package-upgraded: the list is the two userland packages" "$(tr '\n' ' ' < "$B/tmp/run/travelcat/update.pkgs")" "busybox curl "
+  ck "counted for the owner" "$(log_count 'update check: 2 package(s)')" 1
+  drop_action update.install '{}'
+  has "refused without the slider" 6 grep -q 'action refused: update.install without an admin grant' "$LOG"
+  ck "nothing installed" "$(log_count 'apk upgrade')" 0
+  touch "$B/tmp/run/travelcat/admin.token"   # the side-switch handler's grant: a fresh admin.token
+  cgi u1 update.install '{}'
+  ck "with the slider: tc-api queues it" "$OUT" '{"ok":true,"queued":true}'
+  at_state "installing: running in state.json" 6 '.update.running == true'
+  ck "rapid blink while a package update installs" "$(tr -d '\n' < "$B/tmp/run/travelcat/led.mode") $(led_seen 20)" "UPDATE both"
+  drop_action reboot '{}'
+  has "reboot refused during the update" 4 grep -q 'action refused: reboot during a package update' "$LOG"
+  has "apk upgrade with exactly the checked list" 12 grep -q '^apk upgrade --timeout 60 busybox curl$' "$LOG"
+  has "then it restarts itself" 12 bash -c "grep -q 'package update installed, rebooting' '$LOG' && grep -q '^reboot$' '$LOG'"
+  ck "one reboot only: the refused one left no trace" "$(log_count '^reboot$')" 1
+  echo fail > "$MOCK/apk-update"
+  drop_action update.check '{}'
+  has "a failed index refresh is said out loud, the last result stands" 6 grep -q 'update check failed' "$LOG"
+  ck "count unchanged" "$(sval .update.count)" 2
+  ck "no firmware tool is ever called by the engine" "$(grep -c -E 'sysupgrade|apk upgrade .*kernel|apk upgrade .*kmod' "$LOG" || true)" 0
+}
+
+scenario_init() {   # /etc/init.d/tc-state: syntax, boot order, and what it hands procd
+  boot_bench
+  console i1 'sh -n /etc/init.d/tc-state; echo "syntax=$?"; /etc/init.d/tc-state enabled; echo "enabled=$?"; ls /etc/rc.d | sort | sed -n "/^S96led$/,/^S98sysntpd$/p" | tr "\n" " "'
+  ck "init script parses and is enabled" "$(echo "$OUT" | head -n 2 | tr '\n' ' ')" "syntax=0 enabled=0 "
+  ck "it starts after the stock led service (so nothing re-claims the status LED)" "$(echo "$OUT" | sed -n '3p' | sed 's/ $//')" "S96led S97tc-state S98sysntpd"
+  rm -f "$MOCK/procd.log"
+  console i2 '/etc/init.d/tc-state start; echo "start=$?"'
+  ck "start hands procd one instance" "$OUT" "start=0"
+  ck "…that runs the engine, with respawn, stderr to syslog" "$(jq -c '.instances | to_entries[0].value | {command, respawn, stderr}' "$MOCK/procd.log" 2>/dev/null)" '{"command":["/usr/bin/tc-state"],"respawn":["3600","5","5"],"stderr":true}'
+  stop_engine; boot_engine
+  at_state "and the engine it starts runs" 10 '.state == "OFFLINE"'
+}
+
+scenario_api() {   # web/js/app.js is the contract: every field it reads and op it posts exists in tc-api
+  boot_engine; scan_results
+  drop_action network.scan '{}'
+  online
+  has "scan done" 10 test -s "$B/tmp/run/travelcat/networks.json"
+  drop_action dns.set '{"profile":"quad9"}'; drop_action rename '{"family_name":"Miller"}'; drop_action tier.set '{"tier":"basic"}'; drop_action walkthrough.done '{}'
+  has "settings actions drained" 10 spool_empties
+  at_state "…and published" 6 '.dns_profile == "quad9"'
+  cgi s1 state '{}' GET
+  local body; body=$(echo "$OUT" | tail -n 1)
+  ck "GET state answers JSON" "$(echo "$body" | jq -r 'type' 2>/dev/null)" object
+  local f missing=''
+  while IFS= read -r f; do   # st.<field> as the render functions read it
+    echo "$body" | jq -e "has(\"$f\")" >/dev/null 2>&1 || missing="$missing $f"
+  done < <(grep -o -E '\bst\.[a-z_]+' web/js/app.js | cut -d. -f2 | sort -u)
+  while IFS= read -r f; do   # S.state.<field>: what tick() merges and the rest reads
+    echo "$body" | jq -e "has(\"$f\")" >/dev/null 2>&1 || missing="$missing $f"
+  done < <(grep -o -E '\bS\.state\.[a-z_]+' web/js/app.js | cut -d. -f3 | sort -u)
+  ck "every state field app.js reads is in the answer" "${missing:-none}" none
+  ck "…with the shapes it assumes: update flags, network rows, booleans" "$(echo "$body" | jq -c '[(.update | has("available") and has("running")), (.networks | map(has("ssid") and has("bars") and has("locked") and has("current")) | all), (.dns_degraded | type), (.walkthrough_done | type), (.led_night | type)]')" '[true,true,"boolean","boolean","boolean"]'
+  ck "the engine's own values came through untouched" "$(echo "$body" | jq -c '{state, uplink_ssid, dns_profile, dns_degraded, cat}')" "$(jq -c '{state, uplink_ssid, dns_profile, dns_degraded, cat}' "$STATE")"
+  ck "the uci the engine wrote came through" "$(echo "$body" | jq -c '{tier, family_name, walkthrough_done, led_night}')" '{"tier":"basic","family_name":"Miller","walkthrough_done":true,"led_night":false}'
+  ck "unit info came through" "$(echo "$body" | jq -c '{cat, display_name, hostname}')" '{"cat":"Mochi","display_name":"Mochi","hostname":"mochi"}'
+  ck "the connected network is marked" "$(echo "$body" | jq -c '.networks | map({ssid, current})')" '[{"ssid":"Hilton Honors","current":true},{"ssid":"Cafe Free","current":false}]'
+  local op bad=''
+  while IFS= read -r op; do
+    [[ $op == state ]] && continue
+    case $op in   # what app.js would send for it
+      dns.set) cgi "op_$op" "$op" '{"profile":"quad9"}' ;;
+      rename) cgi "op_$op" "$op" '{"family_name":"Miller"}' ;;
+      tier.set) cgi "op_$op" "$op" '{"tier":"basic"}' ;;
+      network.forget) cgi "op_$op" "$op" '{"ssid":"Nobody Knows"}' ;;
+      *) cgi "op_$op" "$op" '{}' ;;
+    esac
+    if [[ $op == speedtest || $op == reset.armed ]]; then   # scaffold ops: nothing behind them yet (DESIGN §8 speed chip, slider token)
+      echo "$OUT" | grep -q '"error":"unknown op"' || bad="$bad $op(answer)"
+    elif [[ $op == admin.request ]]; then
+      echo "$OUT" | grep -q '"granted":false' || bad="$bad $op"
+    elif [[ $op == update.install ]]; then
+      echo "$OUT" | grep -q '"error":"admin"' || bad="$bad $op"
+    else
+      echo "$OUT" | grep -q '"queued":true' || bad="$bad $op"
+    fi
+  done < <(grep -o -E "api\('[a-z.]+'" web/js/app.js | cut -d"'" -f2 | sort -u)
+  ck "every op app.js posts is answered by name by tc-api" "${bad:-none}" none
+  ck "…and what they asked for is in uci" "$(grep -c -E "dns_profile 'quad9'|family_name 'Miller'|option tier 'basic'|walkthrough_done '1'" "$B/root/etc/config/travelcat")" 4
+  has "…walkthrough.done among them" 3 grep -q "walkthrough_done '1'" "$B/root/etc/config/travelcat"
+  ck "five profiles, and app.js's list is the engine's list" "$(grep -o -E "id: '[a-z0-9]+'" web/js/app.js | cut -d"'" -f2 | sort | tr '\n' ' ')" "adguard cloudflare google quad9 router "
+}
+
+scenario_generic() {   # the identity-less image, a board without the LED: the engine still works
+  rm -f "$B/root/etc/travelcat/unit.json" "$B/root/etc/travelcat/unit.conf"
+  LEDS_MOUNT=$B/noleds boot_engine
+  at_state "runs without a status LED and without identity" 12 '.state == "OFFLINE"'
+  ck "cat is honestly null" "$(sval '.cat')" null
+  ck "the pattern is still decided (for the PWA/diagnostics)" "$(tr -d '\n' < "$B/tmp/run/travelcat/led.mode")" OFFLINE
+  local u0; u0=$(sval .uptime)
+  has "state.json keeps being rewritten" 6 uptime_passes "$u0"
+  online
+  ck "reaches ONLINE the same" "$(sval '.state')" ONLINE
+  cgi g1 state '{}' GET
+  ck "CGI: no unit info, still a complete answer" "$(echo "$OUT" | tail -n 1 | jq -c '{cat, display_name, hostname, state, walkthrough_done}')" '{"cat":null,"display_name":null,"hostname":null,"state":"ONLINE","walkthrough_done":false}'
+}
+
+scenario_restart() {   # nothing needs saving: a restarted engine rebuilds everything from uci + the live system
+  boot_engine; online
+  ck "online with AdGuard" "$(log_count 'doh-instance url=https://dns.adguard-dns.com/dns-query')" 1
+  drop_action dns.set '{"profile":"quad9"}'
+  at_state "profile changed" 6 '.dns_profile == "quad9"'
+  stop_engine
+  ck "a stale state file is what the CGI serves meanwhile" "$(sval .state)" ONLINE
+  boot_engine
+  has "the new engine is up" 10 count_reaches 'log: -t tc-state engine started' 2
+  has "…and asserts the profile it finds in uci" 12 count_reaches 'doh-instance url=https://dns.quad9.net/dns-query' 2
+  at_state "ONLINE, same profile, not degraded" 6 '.state == "ONLINE" and .dns_profile == "quad9" and .dns_degraded == false'
+  ck "the DoH service is adopted again, then the chosen profile asserted" "$(grep -E '^https-dns-proxy (stop|disable|start)$' "$LOG" | tail -n 3 | tr '\n' ' ')" "https-dns-proxy stop https-dns-proxy disable https-dns-proxy start "
+}
+
+scenario_drain() {   # tc-state drain: the spool consumed once, no engine, no network, no LED
+  reset_world; boot_bench
+  drop_action walkthrough.done '{}'
+  drop_action dns.set '{"profile":"google"}'
+  drop_action network.scan '{}'
+  console d1 '/usr/bin/tc-state drain; echo "drain=$?"'
+  ck "drain exits 0" "$OUT" "drain=0"
+  ck "applied through the image's own uci" "$(grep -c -E "walkthrough_done '1'|dns_profile 'google'" "$B/root/etc/config/travelcat")" 2
+  ck "spool empty" "$(spool_count)" 0
+  ck "no service was touched" "$(grep -c -E '^(dnsmasq|https-dns-proxy|travelmate|reboot) ' "$LOG")" 0
+  ck "LED untouched" "$(tr -d '\n' < "$WHITE/trigger") $(tr -d '\n' < "$WHITE/brightness")" "none 0"
+}
+
+# ---- main -------------------------------------------------------------------------------------------------
+SCENARIOS=(walk adopt dns portal_dance degraded actions led update init api generic restart drain)
+if [[ ${1:-} == list ]]; then printf '%s\n' "${SCENARIOS[@]}"; exit 0; fi
+if [[ ${1:-} == bench ]]; then   # bench '<command>' — one command on a fresh device (engine off), for writing scenarios
+  [[ $# -eq 2 ]] || { echo "usage: $0 bench '<command>'" >&2; exit 2; }
+  stage; stop_engine; reset_world; boot_bench; console out "$2"; echo "$OUT"; stop_engine
+  [[ $RC != timeout ]] || { echo "console timed out" >&2; exit 1; }
+  exit 0
+fi
+want=("$@"); [[ $# -eq 0 ]] && want=("${SCENARIOS[@]}")
+stage
+BAD=0
+for s in "${want[@]}"; do
+  if ! declare -F "scenario_$s" >/dev/null; then echo "== $s: no such scenario (try: $0 list)" >&2; BAD=$((BAD + 1)); continue; fi
+  run "$s" || BAD=$((BAD + 1))
+done
+echo "== simulation: $([[ $FAIL -eq 0 && $BAD -eq 0 ]] && echo GREEN || echo "$FAIL failed check(s), $BAD bad scenario(s)") — $PASS checks passed in ${#want[@]} scenario(s)"
+[[ $FAIL -eq 0 && $BAD -eq 0 ]]

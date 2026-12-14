@@ -128,6 +128,12 @@ expecting body `Success` with no redirect:
   request URL) is captured as `portal_url` into the state file.
 - no association → **OFFLINE**; associated but probe unreachable → **ASSOCIATED**.
 
+*Implementation (2026-12-14, `tc-state`):* the engine probes again on every 10 s pass while
+PORTAL and on `portal.check` (so the card flips within seconds of signing in), and every 60 s
+while ONLINE too — a redirect after a portal session expires is PORTAL again, a lost lease is
+ASSOCIATED. A probe that does not complete (timeout, no DNS) is believed on the second
+consecutive miss only; no path skips ASSOCIATED.
+
 The PWA shows a **"Finish sign-in"** card in PORTAL state that opens `portal_url` in a
 new tab (hotel portals need their own page; iOS may open its CNA mini-browser during
 join — the card covers the cases where it doesn't or was dismissed). After sign-in the
@@ -160,7 +166,10 @@ failure); always user-initiated, always one obvious button.
 | ONLINE | solid | happy cat — speed + signal chip |
 | update in progress | rapid blink | progress card |
 
-  Implemented via the `timer` trigger on the gpio-led (pattern intervals via sysfs).
+  Implemented in userspace by `tc-state`: this kernel has no pattern trigger and BusyBox on the
+  image sleeps in whole seconds only, so the double-blinks run as a background ucode process that
+  never blocks the engine loop; the stock trigger is detached (`trigger = none`). One line per
+  state in the script holds each pattern.
   **Night mode** (Basic tier) turns the LED off entirely; state remains visible in the PWA.
 
 ---
@@ -184,6 +193,14 @@ runs **one instance — the active profile** — on `127.0.0.1#5353`. dnsmasq:
   client's bootstrap; dnsmasq keeps only the DoH listener),
 - "Router's own" → drop `noresolv`, revert to `resolvfile auto` (DHCP-learned),
 - the pinned `travel.cat` address record survives all switches.
+
+*Implementation (2026-12-14, `tc-state`):* the instance is one named section,
+`https-dns-proxy.travelcat`. The package's own init script is disabled and gets an empty
+`dnsmasq_config_update`, because it rewrites `dhcp.@dnsmasq[0]` on start and stop — the second
+writer §9 forbids. An encrypted profile is only switched in after its endpoint has answered a
+real RFC 8484 query (sent straight at the plain IP); the §3.2 watchdog asks that same question
+every 60 s, and once more on the next pass after any change. `resolvfile` is never touched:
+DHCP-learned simply means no static forwarders.
 
 ### 3.1 The portal-vs-privacy dance
 
@@ -393,8 +410,14 @@ single amber note + one retry button; never a red wall of error text. The cat lo
   install prompt needs https+SW (Android-tolerant ≠ Android-perfect; v1 is iPhone-first
   per spec).
 - **API bridge** (`web/js/app.js` ↔ `/cgi-bin/tc-api`): `GET tc-api?op=state` (state
-  JSON), `POST tc-api?op=<action>` (dns.set, network.join, network.forget, portal.check,
-  reboot, update.check, update.install, walkthrough.done, rename, tier.set, reset).
+  JSON), `POST tc-api?op=<action>` (dns.set, network.join, network.forget, network.scan,
+  portal.check, reboot, update.check, update.install, walkthrough.done, rename, tier.set).
+  *Implementation (2026-12-14):* the CGI runs unprivileged and changes nothing itself — each
+  POST is one file in `/var/run/travelcat/cmd/` (`<ts>-<pid>-<op>.json`, written hidden and
+  renamed whole) and `tc-state` is the single consumer that validates and applies it. The
+  state answer is the engine's `state.json` plus unit info, the `travelcat` settings and the
+  picker's last scan (`networks[]`, `current` marking the uplink). Nothing stands behind
+  `speedtest` or a PWA reset yet (the speed chip and the slider token are still to build).
   The scaffold ships a **mock fallback**: if the CGI is absent (e.g. `python3 -m http.server`
   on the laptop), the app renders demo data with a subtle "demo" chip so UX can be
   reviewed before the hardware lands.

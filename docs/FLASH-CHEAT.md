@@ -149,5 +149,6 @@ Print A6, then the `docs/gift-card.md` quality gates (scan from paper, two phone
    `tools/gen-identity.sh --force --ssid-a "…" --ssid-b "…"` (regenerates the PSKs) and a rebuild.
 3. **Root password** is whatever you type in §4 — one per unit.
 
-After ANY rebuild: re-run `tools/simulate-firstboot.sh all` (2 min) and refresh the shas in
-`docs/IMAGE-MANIFEST.md` §1 — a rebuild silently invalidates both.
+After ANY rebuild: re-run `tools/simulate-firstboot.sh all` (2 min) and
+`tools/simulate-tcstate.sh` (2 min, the engine on the image's own userland), and refresh the
+shas in `docs/IMAGE-MANIFEST.md` §1 — a rebuild silently invalidates both.
