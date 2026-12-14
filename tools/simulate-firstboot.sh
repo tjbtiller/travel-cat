@@ -16,27 +16,33 @@
 #   tools/simulate-firstboot.sh all                                  everything, on images/ as built
 # Needs: bwrap qemu-mipsel-static unsquashfs curl jq unshare.
 #
+# tools/simulate-tcstate.sh sources this file for the same namespace, sandbox and first-boot
+# code: nothing here runs unless this file is the script being run (see the bottom).
+#
 # Guest processes are spawned through binfmt_misc, registered inside a private user
 # + mount namespace (kernel >= 6.7), so every MIPS ELF the scripts exec runs under
 # qemu with no root and nothing visible outside this shell.
 set -euo pipefail
-cd "$(dirname "$0")/.."
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 PROFILE=cudy_tr1200-v1
 WORK=$PWD/build/sim
 REF=images/upstream/openwrt-25.12.6-ramips-mt76x8-$PROFILE-squashfs-sysupgrade.bin
 QEMU=$(command -v qemu-mipsel-static) || { echo "need qemu-mipsel-static (qemu-user-static)" >&2; exit 1; }
-for t in bwrap unsquashfs curl jq unshare; do command -v "$t" >/dev/null || { echo "need $t" >&2; exit 1; }; done
 
-if [ -z "${TRAVELCAT_SIM_BINFMT:-}" ]; then
-  exec unshare --user --map-root-user --mount --propagation private env TRAVELCAT_SIM_BINFMT=1 "$0" "$@"
-fi
-BINFMT=$(mktemp -d)
-trap 'umount "$BINFMT" 2>/dev/null; rmdir "$BINFMT" 2>/dev/null' EXIT
-mount -t binfmt_misc binfmt_misc "$BINFMT" || { echo "cannot mount binfmt_misc in a user namespace (needs kernel >= 6.7)" >&2; exit 1; }
-# MIPS32 little-endian ELF: match e_ident[0..6] plus e_type/e_machine; bytes 7, 8 and the
-# padding are don't-care (OpenWrt's ELF headers carry an ABI version byte there).
-printf '%s\n' ":qemu-mipsel:M::\x7f\x45\x4c\x46\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x08\x00:\xff\xff\xff\xff\xff\xff\xff\x00\x00\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:$(realpath "$QEMU"):OCF" > "$BINFMT/register"
+sim_prologue() {  # the namespace and the qemu registration everything below needs
+  local t
+  for t in bwrap unsquashfs curl jq unshare; do command -v "$t" >/dev/null || { echo "need $t" >&2; exit 1; }; done
+  if [ -z "${TRAVELCAT_SIM_BINFMT:-}" ]; then
+    exec unshare --user --map-root-user --mount --propagation private env TRAVELCAT_SIM_BINFMT=1 "$0" "$@"
+  fi
+  BINFMT=$(mktemp -d)
+  trap 'umount "$BINFMT" 2>/dev/null; rmdir "$BINFMT" 2>/dev/null' EXIT
+  mount -t binfmt_misc binfmt_misc "$BINFMT" || { echo "cannot mount binfmt_misc in a user namespace (needs kernel >= 6.7)" >&2; exit 1; }
+  # MIPS32 little-endian ELF: match e_ident[0..6] plus e_type/e_machine; bytes 7, 8 and the
+  # padding are don't-care (OpenWrt's ELF headers carry an ABI version byte there).
+  printf '%s\n' ":qemu-mipsel:M::\x7f\x45\x4c\x46\x01\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x08\x00:\xff\xff\xff\xff\xff\xff\xff\x00\x00\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff:$(realpath "$QEMU"):OCF" > "$BINFMT/register"
+}
 
 sqfs_offset() {  # first "hsqs" in the image that is a valid squashfs superblock
   local off
@@ -79,7 +85,9 @@ sandbox() {  # sandbox <root> <guest-script> [bwrap options...]  — image binar
     /qemu -L / /bin/busybox sh /guest.sh
 }
 run_guest() {  # run_guest <root> <guest-script> [args...]  — isolated, no network
-  sandbox "$@" --unshare-all --ro-bind "$WORK/radios.json" /inputs-radios.json --ro-bind "$PWD/images" /images
+  local images=()
+  [ -d "$PWD/images" ] && images=(--ro-bind "$PWD/images" /images)   # `all` reads its identity tar from there
+  sandbox "$@" --unshare-all --ro-bind "$WORK/radios.json" /inputs-radios.json "${images[@]}"
 }
 
 guest_lib() {  # shared guest-side helpers, prepended to every guest script
@@ -189,8 +197,10 @@ if [ "$MODE" = identity ]; then
 fi
 ck "state dns/tier defaults" "$(echo "$s" | jq -r '"\(.dns_profile)/\(.tier)"')" adguard/simple
 r=$(REQUEST_METHOD=POST QUERY_STRING=op=walkthrough.done /www/cgi-bin/tc-api 2>/dev/null | tail -n 1)
-ck "POST walkthrough.done ok" "$r" '{"ok":true}'
+ck "POST walkthrough.done queued" "$r" '{"ok":true,"queued":true}'
+/usr/bin/tc-state drain   # the CGI runs unprivileged: only the engine commits uci
 ck "walkthrough_done in uci"  "$(uci -q get travelcat.config.walkthrough_done)" 1
+ck "spool empty again"        "$(ls /var/run/travelcat/cmd 2>/dev/null | wc -l)" 0
 ck "no tmpfs walkthrough flag" "$([ -e /var/run/travelcat/walkthrough.done ] && echo yes || echo no)" no
 
 echo "evidence (uci, keys stripped):"
@@ -274,9 +284,11 @@ do_http() {  # <image> — boot it, then serve with the image's own uhttpd; curl
   [ "$bad" -eq 0 ]
 }
 
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
 A=images/travelcat-25.12.6-unit-A-sysupgrade.bin
 B=images/travelcat-25.12.6-unit-B-sysupgrade.bin
 G=images/travelcat-25.12.6-unit-generic-sysupgrade.bin
+sim_prologue "$@"
 BAD=0
 case "${1:-all}" in
   boot)    [ $# -ge 2 ] || { echo "usage: $0 boot <image> [identity.tar.gz]" >&2; exit 2; }
@@ -300,3 +312,4 @@ case "${1:-all}" in
     ;;
   *) echo "usage: $0 [boot <image> [identity.tar.gz] | validate <image>... | http <image> | all]" >&2; exit 2 ;;
 esac
+fi
