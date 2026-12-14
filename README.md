@@ -24,17 +24,21 @@ docs/
   IMAGE-MANIFEST.md  What was built, from what, and what is proven vs bench-only
   FLASH-CHEAT.md  The Dec 16 bench card: flash, first boot, checks, re-arm, fallbacks
 web/              The PWA (vanilla JS, no build toolchain, uhttpd-served)
-files/            OpenWrt image overlay: board.d identity hook, uci-defaults, init scripts, CGI bridge
+files/            OpenWrt image overlay: board.d identity hook, uci-defaults, init scripts, the
+                  state engine (tc-state), CGI bridge
 identities/       Per-unit identity templates + generator (PSKs at flash time, never in git)
 tools/            Off-device helpers (identity generator, image builder, headless first-boot
-                  simulator, card QR/SVG pipeline)
+                  simulator, headless state-engine simulator, card QR/SVG pipeline)
 ```
 
 ## Status (2026-12-14)
 
 Design + scaffold, plus **ready-to-flash images** (OpenWrt 25.12.6, one per unit,
-identity proven headless — `docs/IMAGE-MANIFEST.md`). No hardware in hand yet: the
-router-side state engine and printed cards land Dec 16–23 per `docs/BUILD-PLAN.md`.
+identity proven headless — `docs/IMAGE-MANIFEST.md`), plus the **router-side engine**
+(`tc-state`: state machine, status LED, DNS profiles, the action spool behind the PWA —
+proven headless inside the image's own userland by `tools/simulate-tcstate.sh`). The built
+images predate the engine; a rebuild (`tools/build-image.sh all`) ships it. No hardware in
+hand yet: printed cards land Dec 16–23 per `docs/BUILD-PLAN.md`.
 
 ## Constraints the whole repo obeys
 

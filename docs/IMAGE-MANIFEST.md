@@ -173,6 +173,9 @@ Also proven by the same run:
 4. iPhone join by QR, iOS captive-portal behaviour, the mode slider's `BTN_0` events.
 5. `apk update` writes nothing to flash (expected: indexes stay in tmpfs).
 6. `country` and the travelmate plumbing on real hardware.
+7. `tc-state` against the real thing (`tools/simulate-tcstate.sh` invents all of this): travelmate's
+   behaviour on a join/forget, the `ubus`/`iwinfo` answers, LED brightness and blink timing, uhttpd
+   handing the CGI to `nobody`, `apk` against real repositories, procd's respawn and boot order.
 
 ## 8. Not in this image (arrives with `tc-state`, BUILD-PLAN phase 4)
 
@@ -181,6 +184,10 @@ uplink/franchise-seed wiring, the slider admin token, update check, speed chip, 
 the bench: the PWA's DNS and network actions only enqueue; `travelmate` ships disabled — LuCI → Services →
 Travelmate → *Interface Wizard* (or `/etc/init.d/travelmate setup`) creates the uplink interface;
 `https-dns-proxy` runs its stock Cloudflare instance `[INFERENCE]` until the engine replaces it.
+
+The engine itself is built — `files/usr/bin/tc-state`, proven headless by `tools/simulate-tcstate.sh` —
+and reaches the images with the next rebuild. After that this section shrinks to the slider admin
+token, the speed chip and the franchise seed list.
 
 ## 9. Reproduce
 
