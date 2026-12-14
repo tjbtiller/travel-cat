@@ -18,6 +18,12 @@ steps are owner's); this doc is the runbook.
 
 ## Phase 0 — host prep (Dec 15 evening, ~30 min)
 
+> **Done ahead of schedule on Dec 14 (build pass):** ImageBuilder staged, identities generated, three images
+> built and proven headless — `tools/build-image.sh all` is the only command, output in `images/`
+> (`docs/IMAGE-MANIFEST.md`). The package list and commands in this phase are superseded: `adblock-fast`
+> and `mod-alias` are not in the image (not in DESIGN / not an OpenWrt package), `tools/gen-identity.sh`
+> takes no positional arguments, and there is one image *per unit* (not a per-unit `unit.json` copy).
+
 - [ ] `pacman -S --needed qrencode librsvg` (card pipeline); confirm `curl`, `jq` present.
 - [ ] Download from a laptop, not the router (16 MiB flash, no space):
       - Cudy intermediate: [cudy.com OpenWrt page](https://www.cudy.com/blogs/faq/openwrt-software-download) → "TR1200 V1.zip" → `TR1200-OpenWRT-Flash.bin`
@@ -42,6 +48,11 @@ steps are owner's); this doc is the runbook.
       `FILES` overlay including that unit's `unit.json`).
 
 ## Phase 1 — flash unit A (Dec 16, ~30 min/unit)
+
+> Bench card with every command, expected output and fallback: **`docs/FLASH-CHEAT.md`**. Notes against the
+> steps below: hop 2 is `sysupgrade -n -F` (force once); the Travel Cat image is flashed with `sysupgrade -n`
+> over ssh — keep-settings **must** be off, or the stock config comes back on top of the new image; the root
+> password is set by hand right after first boot (`passwd`), nothing baked.
 
 1. Stock web UI: connect laptop to stock wifi `Cudy-…` or LAN port; open
    `http://192.168.10.1` (password `admin`) → Upgrade Firmware → `TR1200-OpenWRT-Flash.bin`

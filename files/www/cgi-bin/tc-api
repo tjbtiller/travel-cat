@@ -37,7 +37,9 @@ if [ "$op" = "state" ]; then
       --arg tier "$(uci -q get travelcat.config.tier || echo simple)" \
       --argjson night "$(uci -q get travelcat.config.led_night || echo 0)" \
       '{dns_profile:$dns, tier:$tier, led_night:$night}')
-  wt=$( [ -f "$RUN/walkthrough.done" ] && echo true || echo false)
+  # persisted in uci so the walkthrough stays done across reboots (DESIGN §6);
+  # a factory reset drops the option with the rest of /etc/config (that IS re-arm)
+  wt=$( [ "$(uci -q get travelcat.config.walkthrough_done)" = 1 ] && echo true || echo false)
   emit "$(jq -cn --argjson b "$base" --argjson u "$unit" --argjson c "$cfg" --argjson w "$wt" \
           '$b + $u + $c + {walkthrough_done:$w}')"
   exit 0
@@ -60,10 +62,9 @@ case "$op" in
     if admin_granted; then emit '{"granted":true}'
     else emit '{"granted":false,"hint":"flip the side switch (60s)"}'; fi ;;
   update.install|reset.armed|walkthrough.done)
-    if [ "$op" = "walkthrough.done" ] && ! [ -f "$RUN/walkthrough.done" ]; then
-      : > "$RUN/walkthrough.done"
-    fi
     if [ "$op" = "walkthrough.done" ]; then
+      uci set travelcat.config.walkthrough_done='1'
+      uci commit travelcat
       emit '{"ok":true}'
     elif admin_granted; then
       printf '%s\n' "{\"op\":\"$op\",\"body\":{},\"ts\":$(date +%s)}" >> "$QUEUE"

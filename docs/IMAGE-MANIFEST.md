@@ -1,0 +1,191 @@
+# Travel Cat firmware — image manifest
+
+Built 2026-12-14, no hardware. Everything listed here is gitignored and regenerates in about 75 s with
+`tools/build-image.sh all` (network needed for the ImageBuilder's package index) — **byte-identical**:
+two full builds produced the same sha256 for all five artifacts. Re-run the proof with
+`tools/simulate-firstboot.sh all` (≈2 min, unprivileged). Bench card: `FLASH-CHEAT.md`.
+
+## 1. Artifacts (`images/`)
+
+| File | Bytes | sha256 | What it is |
+|---|---|---|---|
+| `travelcat-25.12.6-unit-A-sysupgrade.bin` | 7209235 | `55650352f60d0b503be251e9f436f6bc102f2f2ed9061116a0b1e6cda0c9f8b9` | **Unit A (Mochi express)** — identity in ROM, re-arms after any reset |
+| `travelcat-25.12.6-unit-B-sysupgrade.bin` | 7209235 | `1c44f75197fe0f2f61e456f3cb1157b2ffa210055f65efdde796c5556b10b03f` | **Unit B (Biscuit express)** — same |
+| `travelcat-25.12.6-unit-generic-sysupgrade.bin` | 7209235 | `e88a2e2afddb92b0296f8c5a77bf38483fb3356e499e0a259d71739121f12f07` | No identity (stock behaviour). Fallback only |
+| `travelcat-identity-A.tar.gz` | 339 | `d0458aaafce0802cdf4a6f940be05566365b872b9d2a86d07ca136778c6b6803` | Identity for `sysupgrade -f` onto the generic image |
+| `travelcat-identity-B.tar.gz` | 344 | `114d7f1b028b3d52fc57bfaea182d11c3b41472484d66566d2370737fb4ee594` | same |
+| `travelcat-25.12.6-unit-{A,B,generic}-sysupgrade.manifest` | 5187 | `8abbe103685837ddc34070d7722840f026750c2cb9c350a95f687317e2beeac0` | Full package list, 161 packages, identical for all three |
+| `SHA256SUMS` | | | machine-checkable copy of the above |
+
+Reference files used to build and to flash (`images/upstream/`):
+
+| File | Bytes | sha256 | Source |
+|---|---|---|---|
+| `openwrt-25.12.6-ramips-mt76x8-cudy_tr1200-v1-squashfs-sysupgrade.bin` | 6619411 | `781629dff9de1d36e869fdb0b93a1fbe62b22ac5b199e1bed0a59b3301f9eb83` | downloads.openwrt.org, verified against the release `sha256sums` — hop 2 |
+| `openwrt-25.12.6-ramips-mt76x8-cudy_tr1200-v1-initramfs-kernel.bin` | 6526605 | `c4d6ae0707ebde82af9acadaf1619bad3591baa90015dc17f69eafe32bcd0903` | same — UART emergency boot |
+| `cudy/TR1200-OpenWRT-Flash.bin` (from `TR1200 V1.zip`) | 6357147 | `cef2a4bfced0cbf87b761ebea706f83ee5251e6fb1b613a4ff0bd4f9d6d95b08` | Cudy's Google Drive folder, linked from their OpenWrt download page — hop 1. **No vendor checksum exists**; the zip's sha256 is `2208375f901c4987e1f4fa3ee0b1260ab3faa2fe54e1eda5a7eab13235a55887` |
+| ImageBuilder `openwrt-imagebuilder-25.12.6-ramips-mt76x8.Linux-x86_64.tar.zst` (in `imagebuilder/dl/`) | | `7f26c50440cadd83362c444778f80f4a214ee76f3c192ef85ef074f2c56d89ec` | verified against the release `sha256sums` |
+
+There is **no factory image** for this device: the ImageBuilder emits only `squashfs-sysupgrade`
+(`make info`: profile `cudy_tr1200-v1`, SupportedDevices `cudy,tr1200-v1 R46`). Stock firmware accepts only
+Cudy-signed files, hence Cudy's own intermediate image for hop 1.
+
+Image layout (all three): kernel 2,124,003 bytes, squashfs 5,064,824 bytes at byte 2,124,003, then padding and
+the JSON metadata (`"version":"25.12.6"`, `"revision":"r33311-981c978eff"`, `"board":"cudy_tr1200-v1"`).
+6.9 MiB of a 15.5 MiB firmware partition — about 8.6 MiB left for settings and packages.
+
+## 2. Recipe
+
+- OpenWrt 25.12.6, target `ramips/mt76x8`, profile **`cudy_tr1200-v1`**, kernel 6.12.112, `apk` package manager.
+- Packages added over the default set:
+  `travelmate https-dns-proxy jq curl uhttpd uhttpd-mod-ubus luci luci-app-travelmate luci-app-https-dns-proxy`
+- Overlay staged by `tools/build-image.sh`: `files/`, plus `web/` as `/www/travelcat/`, plus (per-unit only)
+  `identities/unit-<X>.conf`/`.json` as `/etc/travelcat/unit.conf`/`unit.json`, mode 0600.
+
+Decisions against the brief, each read from the 25.12.6 package index or the official image, not assumed:
+
+| Item | Decision | Why |
+|---|---|---|
+| `jq` | **added** | `tc-api` and the identity code need it; it was in no package list |
+| `uhttpd`, `uhttpd-mod-ubus` | explicit | required by the PWA and by LuCI; were only transitive |
+| `luci` | full (`luci-light` + `luci-mod-admin-full` + package manager) | DESIGN §5 Advanced: "everything else … remains available under LuCI for the owner" |
+| `dnsmasq-full` | **not needed** | travelmate depends on `ca-bundle curl iwinfo jshn jsonfilter libc rpcd rpcd-mod-rpcsys`; https-dns-proxy on `ca-bundle jsonfilter libc libcares libcurl4 libev resolveip` |
+| `coreutils-nohup` | not needed | nothing in the index depends on it |
+| `mod-alias` | does not exist in OpenWrt | `/luci/` is a shipped symlink `/www/luci -> cgi-bin/luci` (25.12's LuCI no longer creates one) |
+| `kmod-ledtrig-timer` | does not exist | the `timer` trigger is built into the kernel (`CONFIG_LEDS_TRIGGER_TIMER=y`) |
+| `adblock-fast` | left out | not in DESIGN; AdGuard DoH is the ad-blocker (BUILD-PLAN's draft list had it) |
+| `kmod-usb-net*` | left out | USB tethering is roadmap v1.1 (DESIGN §8) |
+| `wpad` | default `wpad-basic-mbedtls` | `sae-mixed` AP and personal uplinks need no EAP |
+| `wsdd`, `uhttpd-https` | absent | PWA is http by design |
+| `curl` | explicit | the probe and speed chip are our own callers, not only travelmate's |
+
+## 3. Overlay in the image
+
+`unsquashfs -ll -o 2124003 <image>`, unit A (unit B is identical apart from the two identity files; the
+generic image has none):
+
+```
+  -rwxr-xr-x  root/root    1551  /etc/board.d/90-travelcat-identity
+  -rwxr-xr-x  root/root     767  /etc/hotplug.d/ieee80211/20-travelcat-identity
+  -rwxr-xr-x  root/root     649  /etc/init.d/travelcat-identity
+  lrwxrwxrwx  root/root      28  /etc/rc.d/S10travelcat-identity -> ../init.d/travelcat-identity
+  lrwxrwxrwx  root/root      25  /etc/rc.d/S20https-dns-proxy -> ../init.d/https-dns-proxy
+  lrwxrwxrwx  root/root      20  /etc/rc.d/S25travelmate -> ../init.d/travelmate
+  lrwxrwxrwx  root/root      16  /etc/rc.d/S50uhttpd -> ../init.d/uhttpd
+  -rw-------  root/root     114  /etc/travelcat/unit.conf
+  -rw-------  root/root     234  /etc/travelcat/unit.json
+  -rw-r--r--  root/root     896  /etc/config/travelcat
+  -rwxr-xr-x  root/root    1064  /etc/uci-defaults/60-travelcat-identity
+  -rw-r--r--  root/root      15  /lib/upgrade/keep.d/travelcat
+  -rw-r--r--  root/root     182  /www/index.html
+  -rwxr-xr-x  root/root    3375  /www/cgi-bin/tc-api
+  lrwxrwxrwx  root/root      12  /www/luci -> cgi-bin/luci
+  -rw-r--r--  root/root   10773  /www/travelcat/index.html
+  -rw-r--r--  root/root     565  /www/travelcat/manifest.webmanifest
+  -rw-r--r--  root/root    1211  /www/travelcat/sw.js
+  -rw-r--r--  root/root    7653  /www/travelcat/css/app.css
+  -rw-r--r--  root/root   13469  /www/travelcat/js/app.js
+  -rw-r--r--  root/root   21236  /www/travelcat/icons/icon-512.png
+  -rw-r--r--  root/root    7882  /www/travelcat/icons/icon-192.png
+  -rw-r--r--  root/root    7795  /www/travelcat/icons/apple-touch-icon.png
+  -rw-r--r--  root/root    1602  /www/travelcat/icons/icon.svg
+```
+
+## 4. How identity lands (per-unit = no injection step at flash)
+
+`/etc/board.d/90-travelcat-identity` runs in preinit whenever `/etc/board.json` is missing — first boot and
+again after every factory reset — and feeds the unit's identity into `board.json` through the stock helpers
+(`ucidef_set_hostname`, `ucidef_set_interface lan ipaddr`, `ucidef_set_country`, `ucidef_set_wireless all`).
+The stock generators then write it as the configuration is born: `config_generate` (hostname, LAN
+`192.168.77.1/24`) and `wifi config` (both APs: SSID, `sae-mixed`, key, enabled). No flash partition other
+than the firmware is touched, and nothing depends on boot ordering.
+
+Then `/etc/hotplug.d/ieee80211/20-travelcat-identity` adds `ieee80211w=1` to the AP sections right after the
+stock `10-wifi-detect` creates them, and `/etc/uci-defaults/60-travelcat-identity` applies the uci-only parts
+once (`/travel.cat/` → `192.168.77.1` in dnsmasq, dropbear on LAN only, uhttpd http only) and deletes itself.
+
+Generic image: no `/etc/travelcat/unit.conf`, so the board.d hook leaves `board.json` alone and the unit
+boots as stock 25.12 (APs disabled, `192.168.1.1`). Armed at flash with its identity tar: `sysupgrade -n -f`.
+
+## 5. Proven headless — `tools/simulate-firstboot.sh all`: **165 pass, 0 fail**
+
+The image's squashfs is extracted into a bubblewrap sandbox and its own MIPS binaries run under qemu-user:
+`board_detect` → `config_generate`, the real `wifi-detect.uc` + `mac80211.uc` with a canned radio inventory,
+the real `hotplug-call` chain, `uci_apply_defaults` lifted verbatim from the image's `/etc/init.d/boot`, and
+`tc-api` as CGI. Every first boot starts from the pristine ROM rootfs — the exact state after a factory reset.
+
+| Case | Result |
+|---|---|
+| unit-A first boot | 40/40 — hostname `mochi`, LAN `192.168.77.1/24`, both APs `Mochi express` / `sae-mixed` / key / enabled / `ieee80211w=1` / country `US`, travel.cat record, dropbear on lan, uhttpd http only, applier consumed |
+| unit-B first boot | 40/40 — same with Biscuit |
+| generic first boot | 31/31 — stays stock: board.json untouched, APs `OpenWrt`/`none`/**disabled**, `192.168.1.1/24`, no travel.cat, dropbear unbound |
+| generic + identity-A tar (`sysupgrade -f`) | 40/40 — identity from the overlay, same result as unit-A |
+| unit-A second boot (fresh tmpfs) | 4/4 — walkthrough done persists; applier finds nothing left to do |
+| sysupgrade validator | 4/4 — the **official 25.12.6** `/usr/libexec/validate_firmware_image` (board `cudy,tr1200-v1`): `valid/forceable = true/true` for unit-A, unit-B, generic, and the official image as control. Hop 3 needs no force |
+| http, image's own uhttpd | `/` 200 → `/travelcat/`, `/travelcat/` 200 (10,773 B, iOS meta present), `js/app.js` 200, icon 200, `cgi-bin/tc-api?op=state` 200 `{"walkthrough_done":true,"cat":"Mochi"}`, `/luci/` 200 |
+
+Also proven by the same run:
+
+- **Walkthrough persistence** (ruling b): `POST ?op=walkthrough.done` → `uci set travelcat.config.walkthrough_done=1`
+  + commit → lives in `/etc/config/travelcat`. A second sandbox session (new tmpfs) still reports
+  `walkthrough_done:true`; no file under `/var/run` is involved. A factory reset starts from the ROM default
+  `'0'`, which is the first-boot check `walkthrough_done=false`.
+  *Deviation from the ruling text:* the option is `travelcat.config.walkthrough_done`, not `travelcat.core.…` —
+  the skeleton's section is `config` and the CGI already reads its other options from there.
+- **PSK math** (ruling a), in `tools/gen-identity.sh`: 4 distinct words from a 256-word list + 4 digits, every
+  draw from `/dev/urandom`: `log2(256·255·254·253) + log2(10^4) = 31.97 + 13.29 = 45.26 bits`. Before:
+  4 words from 50 + 3 digits = `22.40 + 9.97 = 32.37` bits, under DESIGN §1.1's 40-bit bar although the
+  comment claimed 43. The script now refuses to run unless the list holds exactly 256 unique `[a-z]{3,7}`
+  words; no two words are one edit apart (the PSK is also typed from the card). Worst case 36 characters.
+- **Root password** is in no image: `board.json` carries no `credentials` (asserted), by ruling — set by
+  hand on the bench (`FLASH-CHEAT.md` §4). A factory reset blanks it again, as on stock OpenWrt.
+
+## 6. Findings that changed the design
+
+1. **`backup` partition is read-only → Layer 2 retired.** `partition@fe0000 { label = "backup"; read-only; }`
+   in the v25.12.6 DTS; `ofpart_core.c` maps `read-only` to `!MTD_WRITEABLE`, `mtdchar_open` returns `EACCES`
+   for an RW open. `mtd write` of an identity is impossible on official firmware, and what Cudy keeps there is
+   unknown. Per-unit images with identity in ROM are the mechanism (DESIGN §1.1 note).
+2. **The original applier would have produced a device with no wifi.** Stock 25.12 generates each radio's
+   default AP with `disabled=1` (`/lib/wifi/mac80211.uc`) and only from an asynchronous ieee80211 hotplug
+   event — after `uci_apply_defaults` has already run. The simulation shows the generic image in exactly that
+   state. Identity now goes in through `board.json`, the stock hook for board-specific defaults.
+3. **`wifi config` requires a country** for defaults on anything but 2.4 GHz (`if (!country && band_name != '2g') defaults = null`).
+   `US` is baked on both radios; confirm on the bench (`FLASH-CHEAT.md` §10).
+4. **25.12 is `apk`, not `opkg`.** The nightly refresh is `apk update`; `opkg` does not exist in the image.
+5. **LAN address must be a CIDR list** (`list ipaddr '192.168.77.1/24'`, the shape `config_generate` writes);
+   the old overlay set a bare `option ipaddr`.
+6. **Hop 3 must be `sysupgrade -n`.** Keeping settings restores the stock `/etc/config/{system,network,wireless}`
+   on top of the new image and the unit boots as generic OpenWrt.
+7. **Cudy's intermediate, read from the file itself:** OpenWrt 23.05.3 `r23809-234f1a2efa` with LuCI, board
+   name `cudy,tr1200` (old name), root with empty password, `REQUIRE_IMAGE_METADATA=1`, no `ucert`. So the
+   first sysupgrade fails the device check and `-F` is required exactly once — as RESEARCH §3 says.
+8. **LED triggers available** (kernel config): `timer`, `default-on`, `heartbeat`, `netdev` — no `pattern`
+   or `oneshot`. The state machine's double-blink and breathing need userspace timing. Sysfs names per the
+   DTS: `red:power` (boot/running/upgrade — leave alone) and `white:status` (ours).
+
+## 7. Bench-only — not provable without the hardware
+
+1. Real radio inventory: the simulation feeds `wifi config` a canned one (paths, bands); the bench confirms
+   `wifi status` shows both radios up.
+2. procd/netifd bring-up, dropbear and uhttpd started by their init scripts (the run starts uhttpd by hand).
+3. Hop 1 (stock web UI) and hop 2 (forced sysupgrade) themselves; LED colours and timing during flash.
+4. iPhone join by QR, iOS captive-portal behaviour, the mode slider's `BTN_0` events.
+5. `apk update` writes nothing to flash (expected: indexes stay in tmpfs).
+6. `country` and the travelmate plumbing on real hardware.
+
+## 8. Not in this image (arrives with `tc-state`, BUILD-PLAN phase 4)
+
+The internet state machine, LED renderer, DNS profile switching (AdGuard default + portal dance), the
+uplink/franchise-seed wiring, the slider admin token, update check, speed chip, night mode. Consequences on
+the bench: the PWA's DNS and network actions only enqueue; `travelmate` ships disabled — LuCI → Services →
+Travelmate → *Interface Wizard* (or `/etc/init.d/travelmate setup`) creates the uplink interface;
+`https-dns-proxy` runs its stock Cloudflare instance `[INFERENCE]` until the engine replaces it.
+
+## 9. Reproduce
+
+```sh
+tools/gen-identity.sh            # once; real PSKs, gitignored
+tools/build-image.sh all         # ImageBuilder (downloaded + sha256-checked on first run), three images
+tools/simulate-firstboot.sh all  # the proof in §5
+```
