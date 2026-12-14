@@ -36,6 +36,19 @@ even traveling together.
 
 ### 1.1 Identity-injection mechanism
 
+> **Superseded 2026-12-14 (image build pass; director-approved, owner sign-off pending).**
+> Layer 2 is retired: `backup` is `read-only` in the 25.12.6 device tree
+> (`target/linux/ramips/dts/mt7628an_cudy_tr1200-v1.dts`); `drivers/mtd/parsers/ofpart_core.c` turns that
+> into `!MTD_WRITEABLE` and `mtdchar_open` refuses an RW open with `EACCES` — nothing can `mtd write` there,
+> and what Cudy keeps in it is unknown. The armed guarantee is Layer 1 alone: `tools/build-image.sh` builds
+> one image per unit with the identity in ROM, so first boot *and every factory reset* regenerate it (proven
+> headless in `docs/IMAGE-MANIFEST.md`; one recipe, three images). Layer 1 is applied by
+> `/etc/board.d/90-travelcat-identity` (identity → `board.json`, so the stock `config_generate` and
+> `wifi config` write hostname, LAN address and AP SSID/PSK as the config is born) plus
+> `files/etc/uci-defaults/60-travelcat-identity` (travel.cat record, LAN-only dropbear, http-only uhttpd).
+> The identity-less generic image can be armed at flash with `sysupgrade -f travelcat-identity-<unit>.tar.gz`,
+> but is not reset-proof.
+
 Two layers, deliberately boring:
 
 **Layer 1 — at image build (ImageBuilder):** `identities/unit-A.json` (or B) is copied
@@ -227,7 +240,7 @@ notice, never a dead internet.
 
 - **No automatic flashing. Ever.** A travel router must not reflash itself in a hotel
   at 11 pm; a failed flash mid-trip is a dead gift.
-- Nightly: `opkg update` (package-list refresh only).
+- Nightly: `opkg update` (package-list refresh only) — `apk update` on 25.12, which has no opkg.
 - Weekly (and on PWA open, cached): release check — fetch the latest 25.12.x version
   string from downloads.openwrt.org metadata; compare to running version
   (`ubus call system board`).
@@ -263,7 +276,7 @@ and shows a "you can always come back" note).
 - Hotel-network tips card ("why does the portal page keep popping up?")
 
 **Advanced** (+):
-- LuCI link (`http://travel.cat/luci/` — uhttpd alias, warned: "the workshop — easy to
+- LuCI link (`http://travel.cat/luci/` — `/www/luci` symlink shipped in the image, warned: "the workshop — easy to
   break things here")
 - Firewall zone overview (read-only summary + LuCI deep-link)
 - MAC-policy override per known network
@@ -278,7 +291,9 @@ available under LuCI for the owner.
 ## 6. UX: the giftee's first five minutes (walkthrough script)
 
 Walkthrough runs ONCE per "armed" device (flag in `/etc/travelcat/state`; cleared by
-re-arm §1.1). It is a full-screen overlay in the PWA; every step has a cat mascot
+re-arm §1.1). *(2026-12-14: the flag is the uci option `travelcat.config.walkthrough_done`,
+set by `tc-api ?op=walkthrough.done` and committed — a factory reset drops it with the rest of
+`/etc/config`, a PWA "reset to armed" must `uci delete` it.)* It is a full-screen overlay in the PWA; every step has a cat mascot
 moment and exactly one primary action. Skippable where marked.
 
 ```
@@ -411,7 +426,7 @@ v1 = owner spec + speed chip + night mode + PWA reset. Nothing else ships.
 
 | Risk | Mitigation |
 |---|---|
-| `backup`-partition identity persistence needs bench confirmation (§1.1) | BUILD-PLAN step 3.4 verifies `/proc/mtd` before first write; fallback (identity in `/etc/travelcat`, lost on hardware reset, re-flashable) documented |
+| `backup`-partition identity persistence (§1.1) | Retired 2026-12-14: the partition is read-only on 25.12.6. Identity lives in the per-unit image's ROM instead — reset-proof by construction, proven headless (`IMAGE-MANIFEST.md`); re-arm confirmed on the bench Dec 16 |
 | travelmate + franchise seed list matching | exact-match only; bench test with a spoofed SSID |
 | iOS CNA swallows portal (sign-in inside mini-browser) | card + LED + PWA all reflect PORTAL until probe passes; giftee can always reopen via PWA |
 | 100 Mbit ethernet + Wi-Fi 5 ceiling | expectation set in help text ("up to ~90 Mbit through the LAN port; wifi uplink usually faster"); speed chip shows reality |

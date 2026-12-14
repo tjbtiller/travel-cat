@@ -21,16 +21,20 @@ docs/
   DESIGN.md       Full product design — the source of truth
   gift-card.md    QR gift-card spec (wifi + PWA QR per unit)
   BUILD-PLAN.md   Dec 16 execution plan, bench checklist, owner decisions
+  IMAGE-MANIFEST.md  What was built, from what, and what is proven vs bench-only
+  FLASH-CHEAT.md  The Dec 16 bench card: flash, first boot, checks, re-arm, fallbacks
 web/              The PWA (vanilla JS, no build toolchain, uhttpd-served)
-files/            OpenWrt image overlay: uci-defaults, init scripts, CGI bridge
+files/            OpenWrt image overlay: board.d identity hook, uci-defaults, init scripts, CGI bridge
 identities/       Per-unit identity templates + generator (PSKs at flash time, never in git)
-tools/            Off-device helpers (identity generator, card QR/SVG pipeline)
+tools/            Off-device helpers (identity generator, image builder, headless first-boot
+                  simulator, card QR/SVG pipeline)
 ```
 
 ## Status (2026-12-14)
 
-Design + scaffold phase — **no hardware in hand yet**. Firmware images, the
-router-side state engine, and printed cards land Dec 16–23 per `docs/BUILD-PLAN.md`.
+Design + scaffold, plus **ready-to-flash images** (OpenWrt 25.12.6, one per unit,
+identity proven headless — `docs/IMAGE-MANIFEST.md`). No hardware in hand yet: the
+router-side state engine and printed cards land Dec 16–23 per `docs/BUILD-PLAN.md`.
 
 ## Constraints the whole repo obeys
 
