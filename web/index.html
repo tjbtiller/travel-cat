@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Travel Cat</title>
+<meta name="description" content="Your travel cat — hotel wifi, one tap.">
+<!-- iOS Add to Home Screen (works on plain http; SW needs secure context and registers opportunistically) -->
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Travel Cat">
+<meta name="theme-color" content="#FAF6EF" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#191612" media="(prefers-color-scheme: dark)">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+
+<!-- ============ status pill (every screen) ============ -->
+<header class="topbar">
+  <div id="status-pill" class="pill pill-offline" role="status">
+    <span class="dot" aria-hidden="true"></span><span id="pill-text">Starting…</span>
+  </div>
+  <div class="topbar-name"><span id="unit-name">…</span> <span class="cat-paw" aria-hidden="true">🐾</span></div>
+</header>
+
+<main id="app">
+
+  <!-- ============ HOME / status ============ -->
+  <section class="screen" id="screen-home" hidden>
+    <div class="status-card" id="status-card">
+      <svg class="mascot" viewBox="0 0 96 96" aria-hidden="true">
+        <use id="mascot-use" href="#cat-online"></use>
+      </svg>
+      <h1 id="status-title">Checking…</h1>
+      <p id="status-sub">Talking to your cat…</p>
+      <button class="btn btn-primary" id="status-action" hidden>Action</button>
+    </div>
+
+    <div class="chips">
+      <button class="chip" id="chip-dns">
+        <span class="chip-kicker">Ad filter</span>
+        <span class="chip-value" id="chip-dns-value">…</span>
+      </button>
+      <button class="chip" id="chip-speed" data-flag="speedtest" title="Quick speed check">
+        <span class="chip-kicker">Speed</span>
+        <span class="chip-value" id="chip-speed-value">tap to test</span>
+      </button>
+    </div>
+
+    <div class="rows">
+      <button class="row" data-go="#networks">
+        <span>Wi-Fi networks</span><span class="row-sub" id="row-net-sub">—</span><span class="chev">›</span>
+      </button>
+      <button class="row" data-go="#settings">
+        <span>Settings</span><span class="row-sub" id="row-set-sub">Simple</span><span class="chev">›</span>
+      </button>
+    </div>
+
+    <p class="fineprint" id="unit-fineprint">Mochi · travel.cat</p>
+  </section>
+
+  <!-- ============ NETWORKS / SSID picker ============ -->
+  <section class="screen" id="screen-networks" hidden>
+    <h1 class="screen-title">Wi-Fi networks</h1>
+    <p class="screen-sub">Pick the network you want to share.</p>
+    <div class="rows" id="net-list" aria-live="polite">
+      <div class="row row-static"><span>Scanning…</span></div>
+    </div>
+    <button class="btn" id="btn-rescan">Scan again</button>
+    <details class="help">
+      <summary>Why do some networks need a sign-in page?</summary>
+      <p>Hotels often show a login page after you connect. When that happens, your
+      cat will show a “Finish sign-in” button — one tap, done.</p>
+    </details>
+    <button class="btn btn-back" data-go="#home">‹ Back</button>
+  </section>
+
+  <!-- ============ DNS picker ============ -->
+  <section class="screen" id="screen-dns" hidden>
+    <h1 class="screen-title">Internet helper</h1>
+    <p class="screen-sub">Choose how the internet is filtered for everyone here.</p>
+    <div class="rows" id="dns-list"></div>
+    <p class="fineprint" id="dns-degraded" hidden>⚠ Private DNS unreachable — using the
+      network's DNS until it recovers.</p>
+    <button class="btn btn-back" data-go="#home">‹ Back</button>
+  </section>
+
+  <!-- ============ PORTAL / finish sign-in ============ -->
+  <section class="screen" id="screen-portal" hidden>
+    <div class="status-card">
+      <svg class="mascot" viewBox="0 0 96 96" aria-hidden="true"><use href="#cat-portal"></use></svg>
+      <h1>Almost there</h1>
+      <p>This network wants you to sign in on its own page.</p>
+      <button class="btn btn-primary" id="btn-open-portal">Finish sign-in</button>
+      <button class="btn" id="btn-portal-check">I signed in — check again</button>
+    </div>
+    <button class="btn btn-back" data-go="#home">‹ Back</button>
+  </section>
+
+  <!-- ============ SETTINGS ============ -->
+  <section class="screen" id="screen-settings" hidden>
+    <h1 class="screen-title">Settings</h1>
+
+    <h2 class="group-title">Experience level</h2>
+    <div class="rows" id="tier-list"></div>
+    <p class="fineprint" id="tier-note">Simple keeps everything you need. More lives in
+      Advanced, nothing is deleted.</p>
+
+    <div id="settings-basic" hidden>
+      <h2 class="group-title">Comfort</h2>
+      <div class="rows">
+        <button class="row" id="row-led"><span>Status light</span><span class="row-sub" id="led-state">On</span><span class="chev">›</span></button>
+        <button class="row" id="row-tz"><span>Time zone</span><span class="row-sub" id="tz-state">Auto</span><span class="chev">›</span></button>
+      </div>
+      <h2 class="group-title">Software</h2>
+      <div class="rows">
+        <button class="row" id="row-update"><span>Software update</span><span class="row-sub" id="update-state">Checking…</span><span class="chev">›</span></button>
+      </div>
+    </div>
+
+    <div id="settings-advanced" hidden>
+      <h2 class="group-title">Advanced</h2>
+      <div class="rows">
+        <a class="row" href="/luci/" target="_blank" rel="noopener">
+          <span>Open LuCI</span><span class="row-sub">the workshop</span><span class="chev">↗</span>
+        </a>
+        <button class="row" id="row-reset"><span class="danger">Reset this cat…</span><span class="row-sub">needs the side switch</span><span class="chev">›</span></button>
+      </div>
+    </div>
+
+    <button class="btn" id="btn-replay">Show me around again</button>
+    <button class="btn btn-back" data-go="#home">‹ Back</button>
+  </section>
+</main>
+
+<!-- ============ WALKTHROUGH overlay ============ -->
+<div class="walkthrough" id="walkthrough" hidden role="dialog" aria-modal="true" aria-label="Setup">
+  <div class="wt-step" data-step="0">
+    <svg class="mascot mascot-xl" viewBox="0 0 96 96" aria-hidden="true"><use href="#cat-happy"></use></svg>
+    <h1>Hi! I'm <span id="wt-name">Mochi</span>.</h1>
+    <p>Your travel cat. Wi-Fi everywhere you go — two minutes to set up?</p>
+    <button class="btn btn-primary" id="wt-begin">Let's go</button>
+    <button class="btn btn-ghost" id="wt-skip">Skip for now</button>
+  </div>
+  <div class="wt-step" data-step="1" hidden>
+    <h1>What should I call you?</h1>
+    <p>Just for hellos. (Your Wi-Fi name stays as printed on the card.)</p>
+    <input id="wt-family" class="input" type="text" inputmode="text" autocomplete="off"
+           placeholder="The Garcias" maxlength="24">
+    <button class="btn btn-primary" id="wt-name-next">Continue</button>
+    <button class="btn btn-ghost" id="wt-name-skip">Skip</button>
+  </div>
+  <div class="wt-step" data-step="2" hidden>
+    <h1>Pick your internet helper</h1>
+    <p id="wt-dns-sub">The first one blocks ads for everyone. You can change it any time.</p>
+    <div class="rows" id="wt-dns-list"></div>
+    <button class="btn btn-primary" id="wt-dns-next">That's fine</button>
+  </div>
+  <div class="wt-step" data-step="3" hidden>
+    <h1>Connect somewhere</h1>
+    <p id="wt-net-sub">You can do this now (at home!) or later in a hotel.</p>
+    <button class="btn btn-primary" id="wt-net-now">Pick a network now</button>
+    <button class="btn btn-ghost" id="wt-net-later">Later</button>
+  </div>
+  <div class="wt-step" data-step="4" hidden>
+    <svg class="mascot mascot-xl" viewBox="0 0 96 96" aria-hidden="true"><use href="#cat-happy"></use></svg>
+    <h1 id="wt-done-title">You're set!</h1>
+    <p>One last thing — put me on your home screen:<br>
+      tap <b>Share</b> ⎋ then <b>“Add to Home Screen”</b>.</p>
+    <button class="btn btn-primary" id="wt-done">Done</button>
+  </div>
+  <div class="wt-dots" id="wt-dots" aria-hidden="true"></div>
+</div>
+
+<!-- demo-mode chip (scaffold/dev only) -->
+<div class="demo-chip" id="demo-chip" hidden>demo data</div>
+
+<!-- ============ cat mood sprite ============ -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <!-- shared head shape -->
+    <symbol id="cat-base" viewBox="0 0 96 96">
+      <!-- ears (one black-tipped) -->
+      <path d="M22 34 L16 10 L38 24 Z" fill="var(--cat-fur,#E8B57C)"/>
+      <path d="M74 34 L80 10 L58 24 Z" fill="var(--cat-ink,#2A2622)"/>
+      <!-- head -->
+      <ellipse cx="48" cy="56" rx="34" ry="30" fill="var(--cat-fur,#E8B57C)"/>
+      <!-- whiskers -->
+      <path d="M14 58 H30 M14 64 L30 63 M82 58 H66 M82 64 L66 63"
+            stroke="var(--cat-ink,#2A2622)" stroke-width="2" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="cat-online" viewBox="0 0 96 96">
+      <use href="#cat-base"/>
+      <path d="M32 50 q6 -8 12 0 M52 50 q6 -8 12 0" fill="none"
+            stroke="var(--cat-ink,#2A2622)" stroke-width="3" stroke-linecap="round"/>
+      <path d="M42 64 q6 6 12 0" fill="none" stroke="var(--cat-ink,#2A2622)"
+            stroke-width="3" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="cat-happy" viewBox="0 0 96 96"><use href="#cat-online"/></symbol>
+    <symbol id="cat-associated" viewBox="0 0 96 96">
+      <use href="#cat-base"/>
+      <path d="M32 52 h12 M52 52 h12" fill="none" stroke="var(--cat-ink,#2A2622)"
+            stroke-width="3" stroke-linecap="round"/>
+      <path d="M42 64 q6 4 12 0" fill="none" stroke="var(--cat-ink,#2A2622)"
+            stroke-width="3" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="cat-portal" viewBox="0 0 96 96">
+      <use href="#cat-base"/>
+      <circle cx="36" cy="51" r="4.5" fill="var(--cat-ink,#2A2622)"/>
+      <circle cx="60" cy="51" r="4.5" fill="var(--cat-ink,#2A2622)"/>
+      <ellipse cx="48" cy="66" rx="4" ry="5" fill="var(--cat-ink,#2A2622)"/>
+    </symbol>
+    <symbol id="cat-offline" viewBox="0 0 96 96">
+      <use href="#cat-base"/>
+      <path d="M32 52 q6 5 12 0 M52 52 q6 5 12 0" fill="none"
+            stroke="var(--cat-ink,#2A2622)" stroke-width="3" stroke-linecap="round"/>
+      <path d="M48 78 h8 m-4 -6 h6" stroke="var(--cat-muted,#8A8175)"
+            stroke-width="2.5" stroke-linecap="round" fill="none"/>
+    </symbol>
+  </defs>
+</svg>
+
+<script src="js/app.js"></script>
+</body>
+</html>

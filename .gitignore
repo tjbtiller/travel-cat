@@ -1,0 +1,7 @@
+# secrets & generated artifacts — never commit
+identities/unit-*.json
+identities/unit-*.conf
+cards/
+images/
+*.log
+__pycache__/

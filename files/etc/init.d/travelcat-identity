@@ -1,0 +1,52 @@
+#!/bin/sh /etc/rc.common
+# travelcat-identity — restore per-unit identity from the OEM `backup` flash
+# partition after any factory reset, and ensure runtime dirs exist.
+# DESIGN §1.1: identity survives firstboot/failsafe/PWA-reset; the giftee always
+# lands in the walkthrough with the card's SSID, never a blank router.
+START=10
+
+UNIT_JSON=/etc/travelcat/unit.json
+UNIT_CONF=/etc/travelcat/unit.conf
+MARKER='"travelcat_unit_v1_marker"'
+
+find_backup_mtd() {
+  # /proc/mtd: "dev: size erasename" — partition *named* backup (verify on bench,
+  # BUILD-PLAN 3.4). Character device is /dev/mtd<idx>ro.
+  awk -F: '/backup/ {gsub(/[a-z]+$/, "", $1); gsub(/mtd/, "", $1); print $1}' /proc/mtd | head -n1
+}
+
+start() {
+  mkdir -p /etc/travelcat /var/run/travelcat/cmd
+
+  if [ ! -s "$UNIT_JSON" ]; then
+    idx=$(find_backup_mtd)
+    if [ -n "$idx" ]; then
+      tmp=$(mktemp)
+      dd if="/dev/mtd${idx}ro" of="$tmp" bs=4k count=16 2>/dev/null || true
+      if grep -q "$MARKER" "$tmp"; then
+        # JSON begins at the marker's opening brace
+        start_byte=$(grep -bo '{' "$tmp" | grep -m1 ":{" | cut -d: -f1)
+        if [ -n "$start_byte" ]; then
+          tail -c +$((start_byte + 1)) "$tmp" > "$UNIT_JSON"
+          # regenerate the shell twin without secrets round-trip: write it from JSON
+          # via the same fields (jq ships in the image; see BUILD-PLAN package list)
+          if command -v jq >/dev/null 2>&1; then
+            { echo "TC_UNIT=$(jq -r .unit "$UNIT_JSON")"
+              echo "TC_CAT_NAME='$(jq -r .cat_name "$UNIT_JSON")'"
+              echo "TC_SSID='$(jq -r .ssid "$UNIT_JSON")'"
+              echo "TC_HOSTNAME='$(jq -r .hostname "$UNIT_JSON")'"
+              echo "TC_PSK='$(jq -r .psk "$UNIT_JSON")'"; } > "$UNIT_CONF"
+          fi
+          logger -t travelcat "identity re-armed from backup partition (unit $( [ -f "$UNIT_CONF" ] && . "$UNIT_CONF" && echo "${TC_UNIT:-?}") )"
+        fi
+      fi
+      rm -f "$tmp"
+    fi
+  fi
+
+  # Nightly package-list refresh lives here for now (release CHECK stays manual,
+  # DESIGN §4.1 — nothing ever flashes itself).
+  command -v crontab >/dev/null 2>&1 && {
+    (crontab -l 2>/dev/null | grep -v 'opkg update' ; echo '17 4 * * * opkg update') | crontab - || true
+  }
+}

@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- Travel Cat app icon — Mochi: round marmalade cat, one ink ear-tip.
+       Personality lives here; restraint everywhere else. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFD9A8"/>
+      <stop offset="1" stop-color="#F5A65B"/>
+    </linearGradient>
+  </defs>
+
+  <!-- full-bleed background (iOS applies its own squircle mask) -->
+  <rect width="512" height="512" rx="112" fill="url(#bg)"/>
+
+  <!-- ears: left marmalade-dark, right ink-tipped -->
+  <path d="M128 208 L96 84 L216 160 Z" fill="#B95B18"/>
+  <path d="M384 208 L416 84 L296 160 Z" fill="#B95B18"/>
+  <path d="M384 208 L416 84 L368 132 L352 172 Z" fill="#2A2622"/>
+
+  <!-- head -->
+  <ellipse cx="256" cy="300" rx="168" ry="150" fill="#F6C583"/>
+  <!-- face stripes -->
+  <path d="M256 190 v-26" stroke="#B95B18" stroke-width="14" stroke-linecap="round"/>
+  <path d="M212 206 l-12 -22 M300 206 l12 -22" stroke="#B95B18" stroke-width="12" stroke-linecap="round"/>
+
+  <!-- happy closed eyes -->
+  <path d="M186 290 q22 -28 44 0 M282 290 q22 -28 44 0"
+        fill="none" stroke="#2A2622" stroke-width="16" stroke-linecap="round"/>
+  <!-- nose + mouth -->
+  <path d="M256 342 l0 14" stroke="#2A2622" stroke-width="12" stroke-linecap="round"/>
+  <path d="M236 372 q20 16 40 0" fill="none" stroke="#2A2622" stroke-width="12" stroke-linecap="round"/>
+
+  <!-- whiskers -->
+  <path d="M96 300 h64 M96 336 l60 -6 M416 300 h-64 M416 336 l-60 -6"
+        stroke="#2A2622" stroke-width="10" stroke-linecap="round"/>
+</svg>

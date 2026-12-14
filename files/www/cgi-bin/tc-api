@@ -1,0 +1,77 @@
+#!/bin/sh
+# tc-api — the ONLY dynamic endpoint of the PWA (DESIGN §7).
+# GET  ?op=state          -> state.json + unit info as one JSON blob
+# POST ?op=<action>       -> append a command line to /var/run/travelcat/cmd/queue
+#                            (drained by tc-state on the bench — BUILD-PLAN §4)
+# Admin ops require a fresh token minted by the side-switch hotplug handler
+# (/var/run/travelcat/admin.token, 60s TTL — DESIGN §4).
+#
+# LAN-only is enforced by uhttpd binding (uci-defaults), not here. Same-origin;
+# no CORS headers by design.
+set -eu
+
+RUN=/var/run/travelcat
+STATE="$RUN/state.json"
+QUEUE="$RUN/cmd/queue"
+TOKEN="$RUN/admin.token"
+
+emit() { printf 'Content-Type: application/json\r\nCache-Control: no-store\r\n\r\n%s\n' "$1"; }
+method=$(echo "${REQUEST_METHOD:-GET}" | tr '[:lower:]' '[:upper:]')
+op=$(printf '%s' "${QUERY_STRING:-}" | sed -n 's/.*op=\([^&]*\).*/\1/p' | tr -d '\r')
+
+if [ "$method" != "GET" ] && [ "$method" != "POST" ]; then
+  emit '{"error":"method"}'; exit 0
+fi
+
+if [ "$op" = "state" ]; then
+  # base object so the PWA always has a complete shape, even pre-tc-state
+  if [ -s "$STATE" ]; then
+    base=$(cat "$STATE")
+  else
+    base='{"state":"OFFLINE","uplink_ssid":null,"portal_url":null,"networks":[],"dns_degraded":false,"update":{"available":false,"running":false}}'
+  fi
+  unit='{}'
+  [ -f /etc/travelcat/unit.json ] && unit=$(jq -c '{cat:.cat_name, display_name:.cat_name, hostname:.hostname}' /etc/travelcat/unit.json)
+  cfg='{}'
+  [ -f /etc/config/travelcat ] && cfg=$(jq -n --arg dns "$(uci -q get travelcat.config.dns_profile || echo adguard)" \
+      --arg tier "$(uci -q get travelcat.config.tier || echo simple)" \
+      --argjson night "$(uci -q get travelcat.config.led_night || echo 0)" \
+      '{dns_profile:$dns, tier:$tier, led_night:$night}')
+  wt=$( [ -f "$RUN/walkthrough.done" ] && echo true || echo false)
+  emit "$(jq -cn --argjson b "$base" --argjson u "$unit" --argjson c "$cfg" --argjson w "$wt" \
+          '$b + $u + $c + {walkthrough_done:$w}')"
+  exit 0
+fi
+
+# ---- everything below is a write op ----
+[ -d "$RUN/cmd" ] || mkdir -p "$RUN/cmd"
+
+admin_granted() {
+  [ -f "$TOKEN" ] || return 1
+  [ $(( $(date +%s) - $(stat -c %Y "$TOKEN" 2>/dev/null || echo 0) )) -le 60 ]
+}
+
+case "$op" in
+  dns.set|network.join|network.forget|led.set|rename|tier.set|speedtest|update.check)
+    # non-destructive: queue as-is (tc-state validates against its schema)
+    printf '%s\n' "{\"op\":\"$op\",\"body\":$(cat),\"ts\":$(date +%s)}" >> "$QUEUE"
+    emit '{"ok":true,"queued":true}' ;;
+  admin.request)
+    if admin_granted; then emit '{"granted":true}'
+    else emit '{"granted":false,"hint":"flip the side switch (60s)"}'; fi ;;
+  update.install|reset.armed|walkthrough.done)
+    if [ "$op" = "walkthrough.done" ] && ! [ -f "$RUN/walkthrough.done" ]; then
+      : > "$RUN/walkthrough.done"
+    fi
+    if [ "$op" = "walkthrough.done" ]; then
+      emit '{"ok":true}'
+    elif admin_granted; then
+      printf '%s\n' "{\"op\":\"$op\",\"body\":{},\"ts\":$(date +%s)}" >> "$QUEUE"
+      emit '{"ok":true,"queued":true}'
+    else
+      emit '{"error":"admin","hint":"flip the side switch (60s)"}'
+    fi ;;
+  *)
+    emit '{"error":"unknown op"}' ;;
+esac
+exit 0
