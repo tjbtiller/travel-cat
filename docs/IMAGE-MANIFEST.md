@@ -1,17 +1,18 @@
 # Travel Cat firmware — image manifest
 
 Built 2026-12-14, no hardware. Everything listed here is gitignored and regenerates in about 75 s with
-`tools/build-image.sh all` (network needed for the ImageBuilder's package index) — **byte-identical**:
-two full builds produced the same sha256 for all five artifacts. Re-run the proof with
-`tools/simulate-firstboot.sh all` (≈2 min, unprivileged). Bench card: `FLASH-CHEAT.md`.
+`tools/build-image.sh all` (network needed for the ImageBuilder's package index). Rebuilt 2026-12-14
+after the engine landed on main (`tc-state` is in these images; the two builds before it were
+byte-identical, this one has been built once). Re-run the proofs with `tools/simulate-firstboot.sh all`
+(≈35 s) and `tools/simulate-tcstate.sh` (≈2 min), both unprivileged. Bench card: `FLASH-CHEAT.md`.
 
 ## 1. Artifacts (`images/`)
 
 | File | Bytes | sha256 | What it is |
 |---|---|---|---|
-| `travelcat-25.12.6-unit-A-sysupgrade.bin` | 7209235 | `55650352f60d0b503be251e9f436f6bc102f2f2ed9061116a0b1e6cda0c9f8b9` | **Unit A (Mochi express)** — identity in ROM, re-arms after any reset |
-| `travelcat-25.12.6-unit-B-sysupgrade.bin` | 7209235 | `1c44f75197fe0f2f61e456f3cb1157b2ffa210055f65efdde796c5556b10b03f` | **Unit B (Biscuit express)** — same |
-| `travelcat-25.12.6-unit-generic-sysupgrade.bin` | 7209235 | `e88a2e2afddb92b0296f8c5a77bf38483fb3356e499e0a259d71739121f12f07` | No identity (stock behaviour). Fallback only |
+| `travelcat-25.12.6-unit-A-sysupgrade.bin` | 7209235 | `1d0a5ce5d8bfb24064039468f0a340ec9e640ecf5bae63156179c693de34414b` | **Unit A (Mochi express)** — identity in ROM, re-arms after any reset |
+| `travelcat-25.12.6-unit-B-sysupgrade.bin` | 7209235 | `b7730fb28ff498f91905abc96561335e3be8fea97e61263d1844f0949ebdd4f7` | **Unit B (Biscuit express)** — same |
+| `travelcat-25.12.6-unit-generic-sysupgrade.bin` | 7209235 | `c5130cb02edd7f3378724466b6f7a0eb4cd624578ff6262f7c286703a37520b5` | No identity (stock behaviour). Fallback only |
 | `travelcat-identity-A.tar.gz` | 339 | `d0458aaafce0802cdf4a6f940be05566365b872b9d2a86d07ca136778c6b6803` | Identity for `sysupgrade -f` onto the generic image |
 | `travelcat-identity-B.tar.gz` | 344 | `114d7f1b028b3d52fc57bfaea182d11c3b41472484d66566d2370737fb4ee594` | same |
 | `travelcat-25.12.6-unit-{A,B,generic}-sysupgrade.manifest` | 5187 | `8abbe103685837ddc34070d7722840f026750c2cb9c350a95f687317e2beeac0` | Full package list, 161 packages, identical for all three |
@@ -78,13 +79,16 @@ generic image has none):
   -rwxr-xr-x  root/root    1064  /etc/uci-defaults/60-travelcat-identity
   -rw-r--r--  root/root      15  /lib/upgrade/keep.d/travelcat
   -rw-r--r--  root/root     182  /www/index.html
-  -rwxr-xr-x  root/root    3375  /www/cgi-bin/tc-api
+  -rwxr-xr-x  root/root     732  /etc/init.d/tc-state
+  lrwxrwxrwx root/root       18  /etc/rc.d/S97tc-state -> ../init.d/tc-state
+  -rwxr-xr-x  root/root   25268  /usr/bin/tc-state
+  -rwxr-xr-x  root/root    4377  /www/cgi-bin/tc-api
   lrwxrwxrwx  root/root      12  /www/luci -> cgi-bin/luci
   -rw-r--r--  root/root   10773  /www/travelcat/index.html
   -rw-r--r--  root/root     565  /www/travelcat/manifest.webmanifest
   -rw-r--r--  root/root    1211  /www/travelcat/sw.js
   -rw-r--r--  root/root    7653  /www/travelcat/css/app.css
-  -rw-r--r--  root/root   13469  /www/travelcat/js/app.js
+  -rw-r--r--  root/root   13759  /www/travelcat/js/app.js
   -rw-r--r--  root/root   21236  /www/travelcat/icons/icon-512.png
   -rw-r--r--  root/root    7882  /www/travelcat/icons/icon-192.png
   -rw-r--r--  root/root    7795  /www/travelcat/icons/apple-touch-icon.png
@@ -107,7 +111,7 @@ once (`/travel.cat/` → `192.168.77.1` in dnsmasq, dropbear on LAN only, uhttpd
 Generic image: no `/etc/travelcat/unit.conf`, so the board.d hook leaves `board.json` alone and the unit
 boots as stock 25.12 (APs disabled, `192.168.1.1`). Armed at flash with its identity tar: `sysupgrade -n -f`.
 
-## 5. Proven headless — `tools/simulate-firstboot.sh all`: **165 pass, 0 fail**
+## 5. Proven headless — `tools/simulate-firstboot.sh all`: **163 pass, 0 fail**
 
 The image's squashfs is extracted into a bubblewrap sandbox and its own MIPS binaries run under qemu-user:
 `board_detect` → `config_generate`, the real `wifi-detect.uc` + `mac80211.uc` with a canned radio inventory,
@@ -116,18 +120,19 @@ the real `hotplug-call` chain, `uci_apply_defaults` lifted verbatim from the ima
 
 | Case | Result |
 |---|---|
-| unit-A first boot | 40/40 — hostname `mochi`, LAN `192.168.77.1/24`, both APs `Mochi express` / `sae-mixed` / key / enabled / `ieee80211w=1` / country `US`, travel.cat record, dropbear on lan, uhttpd http only, applier consumed |
-| unit-B first boot | 40/40 — same with Biscuit |
-| generic first boot | 31/31 — stays stock: board.json untouched, APs `OpenWrt`/`none`/**disabled**, `192.168.1.1/24`, no travel.cat, dropbear unbound |
-| generic + identity-A tar (`sysupgrade -f`) | 40/40 — identity from the overlay, same result as unit-A |
+| unit-A first boot | 41/41 — hostname `mochi`, LAN `192.168.77.1/24`, both APs `Mochi express` / `sae-mixed` / key / enabled / `ieee80211w=1` / country `US`, travel.cat record, dropbear on lan, uhttpd http only, applier consumed |
+| unit-B first boot | 41/41 — same with Biscuit |
+| generic first boot | 32/32 — stays stock: board.json untouched, APs `OpenWrt`/`none`/**disabled**, `192.168.1.1/24`, no travel.cat, dropbear unbound |
+| generic + identity-A tar (`sysupgrade -f`) | 41/41 — identity from the overlay, same result as unit-A |
 | unit-A second boot (fresh tmpfs) | 4/4 — walkthrough done persists; applier finds nothing left to do |
 | sysupgrade validator | 4/4 — the **official 25.12.6** `/usr/libexec/validate_firmware_image` (board `cudy,tr1200-v1`): `valid/forceable = true/true` for unit-A, unit-B, generic, and the official image as control. Hop 3 needs no force |
 | http, image's own uhttpd | `/` 200 → `/travelcat/`, `/travelcat/` 200 (10,773 B, iOS meta present), `js/app.js` 200, icon 200, `cgi-bin/tc-api?op=state` 200 `{"walkthrough_done":true,"cat":"Mochi"}`, `/luci/` 200 |
 
 Also proven by the same run:
 
-- **Walkthrough persistence** (ruling b): `POST ?op=walkthrough.done` → `uci set travelcat.config.walkthrough_done=1`
-  + commit → lives in `/etc/config/travelcat`. A second sandbox session (new tmpfs) still reports
+- **Walkthrough persistence** (ruling b): `POST ?op=walkthrough.done` → one file in the action spool →
+  `tc-state drain` does `uci set travelcat.config.walkthrough_done=1` + commit (the CGI runs unprivileged)
+  → lives in `/etc/config/travelcat`. A second sandbox session (new tmpfs) still reports
   `walkthrough_done:true`; no file under `/var/run` is involved. A factory reset starts from the ROM default
   `'0'`, which is the first-boot check `walkthrough_done=false`.
   *Deviation from the ruling text:* the option is `travelcat.config.walkthrough_done`, not `travelcat.core.…` —
@@ -177,17 +182,20 @@ Also proven by the same run:
    behaviour on a join/forget, the `ubus`/`iwinfo` answers, LED brightness and blink timing, uhttpd
    handing the CGI to `nobody`, `apk` against real repositories, procd's respawn and boot order.
 
-## 8. Not in this image (arrives with `tc-state`, BUILD-PLAN phase 4)
+## 8. The engine in this image, and what is still missing
 
-The internet state machine, LED renderer, DNS profile switching (AdGuard default + portal dance), the
-uplink/franchise-seed wiring, the slider admin token, update check, speed chip, night mode. Consequences on
-the bench: the PWA's DNS and network actions only enqueue; `travelmate` ships disabled — LuCI → Services →
-Travelmate → *Interface Wizard* (or `/etc/init.d/travelmate setup`) creates the uplink interface;
-`https-dns-proxy` runs its stock Cloudflare instance `[INFERENCE]` until the engine replaces it.
+`tc-state` ships in these images (DESIGN §2.3, §3): the internet state machine and `state.json`, the
+white status LED, the five DNS profiles with the portal dance and the degraded fallback, and the action
+spool behind every PWA button — dns.set, network.join / forget / scan, portal.check, update.check /
+update.install, reboot, the walkthrough flag, rename, tier, night mode. On first boot it retires the
+stock `https-dns-proxy` instances and disables that service; `travelmate` is still set up by the first
+`network.join`. Proven headless by `tools/simulate-tcstate.sh` (**202 checks, 13 scenarios, 0 fail**) on
+this very image; §7 lists what only the bench can show.
 
-The engine itself is built — `files/usr/bin/tc-state`, proven headless by `tools/simulate-tcstate.sh` —
-and reaches the images with the next rebuild. After that this section shrinks to the slider admin
-token, the speed chip and the franchise seed list.
+Still not in it: the slider admin token (so `update.install` and anything else admin-gated is refused
+until that handler exists), the speed chip (`speedtest`), a PWA reset (`reset.armed`), the franchise
+seed list and home-mode, and a wired uplink (the stock `wan` interface works, but the PWA reports
+OFFLINE because the engine only watches travelmate's interface).
 
 ## 9. Reproduce
 
@@ -195,4 +203,5 @@ token, the speed chip and the franchise seed list.
 tools/gen-identity.sh            # once; real PSKs, gitignored
 tools/build-image.sh all         # ImageBuilder (downloaded + sha256-checked on first run), three images
 tools/simulate-firstboot.sh all  # the proof in §5
+tools/simulate-tcstate.sh        # the engine, on the image's own userland: 202 checks
 ```
