@@ -1,68 +1,167 @@
 # Travel Cat 🐾
 
-Cat-themed, gift-ready travel-router firmware for two Cudy TR1200 v1 pocket routers,
-built on OpenWrt. Designed for non-technical iPhone users: plug in, scan the gift
-card, walk a 5-minute on-screen guide, done.
+A cat-themed OpenWrt travel-router firmware for **Cudy TR1200 v1** pocket routers, built for
+non-technical users. Plug the router in, scan the card, and follow a five-minute on-screen
+guide in the web app: no terminal, no IP addresses, no settings wall.
 
-Two units exist:
+Travel Cat turns a hotel or café Wi-Fi connection into something a phone can simply use. It
+keeps a simple three-part experience — join the Wi-Fi, pick an uplink, finish any captive-portal
+sign-in — and quietly does the networking work underneath. Cat personality lives in the icon,
+mascot, and microcopy; everything else stays quiet.
 
-| Unit | Cat name | SSID (proposal) | Purpose |
-|------|----------|-----------------|---------|
-| A | **Mochi** | `Mochi express` | cousin + wife |
-| B | **Biscuit** | `Biscuit express` | aunt + uncle |
+## Features
 
-**Hard dates:** hardware lands ~Dec 16 → flash + bench + re-arm by **Dec 23** → gifted Dec 25.
+- **OpenWrt 25.12.6 image builder tooling** — one recipe builds the firmware for the TR1200 v1
+  (target `ramips/mt76x8`, profile `cudy_tr1200-v1`) with a reproducible package list and
+  in-tree overlay.
+- **Identity baked at flash time** — a per-unit identity (SSID, hostname, display name) is
+  compiled into the image's read-only root filesystem, so the router keeps its identity and
+  re-arms itself after a factory reset. Example identities are placeholders only; Wi-Fi APs
+  ship open by default and no PSK is stored in the repository.
+- **`tc-state` network engine** — a single-writer state machine (`OFFLINE` → `ASSOCIATED` →
+  `ONLINE`, plus `PORTAL`) that drives the PWA state, the white status LED, DNS profiles,
+  uplink joins, and the action spool behind every PWA button.
+- **Captive-portal hand-off** — probes the same endpoint iOS uses; when a hotel sign-in page is
+  detected the PWA offers a "Finish sign-in" button and re-checks automatically after sign-in.
+- **Progressive web app** — vanilla HTML/CSS/JS, no build step, served by `uhttpd` at
+  `http://travel.cat/` on the router's LAN. Includes the first-boot walkthrough and
+  Add-to-Home-Screen / PWA install support on iOS and desktop.
+- **Encrypted DNS with five one-click profiles** — AdGuard (default), Cloudflare, Google,
+  Quad9, or the router's own DHCP-learned DNS, with a portal-safe DNS dance and a visible
+  degraded fallback if the encrypted endpoint is unreachable.
+- **DNS blocklist** — `tc-blocklist` downloads Hagezi Multi PRO + TIF Mini into RAM and feeds
+  them to `dnsmasq`; a bundled flash fallback protects while offline or while the live list
+  downloads, and the full list refreshes daily.
+- **Network trust profiles** — every saved uplink is marked trusted or untrusted: strict
+  filtering on untrusted networks, lenient on trusted home networks, paused while offline or
+  during portal sign-in.
+- **WireGuard VPN** — import a standard `.conf` (Home VPN) or set up Mullvad with only a
+  16-digit account number; keys stay on the router and a kill switch prevents leaks when the
+  tunnel drops.
+- **Performance tuning** — software flow offloading, tuned dnsmasq cache, and sensible 2.4/5 GHz
+  radio settings for the small single-core SoC.
+- **Signed OTA updates** — the router checks a signed release channel at a quiet hour, runs
+  five verification gates before flashing, keeps all user configuration, verifies health after
+  reboot, and rolls back automatically if the new image is unhealthy.
+- **Status LED** — `tc-state` drives the white status LED in userspace to match each
+  connectivity state.
 
-## Layout
+## Hardware support
 
+Supported device: **Cudy TR1200 v1** only.
+
+| Component | Detail |
+|---|---|
+| SoC | MediaTek MT7628AN, MIPS 580 MHz |
+| RAM / flash | 128 MiB / 16 MiB SPI NOR |
+| Wi-Fi | 2.4 GHz 802.11b/g/n (MT7628) + 5 GHz 802.11a/n/ac (MT7613BEN), `mt76` driver |
+| Ethernet | 2 × 100 Mbit (WAN + LAN) |
+| USB | 1 × USB 2.0 host port, VBUS switchable via GPIO4 (powered from boot in this image) |
+| Other | 2 controllable LEDs (`white:status` used by Travel Cat, `red:power` untouched), reset button, side mode slider, 3.3 V serial header |
+
+The shipped image includes USB core support only; USB Ethernet dongles, phone tethering, LTE
+dongles, and storage/NAS modes are not baked in. What the single USB port can support, with
+verified OpenWrt 25.12.6 package names and throughput expectations, is documented in
+[`docs/USB-MODES.md`](docs/USB-MODES.md).
+
+## Repository layout
+
+| Path | Contents |
+|---|---|
+| `docs/` | Product design, hardware research, image manifest, OTA design, USB-mode research |
+| `web/` | The PWA: HTML, CSS, vanilla JS, service worker, manifest, icons, screenshots |
+| `files/` | OpenWrt image overlay: board/identity hooks, uci-defaults, init scripts, `tc-state`, `tc-ota`, `tc-blocklist`, VPN helpers, CGI bridge |
+| `tools/` | Identity generator, ImageBuilder wrapper, headless simulators, OTA signing/publishing helpers, card generator, upstream watcher |
+| `identities/` | Placeholder identity examples only; real generated identities are gitignored |
+| `keys/` | Public OTA release key (`keys/ota.pubkey`) and fingerprint |
+| `VERSION` | Product version shown to users |
+
+Key documents:
+
+- [`docs/DESIGN.md`](docs/DESIGN.md) — full product design and network/security architecture
+- [`docs/RESEARCH.md`](docs/RESEARCH.md) — TR1200 v1 hardware and OpenWrt support research
+- [`docs/IMAGE-MANIFEST.md`](docs/IMAGE-MANIFEST.md) — how images are built and what was proven
+- [`docs/OTA.md`](docs/OTA.md) — signed update channel, gates, rollback, and host tooling
+- [`docs/FLASH-CHEAT.md`](docs/FLASH-CHEAT.md) — flash and first-boot checklist
+- [`docs/gift-card.md`](docs/gift-card.md) — printable setup-card layout contract
+- [`docs/USB-MODES.md`](docs/USB-MODES.md) — USB port capabilities and package research
+
+## Build and test
+
+Prerequisites: `bash`, `make`, `curl`, `tar`, `zstd`, `jq`, `sha256sum`, `bwrap`,
+`qemu-mipsel-static`, `unsquashfs`, and Node.js + headless Chrome for the PWA simulator.
+Building needs network access for the official OpenWrt ImageBuilder and package indexes.
+
+```sh
+# 1. Generate placeholders for the per-unit identity files (gitignored)
+tools/gen-identity.sh
+
+# 2. Build images: one per identity plus an identity-less generic fallback
+tools/build-image.sh all
+
+# 3. Headless proofs (no hardware, no root)
+tools/simulate-firstboot.sh all   # image first-boot, factory resets, HTTP serving, validator
+tools/simulate-tcstate.sh         # state engine on the image's own userland
+tools/simulate-ota.sh             # signed-updater scenarios against a local mock channel
+node tools/simulate-web.mjs       # PWA onboarding, protection, VPN flows (headless Chrome)
+
+# Optional: print per-unit setup cards
+tools/make-cards.sh all
 ```
-docs/
-  RESEARCH.md     Hardware + OpenWrt support research (cited)
-  DESIGN.md       Full product design — the source of truth
-  gift-card.md    QR gift-card spec (wifi + PWA QR per unit)
-  BUILD-PLAN.md   Dec 16 execution plan, bench checklist, owner decisions
-  IMAGE-MANIFEST.md  What was built, from what, and what is proven vs bench-only
-  FLASH-CHEAT.md  The Dec 16 bench card: flash, first boot, checks, re-arm, fallbacks
-  OTA.md          How every cat updates itself: signed channel, five checks, keep-config, rollback
-  USB-MODES.md    What the one USB port can do: ethernet uplink, phone tether, LTE, media stick — verified 25.12.6 package names + realistic throughput
-web/              The PWA (vanilla JS, no build toolchain, uhttpd-served)
-files/            OpenWrt image overlay: board.d identity hook, uci-defaults, init scripts, the
-                  state engine (tc-state), the updater (tc-ota), CGI bridge
-identities/       Per-unit identity templates + generator (APs open, no PSK; identities gitignored)
-tools/            Off-device helpers (identity generator, image builder, headless first-boot /
-                  state-engine / OTA simulators, release publisher + upstream watcher, card QR/SVG)
-keys/             The OTA release key's public half (the secret stays on the build host)
-VERSION           The release name people see; `tools/bump-version.sh`
-```
+
+Release helpers: `tools/bump-version.sh`, `tools/ota-keygen.sh`, `tools/publish-ota.sh`,
+`tools/promote-ota.sh`, and `tools/watch-upstream.sh` (systemd units in `tools/systemd/`).
+
+## Identity and configuration
+
+- Real identity files are generated locally into `identities/unit-*.json` / `.conf` and are
+  ignored by git; only placeholder examples are tracked.
+- `tools/build-image.sh` copies the selected identity into the image's read-only overlay. On
+  first boot — and again after a factory reset — the board hook and uci-defaults scripts apply
+  hostname, LAN address (`192.168.77.1/24`), the local `travel.cat` name, and open AP SSIDs.
+- **No secrets in git:** no Wi-Fi PSK is generated or baked, and no root password is placed in
+  the image. Set the root password on the device with `passwd` after first boot; a factory reset
+  clears it again.
+- The default regulatory country is `US`; adjust the board hook and rebuild if a different
+  country is required.
+
+## Flashing
+
+The TR1200 v1 installs through Cudy's stock intermediate firmware, then the official OpenWrt
+25.12.6 sysupgrade, then the Travel Cat image. Follow the step-by-step bench card in
+[`docs/FLASH-CHEAT.md`](docs/FLASH-CHEAT.md); device support, install path, and recovery notes
+are in [`docs/RESEARCH.md`](docs/RESEARCH.md). An identity-less generic image and identity
+tarballs are also built as a fallback path.
+
+## OTA updates
+
+- Devices check a signed release channel built on **GitHub Releases** for this repository
+  (tags `v<build_id>` for releases, `stable`/`beta` channel pointers).
+- Manifests are signed with OpenWrt `usign` (Ed25519). The device trusts only the public key
+  baked into its image (`keys/ota.pubkey`, fingerprint `80c43204c820806d`); the secret signing
+  key lives outside the repository and is never committed.
+- Before flashing, the updater verifies signature, build ordering, board, image size/sha256,
+  and the image's own `sysupgrade -T` validator. Upgrades keep configuration, and post-boot
+  health checks trigger automatic rollback of a bad build.
+- Details, channel layout, manifest schema, and release rules: [`docs/OTA.md`](docs/OTA.md).
 
 ## Status (2026-12-18)
 
-Design + scaffold, plus **ready-to-flash images** (OpenWrt 25.12.6, one per unit,
-identity proven headless — `docs/IMAGE-MANIFEST.md`), plus the **router-side engine**
-(`tc-state`: state machine, status LED, DNS profiles, the action spool behind the PWA —
-proven headless inside the image's own userland by `tools/simulate-tcstate.sh`).
-**Net-protect pass (2026-12-18):** hardened firewall (travelmate wan posture, DNS lock,
-DoT block, software flow offloading), Hagezi Multi PRO + TIF Mini DNS blocklist with a
-flash fallback and daily RAM-only update, saved-network trusted/untrusted toggle
-(strict/lenient/paused), and WireGuard profiles (`.conf` import + Mullvad account
-number setup) with a portal-aware kill switch. Tailscale, AdGuard Home and Pi-hole
-exceed the 16 MB flash and are documented as USB-extroot-only, not shipped. Specs in
-`docs/DESIGN.md` §2.4/§3.3/§4, checks in `docs/BUILD-PLAN.md` and
-`docs/BENCH-DAY-RUNBOOK.org`; ceilings measured on unit A.
+- **Images built:** OpenWrt 25.12.6 (`ramips/mt76x8`, `cudy_tr1200-v1`, kernel 6.12.112), three
+  sysupgrade artifacts per build (one per identity plus generic fallback), ~7.8 MB each; checksums
+  and package list are recorded in [`docs/IMAGE-MANIFEST.md`](docs/IMAGE-MANIFEST.md).
+- **Headless proofs green:** `simulate-firstboot.sh all` 209 pass / 0 fail,
+  `simulate-tcstate.sh` 347 checks across 17 scenarios / 0 fail, `simulate-ota.sh` 123 pass /
+  0 fail, `simulate-web.mjs` 82 checks / 0 fail.
+- **Bench-verified on TR1200 v1 hardware:** flashing and first-boot flow, factory-reset
+  identity re-arm, first-boot `travel.cat` DNS behaviour (fixed by restarting dnsmasq), open-AP
+  behaviour, firewall/flow-offload configuration, and blocklist memory usage measurements.
+- **Bench-only / remaining:** live GitHub OTA channel end-to-end install and rollback run,
+  real radio/uplink soak tests, iPhone captive-portal behaviour on real hotel portals, and the
+  physical admin-slider token handler. These are tracked in the docs and simulators rather than
+  assumed.
 
-**Autonomous OTA** (2026-12-18): `/usr/bin/tc-ota` keeps every cat on the newest signed
-Travel Cat image by itself — nightly in the quiet hour, five checks before a flash, settings
-kept, judged after the reboot, rolled back when not well. `tools/publish-ota.sh` cuts a
-release only with all three simulators green; `tools/watch-upstream.sh` (hourly user timer)
-rebuilds for a new OpenWrt 25.12.x and publishes without anyone. Proven headless by
-`tools/simulate-ota.sh`; the unit-A end-to-end test and the one-time channel set-up are in
-`docs/OTA.md`.
+## License
 
-## Constraints the whole repo obeys
-
-- The giftees never see a terminal, an IP address, or a settings wall.
-- No secrets in git: the APs ship open (no Wi-Fi PSK is generated); the root password is set by hand on the bench.
-- Updates are autonomous and signed (owner ruling 2026-12-18): nothing flashes that did not pass
-  five checks, nothing the giftee set up is lost, and a version that is not well goes back by
-  itself (`docs/OTA.md`).
-- Cat personality lives in the icon, mascot, and microcopy. Everything else stays quiet.
+No license file is currently included in this repository. Ownership and reuse terms are not yet
+declared; add a `LICENSE` file before distributing or promoting the project.
