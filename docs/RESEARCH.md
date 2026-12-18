@@ -96,7 +96,7 @@ it's strictly the fallback if a unit arrives behaving oddly.
   `http://captive.apple.com/hotspot-detect.html` and expecting exactly `Success`;
   a redirect or other body means a portal. We reuse the same probe server-side so
   PWA state matches what the iPhone itself experiences.
-- **QR wifi format:** `WIFI:T:WPA;S:<ssid>;P:<psk>;;` (ZXing spec, [Bar-Codes wiki](https://github.com/zxing/zxing/wiki/Bar-Codes#wifi-network-config)) — iOS camera joins natively.
+- **QR wifi format:** open network = `WIFI:T:nopass;S:<ssid>;;` (current, owner ruling 2026-12-18); secured form `WIFI:T:WPA;S:<ssid>;P:<psk>;;` (ZXing spec, [Bar-Codes wiki](https://github.com/zxing/zxing/wiki/Bar-Codes#wifi-network-config)) — iOS camera joins natively either way.
 - **iOS Add to Home Screen on plain http:** Safari grants icon + standalone display
   from `apple-mobile-web-app-*` meta tags without requiring a secure context;
   **service workers do require a secure context** — design implication recorded in

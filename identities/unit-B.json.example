@@ -5,6 +5,5 @@
   "ssid": "PLACEHOLDER-SSID-B",
   "hostname": "biscuit",
   "accent": "honey",
-  "psk": "PLACEHOLDER-GENERATED-AT-FLASH-TIME",
   "root_password": "PLACEHOLDER-GENERATED-AT-FLASH-TIME"
 }

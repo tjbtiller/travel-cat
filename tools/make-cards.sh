@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # make-cards.sh — emit per-unit gift-card SVG (A6) with WIFI + PWA QR codes.
-# Scaffold: layout is final; QR binary + print polish happen after flash when
-# PSKs exist (docs/gift-card.md). Needs: qrencode, rsvg-convert, jq.
+# The APs are OPEN (owner ruling 2026-12-18): the WIFI QR is the no-password
+# ZXing/iOS form (WIFI:T:nopass;S:<ssid>;;) and the card carries no password.
+# Needs: qrencode, rsvg-convert, jq; layout contract in docs/gift-card.md.
 #
 # Usage: tools/make-cards.sh [unit-A|unit-B|all]
 set -euo pipefail
@@ -12,10 +13,10 @@ UNITS=${1:-all}
 card() {
   local id=$1
   local json="identities/unit-$id.json" svg="$OUT/unit-$id.svg"
-  local ssid psk catname
-  ssid=$(jq -r .ssid "$json"); psk=$(jq -r .psk "$json"); catname=$(jq -r .cat_name "$json")
+  local ssid catname
+  ssid=$(jq -r .ssid "$json"); catname=$(jq -r .cat_name "$json")
   [[ -n $ssid && $ssid != PLACEHOLDER* ]] || { echo "skip $id: identity not generated yet"; return; }
-  local wifi_qr="WIFI:T:WPA;S:$ssid;P:$psk;;"
+  local wifi_qr="WIFI:T:nopass;S:$ssid;;"
   mkdir -p "$OUT/$id"
   qrencode -t svg -m 2 -o "$OUT/$id/wifi.svg" "$wifi_qr"
   qrencode -t svg -m 2 -o "$OUT/$id/url.svg"  "http://travel.cat"
@@ -30,7 +31,7 @@ card() {
   <g transform="translate(60 44)"><text x="0" y="-3" font-size="6" font-family="sans-serif" fill="#26221B">2 · Set me up</text>
     $(sed -e '/<?xml/d' -e '/<svg/d' -e '/<\/svg>/d' "$OUT/$id/url.svg")</g>
   <text x="52.5" y="112" text-anchor="middle" font-size="6" font-family="sans-serif" fill="#26221B">$ssid</text>
-  <text x="52.5" y="120" text-anchor="middle" font-size="6" font-family="sans-serif" fill="#8A8175">password: $psk</text>
+  <text x="52.5" y="120" text-anchor="middle" font-size="6" font-family="sans-serif" fill="#8A8175">open wifi · no password</text>
   <text x="52.5" y="140" text-anchor="middle" font-size="4.5" font-family="sans-serif" fill="#8A8175">travel.cat · works with iPhone · any USB-C charger powers it</text>
 </svg>
 EOF

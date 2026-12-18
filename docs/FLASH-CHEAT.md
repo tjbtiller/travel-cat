@@ -1,8 +1,18 @@
 # FLASH-CHEAT — Dec 16 bench card
 
 One unit at a time, about 16 minutes each: flash (~10) + first-boot checks + re-arm proof.
-Substitute `B` for `A` on the second unit. **Nothing here prints a PSK or a password into chat.**
+Substitute `B` for `A` on the second unit. **Nothing here prints a password into chat.**
 How the images were built and proven: `docs/IMAGE-MANIFEST.md`.
+
+> **2026-12-18 owner ruling — APs are OPEN.** Both product images rebuilt: the APs use
+> `encryption=none`, no Wi-Fi key, `ieee80211w=0`; no PSK is generated or baked. Giftees
+> set their own Wi-Fi password after Christmas (PWA path is still a gap — LuCI only;
+> see DESIGN §1/§5). The card's WIFI QR is `WIFI:T:nopass;S:<ssid>;;`.
+> **Bench caveat:** before an uplink is configured an iPhone joining the open SSID will
+> probe captive.apple.com, which dnsmasq cannot resolve (no upstream) and which this
+> router does not intercept — expect an iOS "no internet" note, not a CNA sheet;
+> `http://travel.cat` still resolves locally. Test it on the phone before picking an
+> uplink (DESIGN §1 trade-off).
 
 ## 0. On the laptop before the first cable (2 min)
 
@@ -22,7 +32,7 @@ cd ~/Projects/travel-cat
 
 - Label the units now: **A = Mochi**, **B = Biscuit**. The two product images differ only by identity — never flash from memory.
 - Laptop on the router's **LAN** port by cable (wifi is off until the Travel Cat image boots).
-- PSK for a manual join: `jq -r .psk identities/unit-A.json` (local only).
+- The APs are **open** (owner ruling 2026-12-18): no Wi-Fi password to fetch; join `Mochi express` / `Biscuit express` directly.
 - Check the label on each router says **TR1200 v1**. Anything else: stop.
 
 ## 1. Hop 1 — stock → Cudy intermediate (~3 min)
@@ -78,8 +88,9 @@ Nothing in the image knows this password (not baked, by ruling). A factory reset
 ubus call system board                                  # hostname "mochi", 25.12.6, board cudy,tr1200-v1
 uci get system.@system[0].hostname                      # mochi
 uci get wireless.default_radio0.ssid; uci get wireless.default_radio1.ssid   # Mochi express, twice
-uci get wireless.default_radio0.encryption              # sae-mixed
-uci get wireless.default_radio0.ieee80211w              # 1
+uci get wireless.default_radio0.encryption              # none (open AP)
+uci get wireless.default_radio0.ieee80211w              # 0
+uci show wireless | grep -c '\.key='                    # 0 (no Wi-Fi key option)
 wifi status                                             # both radios up, both APs up
 uci get network.lan.ipaddr                              # 192.168.77.1/24
 nslookup travel.cat 127.0.0.1                           # 192.168.77.1
@@ -97,7 +108,7 @@ Retired-idea probe, safe (an RW *open* never writes): `n=$(sed -n 's/^mtd\([0-9]
 
 | Step | Today |
 |---|---|
-| 0 — join wifi | ✓ join `Mochi express` by hand (QR needs §8). `http://travel.cat` loads the PWA |
+| 0 — join wifi | ✓ join open `Mochi express` (no password; QR needs §8). Before an uplink exists iOS's CNA probe to captive.apple.com gets no DNS answer and no portal response — expect at most an iOS "no internet" note, not a sign-in sheet; `http://travel.cat` still loads the PWA (DESIGN §1 trade-off; bench-test on iPhone) |
 | 1–2 — intro, rename | ✓ overlay appears once; after "done" it stays gone across reboots (`tc-api?op=state` → `walkthrough_done:true`) |
 | 3 — DNS picker | buttons enqueue only: the DNS engine (`tc-state`, BUILD-PLAN phase 4) is not in this image |
 | 4 — pick a network | not in the PWA yet. To get an uplink today: LuCI → Services → Travelmate → **Interface Wizard** (or `/etc/init.d/travelmate setup`), then add the uplink there |
@@ -116,7 +127,8 @@ Hold the reset button 10 s (or `factoryreset -y && reboot`). The unit must come 
 ```sh
 ssh root@192.168.77.1                 # empty password again — run passwd, then:
 curl -s 'http://127.0.0.1/cgi-bin/tc-api?op=state' | grep -o '"walkthrough_done":[a-z]*'   # false: the walkthrough is fresh
-uci get wireless.default_radio0.ssid  # Mochi express, same PSK as the card
+uci get wireless.default_radio0.ssid  # Mochi express, open AP (no key)
+uci get wireless.default_radio0.encryption # none
 ```
 
 This works because the identity lives in the image's ROM (DESIGN §1.1 Layer 1). The `backup`-partition
@@ -138,6 +150,8 @@ Print A6, then the `docs/gift-card.md` quality gates (scan from paper, two phone
 - **Needs the generic image** (re-identity without rebuilding, testing): flash it with its identity in one go —
   `scp` both files, then `sysupgrade -n -v -f /tmp/travelcat-identity-A.tar.gz /tmp/travelcat-25.12.6-unit-generic-sysupgrade.bin`.
   Armed on first boot, **not reset-proof**: a factory reset returns it to generic OpenWrt (no wifi, 192.168.1.1, empty password).
+- **Giftee wants the Wi-Fi password set** → no PWA control yet (DESIGN §5 gap); today via LuCI
+  Wireless (`encryption=psk2` + key on both `default_radio*`), or add the PWA row before gifting.
 - **Bricked** → OEM u-boot TFTP recovery restores stock (RESEARCH §4; needs Cudy's stock firmware — download it to
   `images/upstream/cudy/` before bench day). No case opening.
 
@@ -146,7 +160,7 @@ Print A6, then the `docs/gift-card.md` quality gates (scan from paper, two phone
 1. **Regulatory country** is baked as `US` on both radios. Not US? change `ucidef_set_country` in
    `files/etc/board.d/90-travelcat-identity`, rebuild (`tools/build-image.sh all`, 75 s), re-flash §3.
 2. **Names** are still the proposal `Mochi express` / `Biscuit express`. Changing them means
-   `tools/gen-identity.sh --force --ssid-a "…" --ssid-b "…"` (regenerates the PSKs) and a rebuild.
+   `tools/gen-identity.sh --force --ssid-a "…" --ssid-b "…"` (no Wi-Fi password is regenerated — APs stay open) and a rebuild.
 3. **Root password** is whatever you type in §4 — one per unit.
 
 After ANY rebuild: re-run `tools/simulate-firstboot.sh all` (2 min) and

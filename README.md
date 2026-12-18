@@ -27,7 +27,7 @@ docs/
 web/              The PWA (vanilla JS, no build toolchain, uhttpd-served)
 files/            OpenWrt image overlay: board.d identity hook, uci-defaults, init scripts, the
                   state engine (tc-state), CGI bridge
-identities/       Per-unit identity templates + generator (PSKs at flash time, never in git)
+identities/       Per-unit identity templates + generator (APs open, no PSK; identities gitignored)
 tools/            Off-device helpers (identity generator, image builder, headless first-boot
                   simulator, headless state-engine simulator, card QR/SVG pipeline)
 ```
@@ -44,6 +44,6 @@ hand yet: printed cards land Dec 16–23 per `docs/BUILD-PLAN.md`.
 ## Constraints the whole repo obeys
 
 - The giftees never see a terminal, an IP address, or a settings wall.
-- No secrets in git: PSKs are generated at flash time by `tools/gen-identity.sh`.
+- No secrets in git: the APs ship open (no Wi-Fi PSK is generated); the root password is set by hand on the bench.
 - No blind auto-flash, ever. Updates are one-click, in the PWA, with the user watching.
 - Cat personality lives in the icon, mascot, and microcopy. Everything else stays quiet.

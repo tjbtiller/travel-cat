@@ -2,8 +2,9 @@
 # gen-identity.sh — generate per-unit identity files (Run AFTER owner blesses names).
 # Output: identities/unit-{A,B}.json + the KEY=VALUE twin unit-{A,B}.conf that the
 # router-side scripts source. NEVER committed (.gitignore covers it).
-# The psk/root_password fields are generated here, at flash time. Repo carries
-# placeholders only (see *.json.example). No secret ever reaches git or chat.
+# APs ship OPEN by owner ruling (2026-12-18): no Wi-Fi PSK is generated or
+# shipped. Only SSID/hostname (+ a root_password SUGGESTION, never baked) are
+# written. Repo carries placeholders only (see *.json.example).
 #
 # Usage: tools/gen-identity.sh [--force] [--ssid-a "Mochi express" --ssid-b "Biscuit express"]
 set -euo pipefail
@@ -14,16 +15,14 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --force) FORCE=1 ;;
     --ssid-a) SSID_A="$2"; shift ;;
-    --ssid-b) SSID_B="$2"; shift; shift ;;
+    --ssid-b) SSID_B="$2"; shift ;;
     *) echo "unknown arg $1" >&2; exit 2 ;;
   esac
+  shift
 done
 
-# 256 common, easy-to-say words, 3-7 letters, no two one edit apart (the PSK is
-# also typed from the card). Passphrase = 4 distinct words + 4 digits:
-# log2(256*255*254*253) + log2(10^4) = 31.97 + 13.29 = 45.26 bits, past DESIGN
-# §1.1's 40-bit bar with margin. Every draw comes from /dev/urandom (not $RANDOM).
-# Worst-case length 4*7 + 4 hyphens + 4 digits = 36 chars, under the cap.
+# A small easy-to-say word list feeds the root_password suggestion (2 words +
+# 2 digits + 2 hex). Every draw comes from /dev/urandom (not $RANDOM).
 WORDS=(maple otter lamp fence mango harbor pebble tulip clover fable dune marina toast taco waffle noodle
        pumpkin ribbon quilt bolt cabin meadow flint grove heron juniper kestrel beagle corgi paper finch pigeon
        badger ferret tiger panda koala lemur llama camel zebra bison moose sparrow lemon grape berry apple
@@ -63,9 +62,6 @@ draw_words() {
   printf '%s\n' "${out[*]}"
 }
 
-gen_passphrase() { # word-word-word-word-NNNN (escape-free: no ; , : " \ in charset)
-  printf '%s-%s-%s-%s-%04d' $(draw_words 4) $(( $(urand 10000) ))
-}
 gen_root_pw() {
   printf '%s-%s-%02d%s' $(draw_words 2) $(( $(urand 100) )) "$(head -c4 /dev/urandom | md5sum | cut -c1-2)"
 }
@@ -79,27 +75,26 @@ write_unit() {
   local unit=$1 cat_name=$2 ssid=$3 hostname=$4 accent=$5
   local out="identities/unit-$unit.json"
   if [[ -f $out && $FORCE -ne 1 ]]; then die "$out exists (use --force to regenerate)"; fi
-  local psk root_pw
-  psk=$(gen_passphrase); root_pw=$(gen_root_pw)
-  [[ ${#psk} -le 40 ]] || die "psk too long"
+  local root_pw
+  root_pw=$(gen_root_pw)
   [[ ${#ssid} -le 32 ]] || die "ssid too long"
   jq -n --arg unit "$unit" --arg cat "$cat_name" --arg ssid "$ssid" --arg host "$hostname" \
-        --arg accent "$accent" --arg psk "$psk" --arg root "$root_pw" \
+        --arg accent "$accent" --arg root "$root_pw" \
         '{travelcat_unit_v1_marker: true, unit: $unit, cat_name: $cat, ssid: $ssid,
-          hostname: $host, accent: $accent, psk: $psk, root_password: $root}' > "$out"
+          hostname: $host, accent: $accent, root_password: $root}' > "$out"
   # KEY=VALUE twin for on-device shell consumption (board.d + uci-defaults source
   # this; JSON parsing on the router is avoided by design)
   { echo "TC_UNIT=$unit"; echo "TC_CAT_NAME='$cat_name'"; echo "TC_SSID='$ssid'";
-    echo "TC_HOSTNAME='$hostname'"; echo "TC_PSK='$psk'"; } > "${out%.json}.conf"
+    echo "TC_HOSTNAME='$hostname'"; } > "${out%.json}.conf"
   chmod 600 "$out" "${out%.json}.conf"
-  echo "wrote $out (+.conf)  ssid=$ssid psk=<hidden>"
+  echo "wrote $out (+.conf)  ssid=$ssid  (open AP, no PSK)"
 }
 
 umask 077
 write_unit A "Mochi"   "$SSID_A" "mochi"   marmalade
 write_unit B "Biscuit" "$SSID_B" "biscuit" honey
 echo
-echo "NEXT: bless the SSIDs above, then print the private record or store it in"
-echo "your password manager. Cards get SSID+PSK only."
+echo "NEXT: bless the SSIDs above. The APs ship OPEN (no Wi-Fi password);"
+echo "cards get the SSID and an open-network QR only."
 echo "Root password is NOT baked into the image: set it per unit on the bench"
 echo "(docs/FLASH-CHEAT.md). The root_password field above is a suggestion only."

@@ -122,7 +122,7 @@ if [ -s /etc/travelcat/unit.conf ]; then MODE=identity; . /etc/travelcat/unit.co
 if [ "$ROM_ID" = yes ]; then EXP=rom; elif [ -n "$IDENTITY" ]; then EXP=overlay; else EXP=none; fi
 case $EXP in rom|overlay) EXP_WANT=identity;; *) EXP_WANT=generic;; esac
 ck "identity source ($EXP) decides the mode" "$MODE" "$EXP_WANT"
-if [ "$MODE" = identity ]; then EXP_SSID=$TC_SSID; EXP_ENC=sae-mixed; EXP_STATE=enabled; EXP_HOST=$TC_HOSTNAME; EXP_LAN=192.168.77.1/24
+if [ "$MODE" = identity ]; then EXP_SSID=$TC_SSID; EXP_ENC=none; EXP_STATE=enabled; EXP_HOST=$TC_HOSTNAME; EXP_LAN=192.168.77.1/24
 else EXP_SSID=OpenWrt; EXP_ENC=none; EXP_STATE=disabled; EXP_HOST=OpenWrt; EXP_LAN=192.168.1.1/24; fi
 
 echo "[1/5] preinit: board_detect + config_generate (image's own scripts)"
@@ -132,8 +132,8 @@ if [ "$MODE" = identity ]; then
   ck "board.json system.hostname"       "$(jq -r .system.hostname /etc/board.json)" "$TC_HOSTNAME"
   ck "board.json network.lan.ipaddr"    "$(jq -r .network.lan.ipaddr /etc/board.json)" 192.168.77.1
   ck "board.json wlan.defaults.ssid"    "$(jq -r .wlan.defaults.ssids.all.ssid /etc/board.json)" "$TC_SSID"
-  ck "board.json wlan.defaults.key"     "$(jq -r .wlan.defaults.ssids.all.key /etc/board.json)" "$TC_PSK" secret
-  ck "board.json wlan.defaults.enc"     "$(jq -r .wlan.defaults.ssids.all.encryption /etc/board.json)" sae-mixed
+  ck "board.json wlan.defaults.no key"  "$(jq '.wlan.defaults.ssids.all | has("key")' /etc/board.json)" false
+  ck "board.json wlan.defaults.enc"     "$(jq -r .wlan.defaults.ssids.all.encryption /etc/board.json)" none
   ck "board.json wlan.defaults.country" "$(jq -r .wlan.defaults.country /etc/board.json)" US
 else
   # stock board.json has no hostname (config_generate falls back to "OpenWrt")
@@ -157,7 +157,7 @@ ck "two radios generated" "$(uci show wireless | grep -c '=wifi-device')" 2
 for r in radio0 radio1; do
   ck "$r AP ssid"       "$(uci -q get wireless.default_$r.ssid)" "$EXP_SSID"
   ck "$r AP encryption" "$(uci -q get wireless.default_$r.encryption)" "$EXP_ENC"
-  ck "$r AP key"        "$(uci -q get wireless.default_$r.key)" "$([ "$MODE" = identity ] && echo "$TC_PSK" || echo '')" secret
+  ck "$r AP no key option" "$(uci -q show wireless | grep -c "wireless\.default_${r}\.key=")" 0
   ck "$r AP state"      "$([ "$(uci -q get wireless.default_$r.disabled)" = 1 ] && echo disabled || echo enabled)" "$EXP_STATE"
   ck "$r country"       "$(uci -q get wireless.$r.country)" "$([ "$MODE" = identity ] && echo US || echo '')"
 done
@@ -166,8 +166,8 @@ echo "[3/5] ieee80211 hotplug chain via the image's hotplug-call (stock scripts,
 for phy in phy0 phy1; do
   ACTION=add DEVPATH=/devices/virtual/ieee80211/$phy HOTPLUG_TYPE=ieee80211 /sbin/hotplug-call ieee80211 2>/dev/null
 done
-ck "ieee80211w=1 on both APs" "$(uci -q get wireless.default_radio0.ieee80211w)/$(uci -q get wireless.default_radio1.ieee80211w)" \
-   "$([ "$MODE" = identity ] && echo 1/1 || echo /)"
+ck "ieee80211w=0 on both APs" "$(uci -q get wireless.default_radio0.ieee80211w)/$(uci -q get wireless.default_radio1.ieee80211w)" \
+   "$([ "$MODE" = identity ] && echo 0/0 || echo /)"
 ck "AP identity intact after hotplug" "$(uci -q get wireless.default_radio1.ssid)" "$EXP_SSID"
 
 echo "[4/5] uci_apply_defaults, lifted verbatim from the image's /etc/init.d/boot"

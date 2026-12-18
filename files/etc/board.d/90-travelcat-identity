@@ -2,7 +2,7 @@
 # 90-travelcat-identity — feeds this unit's identity into board.json so the stock
 # first-boot generators build THIS unit instead of a generic OpenWrt:
 #   config_generate  -> hostname, LAN address           (/bin/config_generate)
-#   wifi config      -> AP SSID/PSK/encryption, enabled (/lib/wifi/mac80211.uc)
+#   wifi config      -> AP SSID/encryption, enabled (/lib/wifi/mac80211.uc)
 # board_detect runs /etc/board.d/* in preinit whenever /etc/board.json is missing
 # (first boot, and again after every factory reset), so a unit re-arms from its
 # identity file with no flash-partition writes (DESIGN §1.1).
@@ -13,7 +13,7 @@
 . /lib/functions/uci-defaults.sh
 
 [ -f /etc/travelcat/unit.conf ] && . /etc/travelcat/unit.conf
-[ -n "${TC_SSID:-}" ] && [ -n "${TC_PSK:-}" ] || exit 0
+[ -n "${TC_SSID:-}" ] || exit 0
 
 board_config_update
 
@@ -24,9 +24,11 @@ ucidef_set_interface lan ipaddr '192.168.77.1'
 # Stock 25.12 brings each radio up DISABLED and open unless board.json carries
 # wlan.defaults; they are written the moment the radio sections are born, which
 # is the only race-free point to put the SSID on them.
+# APs ship OPEN by owner ruling (2026-12-18): encryption=none, no key. Giftees
+# set their own Wi-Fi password after Christmas (docs/DESIGN.md §1).
 # country is mandatory: without it the defaults apply to 2.4 GHz only.
 ucidef_set_country 'US'   # TODO(bench): confirm country code with owner
-ucidef_set_wireless all "$TC_SSID" sae-mixed "$TC_PSK"
+ucidef_set_wireless all "$TC_SSID" none
 
 board_config_flush
 exit 0

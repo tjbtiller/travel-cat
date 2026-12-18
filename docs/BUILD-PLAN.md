@@ -16,6 +16,11 @@ steps are owner's); this doc is the runbook.
 4. Approve admin model (slider physical grant; root password on your private record).
 5. Print supplies: A6 paper or card stock, color printer test page.
 
+> **2026-12-18 owner ruling — APs ship OPEN:** `encryption=none`, no key,
+> `ieee80211w=0`; no Wi-Fi PSK is generated or baked. Cards carry the SSID and
+> `WIFI:T:nopass;S:<ssid>;;`, no password; giftees set their own password after
+> Christmas (DESIGN §1; PWA password path is still a gap — owner decision).
+
 ## Phase 0 — host prep (Dec 15 evening, ~30 min)
 
 > **Done ahead of schedule on Dec 14 (build pass):** ImageBuilder staged, identities generated, three images
@@ -40,10 +45,10 @@ steps are owner's); this doc is the runbook.
       ```
       Package list is finalized on the bench (first boot decides); budget ~200 KiB
       each, 16 MiB flash leaves plenty with LuCI included.
-- [ ] Generate identities: `tools/gen-identity.sh A B` → writes `identities/unit-{A,B}.json`
-      (SSIDs from the blessed names, random PSKs, random root password). **Print the
-      private record** (root passwords) or store in password manager; gift cards get
-      only what gift-card.md specifies.
+- [ ] Generate identities: `tools/gen-identity.sh` → writes `identities/unit-{A,B}.json`
+      (SSIDs from the blessed names, no Wi-Fi PSK — APs open, random root-password
+      suggestion). **Print the private record** (root passwords) or store in password
+      manager; gift cards get only what gift-card.md specifies.
 - [ ] Build per-unit images with identity baked in (second `make image` pass per unit,
       `FILES` overlay including that unit's `unit.json`).
 
@@ -66,7 +71,7 @@ steps are owner's); this doc is the runbook.
    target `ramips/mt76x8`, model `Cudy TR1200 v1`.
 4. Immediately flash the **unit-A identity build**: LuCI → Flash Firmware →
    unit-A sysupgrade (keep-settings **off**; uci-defaults will apply identity on boot).
-5. Verify: new wifi `Mochi express` visible; join with card PSK; `http://travel.cat`
+5. Verify: new open wifi `Mochi express` visible; join with no password; `http://travel.cat`
    resolves (dnsmasq address record); PWA loads with walkthrough.
 
 ## Phase 2 — bench verification (Dec 17–19, both units)
@@ -92,7 +97,7 @@ Run the **giftee walkthrough end-to-end** on unit A exactly as designed (DESIGN 
       walkthrough fresh) ← validates the `backup`-partition identity trick
       (if `backup` write was skipped as unsafe, re-flash identity instead — note it)
 - [ ] Update flow: fake-release check → chip → "Update now" → sysupgrade keeps settings
-- [ ] Reboot persistence: SSID/PSK/known networks/DNS profile survive
+- [ ] Reboot persistence: SSID/open AP/known networks/DNS profile survive
 - [ ] 30-minute soak: travelmate retry loop stable, RAM < 70 MB, no watchdog trips
 
 Repeat the full walkthrough on unit B (`Biscuit express`).
@@ -113,7 +118,7 @@ join/leave each 3×; confirm zero confusion (distinct names do the work).
 
 - [ ] `tools/make-cards.sh` with final identity files → `cards/unit-{A,B}.pdf`
 - [ ] Print A6, run the gift-card.md quality gates (scan from paper, two phones)
-- [ ] Box: unit + USB-C cable + card. (PSK also printed on card as text fallback.)
+- [ ] Box: unit + USB-C cable + card. (Open AP: card carries SSID + `WIFI:T:nopass;` QR, no password.)
 
 ## Phase 5 — buffer (Dec 23)
 
@@ -129,4 +134,4 @@ Dec 23 evening **stays home** — a half-working gift is worse than one gift.
 | Hotel-portal behavior differs on real portals | medium | state machine + user-initiated portal open is portal-agnostic; bench sim covers the logic, giftee's first real portal is the true test — call Tyler card line covers it |
 | Cudy intermediate image link rots (Google Drive) | low | download Dec 15; if dead, TFTP+UART path is documented (RESEARCH §3) |
 | ImageBuilder package set too big for 16 MiB | very low | LuCI+travelmate+DoH ≈ 4 MiB; plenty of headroom |
-| Both units confused for each other | zero by design | distinct SSIDs/PSKs; cards match units |
+| Both units confused for each other | zero by design | distinct SSIDs; cards match units |

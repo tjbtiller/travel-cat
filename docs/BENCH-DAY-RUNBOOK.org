@@ -24,11 +24,11 @@ entry point is the card's two QR codes: join wifi, then open `travel.cat`
 
 | File | Bytes | SHA-256 |
 |---|---|---|
-| `travelcat-25.12.6-unit-A-sysupgrade.bin` | 7209235 | `1d0a5ce5d8bfb24064039468f0a340ec9e640ecf5bae63156179c693de34414b` |
-| `travelcat-25.12.6-unit-B-sysupgrade.bin` | 7209235 | `b7730fb28ff498f91905abc96561335e3be8fea97e61263d1844f0949ebdd4f7` |
-| `travelcat-25.12.6-unit-generic-sysupgrade.bin` | 7209235 | `c5130cb02edd7f3378724466b6f7a0eb4cd624578ff6262f7c286703a37520b5` |
-| `travelcat-identity-A.tar.gz` | 339 | `d0458aaafce0802cdf4a6f940be05566365b872b9d2a86d07ca136778c6b6803` |
-| `travelcat-identity-B.tar.gz` | 344 | `114d7f1b028b3d52fc57bfaea182d11c3b41472484d66566d2370737fb4ee594` |
+| `travelcat-25.12.6-unit-A-sysupgrade.bin` | 7209235 | `d8434cbaffdfced1d5253653ea08110f0d1c884714667d588757cc76670d01f1` |
+| `travelcat-25.12.6-unit-B-sysupgrade.bin` | 7209235 | `08749d53378881533e34a3e9fde9ca823db8240266c1daa1accc4af9114fec1c` |
+| `travelcat-25.12.6-unit-generic-sysupgrade.bin` | 7209235 | `dd04f9dedb9239005fe32697a63269cfceed262dcc95f56ebccd9e3708833092` |
+| `travelcat-identity-A.tar.gz` | 304 | `aa9b3baea6ac51e28e63962286c345f1fcc0d47e81b71decb65d0b9882a5b717` |
+| `travelcat-identity-B.tar.gz` | 303 | `cb3bb7f292dcd8c95336c150f0a1cbf4fb7cdd237004cd4b2f92549e647207b1` |
 | `images/upstream/openwrt-25.12.6-ramips-mt76x8-cudy_tr1200-v1-squashfs-sysupgrade.bin` | 6619411 | `781629dff9de1d36e869fdb0b93a1fbe62b22ac5b199e1bed0a59b3301f9eb83` |
 | `images/upstream/openwrt-25.12.6-ramips-mt76x8-cudy_tr1200-v1-initramfs-kernel.bin` | 6526605 | `c4d6ae0707ebde82af9acadaf1619bad3591baa90015dc17f69eafe32bcd0903` |
 | `images/upstream/cudy/TR1200-OpenWRT-Flash.bin` | 6357147 | `cef2a4bfced0cbf87b761ebea706f83ee5251e6fb1b613a4ff0bd4f9d6d95b08` |
@@ -53,11 +53,16 @@ the simulators (FLASH-CHEAT 10, IMAGE-MANIFEST 9).
   IMAGE-MANIFEST 5).
 - Identity lives in the per-unit image ROM; the `backup` boot partition is read-only
   on 25.12.6 and that mechanism is retired (DESIGN 1.1, IMAGE-MANIFEST 6.1).
+- **2026-12-18 owner ruling: APs ship OPEN** (`encryption=none`, no key,
+  `ieee80211w=0`); no PSK is generated or printed. Giftees set their own password
+  after Christmas (PWA path is still a gap; DESIGN 1/5). Cards carry
+  `WIFI:T:nopass;S:<ssid>;;` and no password line. Open-SSID CNA trade-off and
+  bench test: DESIGN 1, Part 3 Step 0.
 
 * Part 1 - Flash (Dec 16, one unit at a time, about 16 minutes)
 
 Every step cites its source. Substitute `B` for `A` on the second unit (FLASH-CHEAT
-opening). Nothing here prints a PSK or password into chat.
+opening). Nothing here prints a password into chat.
 
 ** Pre-flight on the laptop (2 min) - FLASH-CHEAT section 0
 
@@ -72,8 +77,8 @@ cd ~/Projects/travel-cat
 - Check each router's label says TR1200 v1. Anything else: stop (FLASH-CHEAT 0).
 - Laptop connects to the router's LAN port by cable; wifi is off until the Travel Cat
   image boots (FLASH-CHEAT 0).
-- Manual-join PSK is local only: `jq -r .psk identities/unit-A.json`. Never print it,
-  paste it into chat, or commit it (FLASH-CHEAT 0; .gitignore).
+- The APs are open (owner ruling 2026-12-18): join `Mochi express` / `Biscuit express`
+  with no password (FLASH-CHEAT 0).
 - The documented flow needs only `ssh`, `scp`, and `sha256sum` on the host; no udev
   rule or host-side device setup appears in the flash steps (FLASH-CHEAT 0-3).
   [INFERENCE]
@@ -199,8 +204,9 @@ proven headless unless noted.
 ubus call system board                                # hostname "mochi", 25.12.6, board cudy,tr1200-v1
 uci get system.@system[0].hostname                    # mochi
 uci get wireless.default_radio0.ssid; uci get wireless.default_radio1.ssid   # Mochi express, twice
-uci get wireless.default_radio0.encryption            # sae-mixed
-uci get wireless.default_radio0.ieee80211w            # 1
+uci get wireless.default_radio0.encryption            # none (open AP)
+uci get wireless.default_radio0.ieee80211w            # 0
+uci show wireless | grep -c '\.key='                  # 0 (no Wi-Fi key option)
 wifi status                                           # both radios up, both APs up
 uci get network.lan.ipaddr                            # 192.168.77.1/24
 nslookup travel.cat 127.0.0.1                         # 192.168.77.1
@@ -218,8 +224,9 @@ Checklist items (source: FLASH-CHEAT 5):
 - [ ] LAN is `192.168.77.1/24`; `travel.cat` resolves to `192.168.77.1` (FLASH-CHEAT 5,
       IMAGE-MANIFEST 4).
 - [ ] Radios: both APs up; both SSIDs the unit's `Mochi express` / `Biscuit express`;
-      `encryption = sae-mixed` (WPA2/WPA3 mixed); `ieee80211w = 1` (FLASH-CHEAT 5;
-      headless unit-A 41/41 includes country `US`, IMAGE-MANIFEST 5).
+      `encryption = none` (open AP, owner ruling 2026-12-18); no key option;
+      `ieee80211w = 0` (FLASH-CHEAT 5; headless unit-A 41/41 includes country `US`,
+      IMAGE-MANIFEST 5).
 - [ ] travel.cat PWA served: `/www/travelcat` present; `/travelcat/` loads, `js/app.js`
       and icons 200 (FLASH-CHEAT 5, IMAGE-MANIFEST 5).
 - [ ] Identity and applier: `/etc/travelcat` present; `60-travelcat-identity` consumed
@@ -244,7 +251,8 @@ Checklist items (source: FLASH-CHEAT 5):
 Reboot (`reboot`), reconnect, and re-check. Expected (headless: unit-A second boot
 4/4, IMAGE-MANIFEST 5):
 
-- hostname, SSID/PSK, LAN, `travel.cat` record, dropbear/uhttpd posture unchanged;
+- hostname, SSID, open AP (`encryption=none`, no key, `ieee80211w=0`), LAN,
+  `travel.cat` record, dropbear/uhttpd posture unchanged;
 - `/etc/uci-defaults/60-travelcat-identity` remains absent (applier does nothing);
 - if the walkthrough was completed, `tc-api?op=state` still reports
   `walkthrough_done:true`; if not completed (fresh unit), it reports `false` and the
@@ -263,9 +271,16 @@ noted per step.
 
 ** Step 0 - join SSID and open the PWA - DESIGN section 6, FLASH-CHEAT section 6
 
-- Plug the unit into USB-C power; iPhone camera scans the card's WIFI QR and joins
-  `Mochi express` (or `Biscuit express`) natively; the captive screen never appears
-  because it is WPA, not a portal (DESIGN 6 Step 0, gift-card.md).
+- Plug the unit into USB-C power; iPhone camera scans the card's WIFI QR
+  (`WIFI:T:nopass;S:<ssid>;;`) and joins open `Mochi express` (or `Biscuit express`)
+  natively, no password (DESIGN 1, 6 Step 0, gift-card.md).
+- Open-AP caveat before any uplink is configured: iOS runs its CNA probe to
+  `http://captive.apple.com/hotspot-detect.html`; dnsmasq has no upstream in
+  non-ONLINE states so that name does not resolve, and this router serves no
+  portal redirect or fake Success. Expected: an iOS "no internet" note/behaviour,
+  not a CNA sign-in sheet; `travel.cat` still resolves locally. Bench test: join on
+  the iPhone before picking an uplink and observe the prompt; ask the owner (on the
+  bench) to try. DESIGN 1 trade-off, 2.2, 9.
 - Second QR opens Safari on `http://travel.cat` (DESIGN 6, gift-card.md).
 - Expect the full-screen walkthrough overlay once (intro -> optional rename -> DNS
   default pre-selected AdGuard -> network picker -> celebrate/A2HS instruction),
@@ -313,7 +328,8 @@ noted per step.
 ** Step 3 - network picker and home network - DESIGN section 2.1, section 6; IMAGE-MANIFEST section 8
 
 - PWA picker shows signal bars; rescan (`network.scan`), join (`network.join`, PSK
-  prompt for locked nets), and forget (`network.forget`) are handled by `tc-state`,
+  prompt for locked uplink nets — not the unit's own open AP), and forget
+  (`network.forget`) are handled by `tc-state`,
   and travelmate is set up by the first `network.join` (IMAGE-MANIFEST 8;
   web/js/app.js; files/usr/bin/tc-state). [UNVERIFIED-bench]
 - Design says the giftee learns their own home network via a PWA action at first
@@ -357,7 +373,8 @@ noted per step.
 ```sh
 ssh root@192.168.77.1                 # empty password again - run passwd, then:
 curl -s 'http://127.0.0.1/cgi-bin/tc-api?op=state' | grep -o '"walkthrough_done":[a-z]*'   # false: fresh
-uci get wireless.default_radio0.ssid  # Mochi express, same PSK as the card
+uci get wireless.default_radio0.ssid  # Mochi express, open AP (no key)
+uci get wireless.default_radio0.encryption # none
 ```
 
 - PWA path is not implemented: the PWA "Start over" button calls `admin.request`
@@ -384,8 +401,9 @@ tools/make-cards.sh all      # cards/unit-A.svg + cards/unit-A.pdf, cards/unit-B
 - Outputs `cards/unit-A.pdf` and `cards/unit-B.pdf` (print-ready A6 SVG rendered with
   `rsvg-convert -f pdf`), plus `cards/unit-{A,B}.svg` and per-unit QR SVGs under
   `cards/A/` and `cards/B/` (tools/make-cards.sh, commit a26cfba).
-- Layout contract is docs/gift-card.md: WIFI QR, SSID, password text fallback, and
-  `http://travel.cat` QR; no PSK is committed - `cards/` is gitignored
+- Layout contract is docs/gift-card.md: open-network WIFI QR
+  (`WIFI:T:nopass;S:<ssid>;;`), SSID, "open wifi · no password" line, and
+  `http://travel.cat` QR; no PSK exists or is committed - `cards/` is gitignored
   (docs/gift-card.md, .gitignore).
 - Print A6, then run the docs/gift-card.md quality gates: scan from paper with two
   phones (FLASH-CHEAT 8, BUILD-PLAN Phase 4).
@@ -393,8 +411,7 @@ tools/make-cards.sh all      # cards/unit-A.svg + cards/unit-A.pdf, cards/unit-B
 ** QR verify steps - commit a26cfba, tools/make-cards.sh, FLASH-CHEAT section 8
 
 Commit a26cfba reports a round-trip with `zxing-cpp` on 300 dpi renders of both PDFs
-(WIFI plus URL payloads exact). Re-run after any identity or card regeneration,
-without printing the PSK:
+(WIFI plus URL payloads exact). Re-run after any identity or card regeneration:
 
 ```sh
 set -e
@@ -403,20 +420,18 @@ for u in A B; do
   pdftoppm -r 300 -png "cards/unit-$u.pdf" "/tmp/tc-qr-check/unit-$u" >/dev/null
   ZXingReader -1 "/tmp/tc-qr-check/unit-$u-1.png" > "/tmp/tc-qr-check/unit-$u.qr.txt"
   ssid=$(jq -r .ssid "identities/unit-$u.json")
-  psk=$(jq -r .psk "identities/unit-$u.json")
-  grep -qF "WIFI:T:WPA;S:$ssid;P:$psk;;" "/tmp/tc-qr-check/unit-$u.qr.txt" &&
+  grep -qF "WIFI:T:nopass;S:$ssid;;" "/tmp/tc-qr-check/unit-$u.qr.txt" &&
     echo "unit-$u WIFI QR OK" || { echo "unit-$u WIFI QR MISMATCH"; exit 1; }
   grep -qF "http://travel.cat" "/tmp/tc-qr-check/unit-$u.qr.txt" &&
     echo "unit-$u URL QR OK" || { echo "unit-$u URL QR MISMATCH"; exit 1; }
 done
 ```
 
-- Expected payload spec: `WIFI:T:WPA;S:<ssid>;P:<psk>;;` and `http://travel.cat`
-  (RESEARCH 5, tools/make-cards.sh).
+- Expected payload spec: `WIFI:T:nopass;S:<ssid>;;` (open AP, owner ruling
+  2026-12-18) and `http://travel.cat` (RESEARCH 5, tools/make-cards.sh).
 - Paper gate: after printing A6, scan each card's two QRs with two phones
   (FLASH-CHEAT 8, BUILD-PLAN Phase 4).
-- Delete `/tmp/tc-qr-check` afterwards so the decoded payload file (contains the PSK)
-  does not linger.
+- Delete `/tmp/tc-qr-check` afterwards (the decoded payload shows the SSID/URL).
 
 * Part 5 - Known limits and open items
 
@@ -476,8 +491,8 @@ done
   accepts OEM-signed firmware via reset button at boot (RESEARCH 4). Capture the exact
   procedure during bench [UNVERIFIED-bench].
 - Cat names/SSIDs are still proposals `Mochi express` / `Biscuit express`; changing
-  them means `tools/gen-identity.sh --force --ssid-a "..." --ssid-b "..."` (regenerates
-  PSKs) and a rebuild (FLASH-CHEAT 10.2).
+  them means `tools/gen-identity.sh --force --ssid-a "..." --ssid-b "..."` (no Wi-Fi
+  PSK is regenerated; APs stay open) and a rebuild (FLASH-CHEAT 10.2).
 - Confirm regulatory country `US`; if not US, change `ucidef_set_country` in
   `files/etc/board.d/90-travelcat-identity`, rebuild, re-flash hop 3 (FLASH-CHEAT 10.1).
 - Root password is whichever Tyler types per unit in Part 1; store in password manager
@@ -529,7 +544,7 @@ done
    Local `cards/` (gitignored) exists from that branch. Main's `tools/make-cards.sh` at
    `1cae05b` predates the PDF emission (verify with `git log -1 -- tools/make-cards.sh`).
 
-* Decision log - six owner decisions and current baked values
+* Decision log - seven owner decisions and current baked values
 
 | # | Decision | Current baked value / implementation | Source |
 |---|---|---|---|
@@ -539,3 +554,4 @@ done
 | 4 | Giftee-learned home networks | No owner home credentials embedded; giftee learns home network via PWA at first run (priority-1 `home` design). Image currently has no `home` action/home-mode/franchise seed list; `network.join` stores travelmate uplinks | DESIGN 0.5, 2.1, 4; IMAGE-MANIFEST 8 (contradicted by BUILD-PLAN Pre-decision 2) |
 | 5 | Regulatory country | `US` on both radios, baked by `ucidef_set_country` in `files/etc/board.d/90-travelcat-identity`; confirmed at bench | FLASH-CHEAT 10.1; IMAGE-MANIFEST 6.3, 5 |
 | 6 | Walkthrough once | Shipped default `travelcat.config.walkthrough_done=0`; overlay appears once; after completion persists across reboot in `/etc/config/travelcat`; factory reset drops it to false; PWA reset (`reset.armed`) not yet implemented | DESIGN 6; IMAGE-MANIFEST 5, 8; FLASH-CHEAT 5, 7 |
+| 7 | Wi-Fi security (2026-12-18 owner ruling) | APs open: `encryption=none`, no key, `ieee80211w=0`; no PSK generated/baked; card QR `WIFI:T:nopass;S:<ssid>;;`; giftees set own password on Christmas (PWA path still a gap; open-AP CNA trade-off documented) | DESIGN 1, 6; FLASH-CHEAT; IMAGE-MANIFEST 4, 5 |

@@ -2,20 +2,21 @@
 
 Built 2026-12-14, no hardware. Everything listed here is gitignored and regenerates in about 75 s with
 `tools/build-image.sh all` (network needed for the ImageBuilder's package index). Rebuilt 2026-12-14
-after the engine landed on main (`tc-state` is in these images; the two builds before it were
-byte-identical, this one has been built once). Re-run the proofs with `tools/simulate-firstboot.sh all`
+after the engine landed on main; **rebuilt 2026-12-18 for the owner's open-Wi-Fi ruling** (APs
+`encryption=none`, no key, `ieee80211w=0`; no PSK generated or shipped; card QR
+`WIFI:T:nopass;S:<ssid>;;` — DESIGN §1). Re-run the proofs with `tools/simulate-firstboot.sh all`
 (≈35 s) and `tools/simulate-tcstate.sh` (≈2 min), both unprivileged. Bench card: `FLASH-CHEAT.md`.
 
 ## 1. Artifacts (`images/`)
 
 | File | Bytes | sha256 | What it is |
 |---|---|---|---|
-| `travelcat-25.12.6-unit-A-sysupgrade.bin` | 7209235 | `1d0a5ce5d8bfb24064039468f0a340ec9e640ecf5bae63156179c693de34414b` | **Unit A (Mochi express)** — identity in ROM, re-arms after any reset |
-| `travelcat-25.12.6-unit-B-sysupgrade.bin` | 7209235 | `b7730fb28ff498f91905abc96561335e3be8fea97e61263d1844f0949ebdd4f7` | **Unit B (Biscuit express)** — same |
-| `travelcat-25.12.6-unit-generic-sysupgrade.bin` | 7209235 | `c5130cb02edd7f3378724466b6f7a0eb4cd624578ff6262f7c286703a37520b5` | No identity (stock behaviour). Fallback only |
-| `travelcat-identity-A.tar.gz` | 339 | `d0458aaafce0802cdf4a6f940be05566365b872b9d2a86d07ca136778c6b6803` | Identity for `sysupgrade -f` onto the generic image |
-| `travelcat-identity-B.tar.gz` | 344 | `114d7f1b028b3d52fc57bfaea182d11c3b41472484d66566d2370737fb4ee594` | same |
-| `travelcat-25.12.6-unit-{A,B,generic}-sysupgrade.manifest` | 5187 | `8abbe103685837ddc34070d7722840f026750c2cb9c350a95f687317e2beeac0` | Full package list, 161 packages, identical for all three |
+| `travelcat-25.12.6-unit-A-sysupgrade.bin` | 7209235 | `d8434cbaffdfced1d5253653ea08110f0d1c884714667d588757cc76670d01f1` | **Unit A (Mochi express)** — identity in ROM, open AP, re-arms after any reset |
+| `travelcat-25.12.6-unit-B-sysupgrade.bin` | 7209235 | `08749d53378881533e34a3e9fde9ca823db8240266c1daa1accc4af9114fec1c` | **Unit B (Biscuit express)** — same |
+| `travelcat-25.12.6-unit-generic-sysupgrade.bin` | 7209235 | `dd04f9dedb9239005fe32697a63269cfceed262dcc95f56ebccd9e3708833092` | No identity (stock behaviour). Fallback only |
+| `travelcat-identity-A.tar.gz` | 304 | `aa9b3baea6ac51e28e63962286c345f1fcc0d47e81b71decb65d0b9882a5b717` | Identity for `sysupgrade -f` onto the generic image (no PSK) |
+| `travelcat-identity-B.tar.gz` | 303 | `cb3bb7f292dcd8c95336c150f0a1cbf4fb7cdd237004cd4b2f92549e647207b1` | same |
+| `travelcat-25.12.6-unit-{A,B,generic}-sysupgrade.manifest` | 5187 | `5eaa407b798fedfbfd346ffe5a4c8fd326327f8216cc6ebd36bdf1c226e8133f` | Full package list, 161 packages, identical for all three |
 | `SHA256SUMS` | | | machine-checkable copy of the above |
 
 Reference files used to build and to flash (`images/upstream/`):
@@ -31,7 +32,7 @@ There is **no factory image** for this device: the ImageBuilder emits only `squa
 (`make info`: profile `cudy_tr1200-v1`, SupportedDevices `cudy,tr1200-v1 R46`). Stock firmware accepts only
 Cudy-signed files, hence Cudy's own intermediate image for hop 1.
 
-Image layout (all three): kernel 2,124,003 bytes, squashfs 5,064,824 bytes at byte 2,124,003, then padding and
+Image layout (all three): kernel 2,124,003 bytes, squashfs 5,074,088 bytes at byte 2,124,003, then padding and
 the JSON metadata (`"version":"25.12.6"`, `"revision":"r33311-981c978eff"`, `"board":"cudy_tr1200-v1"`).
 6.9 MiB of a 15.5 MiB firmware partition — about 8.6 MiB left for settings and packages.
 
@@ -56,7 +57,7 @@ Decisions against the brief, each read from the 25.12.6 package index or the off
 | `kmod-ledtrig-timer` | does not exist | the `timer` trigger is built into the kernel (`CONFIG_LEDS_TRIGGER_TIMER=y`) |
 | `adblock-fast` | left out | not in DESIGN; AdGuard DoH is the ad-blocker (BUILD-PLAN's draft list had it) |
 | `kmod-usb-net*` | left out | USB tethering is roadmap v1.1 (DESIGN §8) |
-| `wpad` | default `wpad-basic-mbedtls` | `sae-mixed` AP and personal uplinks need no EAP |
+| `wpad` | default `wpad-basic-mbedtls` | APs are open (`none`); personal WPA2 uplinks need no EAP |
 | `wsdd`, `uhttpd-https` | absent | PWA is http by design |
 | `curl` | explicit | the probe and speed chip are our own callers, not only travelmate's |
 
@@ -66,17 +67,17 @@ Decisions against the brief, each read from the 25.12.6 package index or the off
 generic image has none):
 
 ```
-  -rwxr-xr-x  root/root    1551  /etc/board.d/90-travelcat-identity
-  -rwxr-xr-x  root/root     767  /etc/hotplug.d/ieee80211/20-travelcat-identity
+  -rwxr-xr-x  root/root    1656  /etc/board.d/90-travelcat-identity
+  -rwxr-xr-x  root/root    1120  /etc/hotplug.d/ieee80211/20-travelcat-identity
   -rwxr-xr-x  root/root     649  /etc/init.d/travelcat-identity
   lrwxrwxrwx  root/root      28  /etc/rc.d/S10travelcat-identity -> ../init.d/travelcat-identity
   lrwxrwxrwx  root/root      25  /etc/rc.d/S20https-dns-proxy -> ../init.d/https-dns-proxy
   lrwxrwxrwx  root/root      20  /etc/rc.d/S25travelmate -> ../init.d/travelmate
   lrwxrwxrwx  root/root      16  /etc/rc.d/S50uhttpd -> ../init.d/uhttpd
-  -rw-------  root/root     114  /etc/travelcat/unit.conf
-  -rw-------  root/root     234  /etc/travelcat/unit.json
-  -rw-r--r--  root/root     896  /etc/config/travelcat
-  -rwxr-xr-x  root/root    1064  /etc/uci-defaults/60-travelcat-identity
+  -rw-------  root/root      74  /etc/travelcat/unit.conf
+  -rw-------  root/root     193  /etc/travelcat/unit.json
+  -rw-r--r--  root/root     892  /etc/config/travelcat
+  -rwxr-xr-x  root/root    1036  /etc/uci-defaults/60-travelcat-identity
   -rw-r--r--  root/root      15  /lib/upgrade/keep.d/travelcat
   -rw-r--r--  root/root     182  /www/index.html
   -rwxr-xr-x  root/root     732  /etc/init.d/tc-state
@@ -101,12 +102,15 @@ generic image has none):
 again after every factory reset — and feeds the unit's identity into `board.json` through the stock helpers
 (`ucidef_set_hostname`, `ucidef_set_interface lan ipaddr`, `ucidef_set_country`, `ucidef_set_wireless all`).
 The stock generators then write it as the configuration is born: `config_generate` (hostname, LAN
-`192.168.77.1/24`) and `wifi config` (both APs: SSID, `sae-mixed`, key, enabled). No flash partition other
+`192.168.77.1/24`) and `wifi config` (both APs: SSID, `none` encryption, no key, enabled). No flash partition other
 than the firmware is touched, and nothing depends on boot ordering.
 
-Then `/etc/hotplug.d/ieee80211/20-travelcat-identity` adds `ieee80211w=1` to the AP sections right after the
-stock `10-wifi-detect` creates them, and `/etc/uci-defaults/60-travelcat-identity` applies the uci-only parts
+Then `/etc/hotplug.d/ieee80211/20-travelcat-identity` enforces the open AP on those sections right after the
+stock `10-wifi-detect` creates them — `encryption=none`, any `key` option deleted, `ieee80211w=0` —
+and `/etc/uci-defaults/60-travelcat-identity` applies the uci-only parts
 once (`/travel.cat/` → `192.168.77.1` in dnsmasq, dropbear on LAN only, uhttpd http only) and deletes itself.
+The identity files carry no PSK: `unit.conf` is unit/cat/SSID/hostname only and `unit.json` adds the
+accent plus an unbaked `root_password` suggestion (both 0600).
 
 Generic image: no `/etc/travelcat/unit.conf`, so the board.d hook leaves `board.json` alone and the unit
 boots as stock 25.12 (APs disabled, `192.168.1.1`). Armed at flash with its identity tar: `sysupgrade -n -f`.
@@ -120,7 +124,7 @@ the real `hotplug-call` chain, `uci_apply_defaults` lifted verbatim from the ima
 
 | Case | Result |
 |---|---|
-| unit-A first boot | 41/41 — hostname `mochi`, LAN `192.168.77.1/24`, both APs `Mochi express` / `sae-mixed` / key / enabled / `ieee80211w=1` / country `US`, travel.cat record, dropbear on lan, uhttpd http only, applier consumed |
+| unit-A first boot | 41/41 — hostname `mochi`, LAN `192.168.77.1/24`, both APs `Mochi express` / `none` / no key option / enabled / `ieee80211w=0` / country `US`, travel.cat record, dropbear on lan, uhttpd http only, applier consumed |
 | unit-B first boot | 41/41 — same with Biscuit |
 | generic first boot | 32/32 — stays stock: board.json untouched, APs `OpenWrt`/`none`/**disabled**, `192.168.1.1/24`, no travel.cat, dropbear unbound |
 | generic + identity-A tar (`sysupgrade -f`) | 41/41 — identity from the overlay, same result as unit-A |
@@ -137,11 +141,13 @@ Also proven by the same run:
   `'0'`, which is the first-boot check `walkthrough_done=false`.
   *Deviation from the ruling text:* the option is `travelcat.config.walkthrough_done`, not `travelcat.core.…` —
   the skeleton's section is `config` and the CGI already reads its other options from there.
-- **PSK math** (ruling a), in `tools/gen-identity.sh`: 4 distinct words from a 256-word list + 4 digits, every
-  draw from `/dev/urandom`: `log2(256·255·254·253) + log2(10^4) = 31.97 + 13.29 = 45.26 bits`. Before:
-  4 words from 50 + 3 digits = `22.40 + 9.97 = 32.37` bits, under DESIGN §1.1's 40-bit bar although the
-  comment claimed 43. The script now refuses to run unless the list holds exactly 256 unique `[a-z]{3,7}`
-  words; no two words are one edit apart (the PSK is also typed from the card). Worst case 36 characters.
+- **Open Wi-Fi (owner ruling 2026-12-18):** both APs ship `encryption=none`, no `key` option,
+  `ieee80211w=0`; `tools/gen-identity.sh` no longer generates a PSK (`unit.json`/`unit.conf` carry
+  none); the gift-card WIFI QR is `WIFI:T:nopass;S:<ssid>;;`. The simulator asserts `board.json`
+  has `encryption=none` and no key, both APs are `none` with zero key options, and `ieee80211w=0`
+  on both. CNA trade-off on a fresh open-SSID join (no uplink: dnsmasq has no upstream,
+  `captive.apple.com` does not resolve, no portal response; expect an iOS "no internet" notice,
+  not a CNA sign-in sheet) is documented in DESIGN §1 and needs the iPhone bench test (§7).
 - **Root password** is in no image: `board.json` carries no `credentials` (asserted), by ruling — set by
   hand on the bench (`FLASH-CHEAT.md` §4). A factory reset blanks it again, as on stock OpenWrt.
 
@@ -181,6 +187,11 @@ Also proven by the same run:
 7. `tc-state` against the real thing (`tools/simulate-tcstate.sh` invents all of this): travelmate's
    behaviour on a join/forget, the `ubus`/`iwinfo` answers, LED brightness and blink timing, uhttpd
    handing the CGI to `nobody`, `apk` against real repositories, procd's respawn and boot order.
+8. Open-SSID first join on an iPhone **before** an uplink is configured: iOS's CNA probe to
+   `http://captive.apple.com/hotspot-detect.html` cannot resolve (dnsmasq has no upstream in
+   non-ONLINE states) and no portal response is served. Watch for an iOS "no internet" prompt
+   (not a CNA sheet) and confirm the `http://travel.cat` QR still opens Safari. Device lane:
+   ask the owner to try on the bench phone (DESIGN §1).
 
 ## 8. The engine in this image, and what is still missing
 
@@ -200,7 +211,7 @@ OFFLINE because the engine only watches travelmate's interface).
 ## 9. Reproduce
 
 ```sh
-tools/gen-identity.sh            # once; real PSKs, gitignored
+tools/gen-identity.sh            # once; SSIDs/hostnames only (no PSK; gitignored)
 tools/build-image.sh all         # ImageBuilder (downloaded + sha256-checked on first run), three images
 tools/simulate-firstboot.sh all  # the proof in §5
 tools/simulate-tcstate.sh        # the engine, on the image's own userland: 202 checks

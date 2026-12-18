@@ -1,6 +1,11 @@
 # Travel Cat — gift card
 
-Version 1.0 · 2026-12-14 · layout contract for `tools/make-cards.sh`
+Version 1.1 · 2026-12-18 · layout contract for `tools/make-cards.sh`
+
+> **2026-12-18 owner ruling — APs ship OPEN.** The WIFI QR is the no-password form
+> `WIFI:T:nopass;S:<ssid>;;` (ZXing/iOS) and the card carries **no password line**;
+> the real identity files carry no PSK any more either. Giftees set their own
+> password after Christmas (DESIGN §1; PWA path still a gap — owner decision).
 
 One A6 card per unit, printed at flash time (the generator renders this exact layout
 with the unit's real identity + QR payloads). Two QR codes, one per side of the fold:
@@ -14,11 +19,8 @@ with the unit's real identity + QR payloads). Two QR codes, one per side of the 
 │  │ ▉▉ WIFI │  here. It joins by itself.     │
 │  │ ▉▉  QR  │                                │
 │  └─────────┘  Mochi express                 │
-│               password: xxxx-xxxx-word-42   ← SAMPLE ONLY — the real
-│                                                  password generates at
-│                                                  flash time and is also
-│                                                  printed as plain text
-│                                                  fallback
+│               open wifi · no password       ← QR payload is
+│                                                  WIFI:T:nopass;S:<ssid>;;
 │  2 · Set me up                              │
 │  ┌─────────┐  After joining, open camera    │
 │  │ ▉▉ http │  and scan: it opens the        │
@@ -31,6 +33,7 @@ with the unit's real identity + QR payloads). Two QR codes, one per side of the 
 └─────────────────────────────────────────────┘
 ```
 
-**Never commit a real or realistic-looking PSK.** This file is the layout contract;
-every password field here stays an obvious `xxxx-…` placeholder. Real passphrases
-exist only inside `identities/unit-*.json` (gitignored) at flash time.
+**No Wi-Fi password exists on the card or in the identity files** (owner ruling
+2026-12-18: open AP). The WIFI QR payload spec is `WIFI:T:nopass;S:<ssid>;;`; the
+layout contract here has no password field. `identities/unit-*.json` is gitignored and
+holds only SSID/hostname/accent (+ an unbaked root_password suggestion).
