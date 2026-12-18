@@ -7,3 +7,5 @@
 # the version it came from.
 /etc/config/travelcat
 /etc/travelcat/ota-state.json
+# root-only (0600) library password material; tc-media regenerates the lighttpd/ksmbd auth from it
+/etc/travelcat/library.auth

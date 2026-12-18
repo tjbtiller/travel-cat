@@ -500,5 +500,8 @@ storage_publish_into() {
 	json_add_boolean running "$st_agh_running"
 	json_close_object
 	json_close_object
+	if command -v media_publish_into >/dev/null 2>&1; then
+		media_publish_into
+	fi
 	json_close_object
 }
