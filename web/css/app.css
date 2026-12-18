@@ -525,6 +525,8 @@ main:focus { outline: none; }
   padding: 14px 15px; display: flex; flex-direction: column; gap: 9px;
 }
 .vpn-profile.active { border-color: color-mix(in srgb, var(--ok) 42%, var(--line)); }
+.vpn-profile.bad { border-color: color-mix(in srgb, var(--danger) 42%, var(--line)); }
+.vpn-profile-err { margin: 0; color: var(--danger); font-size: 13px; line-height: 1.4; font-weight: 550; overflow-wrap: anywhere; }
 .vpn-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .vpn-name { font-weight: 650; font-size: 16px; line-height: 1.25; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1 1 auto; }
 .vpn-provider {
