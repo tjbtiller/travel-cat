@@ -25,7 +25,7 @@ cd "$(dirname "$0")/.."
 
 IMG=${TRAVELCAT_SIM_IMAGE:-$PWD/images/travelcat-$(sed -n 's/^OPENWRT=//p' tools/build-image.sh)-unit-A-sysupgrade.bin}
 # the design's intervals are 10 s / 60 s / 60 s / 30 s; the engine takes them from the environment
-TICK=1 PROBE_EVERY=3 DOH_EVERY=3 SCAN_EVERY=4 JOIN_TIMEOUT=3 VPN_TIMEOUT=4 TAILSCALE_TIMEOUT=4
+TICK=1 PROBE_EVERY=3 DOH_EVERY=3 SCAN_CACHE=4 JOIN_TIMEOUT=3 VPN_TIMEOUT=4 TAILSCALE_TIMEOUT=4
 
 # The namespace, the qemu registration, the sandbox and the first-boot code are simulate-firstboot.sh's.
 # shellcheck source=tools/simulate-firstboot.sh
@@ -534,7 +534,7 @@ boot_box() {   # a device on the bench: the image's own userland, sealed, with a
     --bind "${LEDS_MOUNT:-$LEDS}" /sys/class/leds --bind "$MOCK" /tc-sim/mock \
     --setenv PATH /tc-sim/shims:/usr/sbin:/usr/bin:/sbin:/bin --setenv LC_ALL C \
     ${CONSOLE_ONLY:+--setenv TC_SIM_CONSOLE_ONLY 1} \
-    --setenv TC_TICK "$TICK" --setenv TC_PROBE_EVERY "$PROBE_EVERY" --setenv TC_DOH_EVERY "$DOH_EVERY" --setenv TC_SCAN_EVERY "$SCAN_EVERY" --setenv TC_JOIN_TIMEOUT "$JOIN_TIMEOUT" --setenv TC_VPN_TIMEOUT "$VPN_TIMEOUT" --setenv TC_TAILSCALE_TIMEOUT "$TAILSCALE_TIMEOUT" \
+    --setenv TC_TICK "$TICK" --setenv TC_PROBE_EVERY "$PROBE_EVERY" --setenv TC_DOH_EVERY "$DOH_EVERY" --setenv TC_SCAN_CACHE "$SCAN_CACHE" --setenv TC_JOIN_TIMEOUT "$JOIN_TIMEOUT" --setenv TC_VPN_TIMEOUT "$VPN_TIMEOUT" --setenv TC_TAILSCALE_TIMEOUT "$TAILSCALE_TIMEOUT" \
     --setenv TC_SIM_SYSFS /tc-sim/sys --setenv TC_SIM_MOUNTS /tc-sim/mounts \
     --chdir / \
     /bin/sh /tc-sim/guest.sh > "$B/engine.out" 2>&1 &
@@ -805,8 +805,16 @@ scenario_actions() {
   cgi b2 led.set '{"night":false}'
   has "night mode off: the state's pattern is back" 6 grep -q '^OFFLINE$' "$B/tmp/run/travelcat/led.mode"
   local n0; n0=$(log_count '^scan radio1$')
+  # offline idle: ticks pass, no scan ever starts on its own (a scan kicks associated clients off the APs)
+  sleep 6
+  has "offline idle: no automatic scan" 10 bash -c "test \$(grep -c '^scan radio1$' '$LOG') -eq $n0"
   cgi b3 network.scan '{}'
   has "scan asked of both radios" 10 bash -c "grep -q '^scan radio0$' '$LOG' && test \$(grep -c '^scan radio1$' '$LOG') -gt $n0"
+  has "no scan is re-run while results are fresh" 10 bash -c "test \$(grep -c '^scan radio1$' '$LOG') -eq $((n0 + 1))"
+  sleep $((SCAN_CACHE + 1))
+  cgi b3b network.scan '{}'
+  has "a request after the cache window scans again" 10 bash -c "test \$(grep -c '^scan radio1$' '$LOG') -ge $((n0 + 2))"
+  for _ in $(seq 1 50); do [[ -f $B/tmp/run/travelcat/scan.running ]] || break; sleep 0.1; done
   has "picker list: one entry per SSID, strongest hit, four bars" 10 jq -e '. == [{"ssid":"Hilton Honors","bars":4,"locked":true,"radio":"radio1"},{"ssid":"Cafe Free","bars":2,"locked":false,"radio":"radio1"}]' "$B/tmp/run/travelcat/networks.json"
   cgi b4 state '{}' GET
   ck "GET state serves the picker list through the CGI (saved/trusted annotated)" "$(echo "$OUT" | jq -c '.networks')" '[{"ssid":"Hilton Honors","bars":4,"locked":true,"radio":"radio1","current":false,"saved":true,"trusted":false},{"ssid":"Cafe Free","bars":2,"locked":false,"radio":"radio1","current":false,"saved":false,"trusted":false}]'
