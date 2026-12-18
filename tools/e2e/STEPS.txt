@@ -15,9 +15,12 @@ whose job is to leave it on the bench (prep, check, negatives, install) and it e
   e2e/run-e2e.sh prep                        # records the before-state, opens/verifies the tunnel, points the cat at the bench, arms the dead-man
   e2e/run-e2e.sh check                       # the cat sees the candidate on offer (tc-ota check + tc-api)
   e2e/run-e2e.sh negatives                   # signed-but-older, tampered, wrong-unit offers are all refused (pointers swapped, then undone)
-  e2e/run-e2e.sh install                     # POST ota.install through tc-api → download → sha256 → usign → sysupgrade -T → flash → reboot
-  e2e/run-e2e.sh after                       # after the reboot: facts kept, update confirmed by the post-boot health check; then restores + asserts
+  e2e/run-e2e.sh install                     # baseline facts before the flash; POST ota.install through tc-api → download → sha256 → usign → sysupgrade -T → flash → reboot
+  e2e/run-e2e.sh after                       # after the reboot: facts compared with the pre-install baseline, update confirmed by the post-boot health check; then restores + asserts
 
+  e2e/run-e2e.sh status                      # read-only: the cat's facts + tc-ota health/status
+  e2e/health.sh                              # read-only look at the cat: uptime, services, boot timeline, kernel tail (or `health.sh run '<cmd>'`, `health.sh grep PATTERN N`)
+  e2e/reflash.sh <image>                     # manual cable-path sysupgrade over ssh keeping settings (not the updater); waits for the reboot
   e2e/run-e2e.sh assert-restored             # the proof, run before reporting: the cat is on its baked channel and the laptop left nothing behind
   e2e/teardown.sh                            # the manual restore — idempotent, safe without a prep, asks for the root password
 
@@ -38,16 +41,22 @@ How the cat is protected (three layers, each usable alone)
 
 Reading `install`
 
-  First a no-risk check: `sysupgrade -b -` on the cat (the settings backup a real flash writes
-  first; sysupgrade -T never does that step). Then, per try: the admin grant — "Update now" needs
-  the physical one (the side switch, a 60 s token) and the bench, being root on the cat, touches
-  that token itself — the POST, and one clock watching the ssh port. A real flash + reboot keeps
-  the cat away for minutes; a Wi-Fi link flap only for seconds. Away ≥ 45 s and back = the flash
-  happened (run `after`). Back sooner = it asks the
-  cat: still working → watches on; "the update file did not match" (download not whole — a flap
-  mid-download) → nothing was flashed, it tries again, up to TC_E2E_INSTALL_TRIES (6) times; any
-  other refusal → FAIL. If the cat stays away > 12 min: recovery is docs/OTA.md §10, then
-  e2e/teardown.sh.
+  The cat's facts are captured as a baseline immediately before the flash (e2e/.before-install;
+  `after` compares the facts it reads then against this, so the build must have changed to the
+  candidate while the config/identity keys stayed). First a no-risk check: `sysupgrade -b -` on
+  the cat (the settings backup a real flash writes first; sysupgrade -T never does that step).
+  If a flash from an earlier try already landed (the cat runs the candidate) `install` says so and
+  stops without asking again; if one is under way (pending to the candidate / installing /
+  settling, or the cat is away at the start) it watches that flash instead of POSTing again.
+  Otherwise, per try: the admin grant — "Update now" needs the physical one (the side switch, a
+  60 s token) and the bench, being root on the cat, touches that token itself — the POST, and one
+  clock watching the cat with a portable probe (`nc -z` on 22, or HTTP :80; never bash /dev/tcp
+  alone). A real flash + reboot keeps the cat away for minutes; a Wi-Fi link flap only for
+  seconds. Away ≥ 45 s and back = the flash happened, confirmed over ssh/uptime (run `after`).
+  Back sooner = it asks the cat: still working → watches on; "the update file did not match"
+  (download not whole — a flap mid-download) → nothing was flashed, it tries again, up to
+  TC_E2E_INSTALL_TRIES (6) times; any other refusal → FAIL. If the cat stays away > 12 min:
+  recovery is docs/OTA.md §10, then e2e/teardown.sh.
   What the cat said is captured on this laptop while it happens — the cat's own log is on tmpfs
   and gone after a reboot: logs/install-*.log (logread) and logs/updater-*.log (tc-ota's log:
   curl's error, "Commencing upgrade", sysupgrade's own message). Quote them, do not guess.
