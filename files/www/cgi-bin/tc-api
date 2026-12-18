@@ -34,7 +34,7 @@ if [ "$op" = "state" ]; then
   touch "$RUN/ui/active" 2>/dev/null || :
   # One jq reads everything: tc-state's single truth (all settings included), unit identity,
   # and the picker list. Defaults keep the answer complete before tc-state has written a file.
-  defaults='{"state":"OFFLINE","uplink_ssid":null,"portal_url":null,"dns_profile":"adguard","dns_degraded":false,"uptime":0,"cat":null,"joining":null,"tier":"simple","led_night":false,"family_name":null,"walkthrough_done":false,"wifi_password_set":false,"wifi_password_rev":0,"admin":{"unlocked":false,"seconds_left":0},"uplink_trusted":null,"protection":"paused","saved_networks":[],"blocklist":{"active":false,"source":"off","entries":0,"updated":0,"busy":false,"error":null},"vpn":{"connected":false,"busy":false,"error":null,"active":null,"state":"off","failed_id":null,"action":{"id":null,"type":null,"status":"idle","profile_id":null,"error":null},"profiles":[]},"update":{"available":false,"count":0,"running":false}}'
+  defaults='{"state":"OFFLINE","uplink_ssid":null,"portal_url":null,"dns_profile":"adguard","dns_degraded":false,"uptime":0,"cat":null,"joining":null,"tier":"simple","led_night":false,"family_name":null,"walkthrough_done":false,"wifi_password_set":false,"wifi_password_rev":0,"admin":{"unlocked":false,"seconds_left":0},"uplink_trusted":null,"protection":"paused","saved_networks":[],"blocklist":{"active":false,"source":"off","entries":0,"updated":0,"busy":false,"error":null},"vpn":{"connected":false,"busy":false,"error":null,"active":null,"state":"off","failed_id":null,"action":{"id":null,"type":null,"status":"idle","profile_id":null,"error":null},"profiles":[]},"storage":{"present":false,"device":null,"model":null,"size":0,"extroot":{"configured":false,"active":false,"state":"none","label":"travelcat-extroot","uuid":null,"free":0,"error":null,"busy":null},"extras":{"tailscale":{"installed":false,"connected":false,"enabled":false,"state":"not_installed","auth_url":null,"error":null},"adguardhome":{"installed":false,"running":false}}},"update":{"available":false,"count":0,"running":false}}'
   # Cold boot: /var/run is tmpfs, so state.json does not exist until tc-state's first pass.
   # The durable walkthrough flag is in /etc/config/travelcat; read it without spawning uci.
   if [ ! -s "$STATE" ] && [ -r /etc/config/travelcat ]; then
@@ -126,6 +126,40 @@ case "$op" in
     fi ;;
   wifi.password.clear)
     enqueue "$op" && emit '{"ok":true,"queued":true}' ;;
+  storage.enable)
+    raw=$(cat)
+    if ! admin_granted; then
+      emit '{"error":"admin","hint":"flip the side switch (60s)"}'
+    else
+      # image jq 1.8 aborts on qemu when test() reads stdin: shape-check without test(),
+      # then validate device/confirm in shell.
+      shape=$(printf '%s' "$raw" | jq -r '
+        if type != "object" then "bad"
+        elif ((.device | type) != "string") then "bad"
+        elif ((.confirm | type) != "string") then "bad"
+        elif ((.size | type) != "number") or (.size <= 0) or (.size != (.size | floor)) then "bad"
+        elif (.extras != null) and (((.extras | type) != "array") or ((.extras | map(select(. != "tailscale")) | length) != 0)) then "bad"
+        else "ok" end' 2>/dev/null || echo bad)
+      device=$(printf '%s' "$raw" | jq -r '.device // empty' 2>/dev/null || true)
+      confirm=$(printf '%s' "$raw" | jq -r '.confirm // empty' 2>/dev/null || true)
+      case "$device" in sd[a-z]) dev_ok=1 ;; *) dev_ok=0 ;; esac
+      if [ "$shape" = ok ] && [ "$dev_ok" = 1 ] && [ "$confirm" = erase ]; then
+        enqueue_body "$op" "$raw" && emit '{"ok":true,"queued":true}'
+      else
+        emit '{"error":"storage","hint":"That USB stick request was not valid — reload and try again."}'
+      fi
+    fi ;;
+  storage.disable)
+    enqueue "$op" && emit '{"ok":true,"queued":true}' ;;
+  extras.install|extras.remove|extras.connect|extras.disconnect)
+    raw=$(cat)
+    name=$(printf '%s' "$raw" | jq -r 'if type == "object" and (.name | type) == "string" then .name else empty end' 2>/dev/null || true)
+    case "$name" in
+    tailscale)
+      enqueue_body "$op" "$raw" && emit '{"ok":true,"queued":true}' ;;
+    *)
+      emit '{"error":"extras","hint":"Unknown extra."}' ;;
+    esac ;;
   vpn.import)
     enqueue "$op" && emit "{\"ok\":true,\"queued\":true,\"request_id\":\"$RID\"}" ;;
   dns.set|network.join|network.forget|network.trust.set|network.scan|portal.check|update.check|walkthrough.done|rename|led.set|reboot|ota.check|ota.auto|blocklist.update|vpn.mullvad.setup|vpn.connect|vpn.disconnect|vpn.forget)

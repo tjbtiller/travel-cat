@@ -1,0 +1,449 @@
+#!/bin/sh
+# tc-storage — USB extroot setup + extras worker for tc-state.
+#
+# Subcommands:
+#   detect                         read-only probe; prints key=value state (no writes)
+#   status                         same probe (kept for the doc's subcommand contract)
+#   format <sdX> --confirm erase [--size BYTES] [--extras tailscale,...]
+#   install-extra <name>           tailscale only; requires ONLINE + active extroot
+#   remove-extra <name>
+#   connect-extra <name>           Tailscale login/reconnect flow -> extras.status
+#   disconnect-extra <name>
+#
+# Destructive work is revalidated here (device ^sd[a-z]$, USB + removable, unmounted,
+# >= 1 GiB, confirm=erase) so a stale UI or a direct spool drop can never format a
+# different disk. The probe path never mounts, formats or writes.
+set -u
+
+RUN=${TC_RUN:-/var/run/travelcat}
+STORAGE_LABEL=travelcat-extroot
+STORAGE_LOG_TAG=tc-storage
+
+# shellcheck source=/dev/null
+. /usr/lib/travelcat/storage.sh
+
+log() { logger -t tc-storage "$*" 2>/dev/null || true; }
+now_s() { date +%s; }
+
+status_write() {   # status_write <file> <line>... ; atomic, always stamps ts=
+	local f=$1 tmp; shift
+	tmp="$f.tmp.$$"
+	{
+		for line in "$@"; do printf '%s\n' "$line"; done
+		printf 'ts=%s\n' "$(now_s)"
+	} > "$tmp" 2>/dev/null && mv -f "$tmp" "$f" 2>/dev/null || { rm -f "$tmp"; return 0; }
+}
+
+clean_err() {
+	printf '%s' "$1" | tr '\n\r\t' '   ' | cut -c1-220
+}
+
+die() {   # die <status-file> <message>
+	local f=$1 msg=$2
+	msg=$(clean_err "$msg")
+	log "$msg"
+	if [ "$f" = "$RUN/extras.status" ]; then
+		status_write "$f" "busy=" "name=tailscale" "error=$msg" "state=error" "connected=0" "auth_url="
+	else
+		status_write "$f" "busy=" "device=${STORAGE_WORK_DEV:-}" "error=$msg"
+	fi
+	exit 1
+}
+
+acquire_lock() {   # $1 = storage|extras
+	local lock="$RUN/$1.lock" pid=""
+	mkdir -p "$RUN"
+	if ! mkdir "$lock" 2>/dev/null; then
+		read -r pid < "$lock/pid" 2>/dev/null || pid=""
+		if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then return 1; fi
+		rm -rf "$lock"
+		mkdir "$lock" 2>/dev/null || return 1
+	fi
+	echo $$ > "$lock/pid"
+	eval "LOCK_$1=\$lock"
+}
+
+release_lock() {
+	[ -n "${LOCK_storage:-}" ] && rm -rf "$LOCK_storage"
+	[ -n "${LOCK_extras:-}" ] && rm -rf "$LOCK_extras"
+	LOCK_storage="" LOCK_extras=""
+}
+
+on_exit() {
+	release_lock
+}
+
+active_overlay() {   # 0 when /proc/mounts has /overlay on /dev/sd* (ext4 & friends)
+	storage_probe
+	[ "${st_overlay_active:-0}" = 1 ]
+}
+
+state_online() {
+	local st
+	st=$(jsonfilter -i "$RUN/state.json" -e '@.state' 2>/dev/null || true)
+	[ "$st" = ONLINE ]
+}
+
+vpn_active() {
+	local s
+	if [ -r "$RUN/state.json" ]; then
+		case "$(jsonfilter -i "$RUN/state.json" -e '@.vpn.connected' 2>/dev/null || true)" in
+		true|1) return 0 ;;
+		esac
+	fi
+	for s in $(uci -q show travelcat 2>/dev/null | sed -n 's/^travelcat\.\(vpn_[^.]*\)=vpn$/\1/p'); do
+		[ "$(uci -q get "travelcat.$s.active")" = 1 ] && return 0
+	done
+	return 1
+}
+
+extras_requested() {   # printf requested extras option from uci (space separated)
+	uci -q get travelcat.config.storage_extras 2>/dev/null || true
+}
+
+# ---- detect / status (read-only) ---------------------------------------------------------------------
+cmd_detect() {
+	storage_probe
+	printf 'present=%s\n' "$st_present"
+	printf 'device=%s\n' "$st_device"
+	printf 'model=%s\n' "$st_model"
+	printf 'size=%s\n' "$st_size"
+	printf 'configured=%s\n' "$st_configured"
+	printf 'active=%s\n' "$st_overlay_active"
+	printf 'state=%s\n' "$st_state"
+	printf 'label=%s\n' "$st_label"
+	printf 'uuid=%s\n' "$st_uuid"
+	printf 'free=%s\n' "$st_free"
+	printf 'error=%s\n' "$st_error"
+	printf 'busy=%s\n' "$st_busy"
+	printf 'tailscale_installed=%s\n' "$st_ts_installed"
+	printf 'tailscale_connected=%s\n' "$st_ts_connected"
+	printf 'tailscale_enabled=%s\n' "$st_ts_enabled"
+	printf 'tailscale_state=%s\n' "$st_ts_pub_state"
+	printf 'tailscale_auth_url=%s\n' "$st_ts_auth_url"
+	printf 'tailscale_error=%s\n' "$st_ts_error"
+}
+
+# ---- format ------------------------------------------------------------------------------------------
+cmd_format() {
+	local dev="" confirm="" want_size="" extras=""
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		--confirm) confirm=${2:-}; shift 2 ;;
+		--size) want_size=${2:-}; shift 2 ;;
+		--extras) extras=${2:-}; shift 2 ;;
+		-*) shift ;;
+		*) dev=$1; shift ;;
+		esac
+	done
+	mkdir -p "$RUN"
+	trap on_exit EXIT INT TERM HUP
+
+	if [ "$confirm" != erase ]; then
+		die "$RUN/storage.status" "That USB stick could not be set up — confirm was missing."
+	fi
+	storage_device_ok "$dev" || die "$RUN/storage.status" "That USB stick could not be set up — check it and try again."
+	if ! acquire_lock storage; then
+		die "$RUN/storage.status" "USB storage is busy — try again in a moment."
+	fi
+
+	# Re-validate the live disk at the point of no return.
+	if ! storage_validate_device "$dev"; then
+		die "$RUN/storage.status" "That USB stick could not be set up — check it and try again."
+	fi
+	if [ -n "$want_size" ]; then
+		case "$want_size" in
+		''|*[!0-9]*) die "$RUN/storage.status" "That USB stick changed — check it and try again." ;;
+		esac
+		[ "$want_size" = "$SV_SIZE" ] || die "$RUN/storage.status" "That USB stick changed — check it and try again."
+	fi
+	if storage_device_mounted "$dev"; then
+		die "$RUN/storage.status" "That USB stick is in use — unmount it first."
+	fi
+
+	# Validate requested extras before touching the disk.
+	local ex tok
+	for tok in $extras; do
+		case "$tok" in
+		tailscale) ;;
+		*) die "$RUN/storage.status" "Unknown extra requested." ;;
+		esac
+	done
+
+	# Refuse when an extroot is already configured/active.
+	storage_probe
+	if [ "${st_configured:-0}" = 1 ] || [ "${st_overlay_active:-0}" = 1 ]; then
+		die "$RUN/storage.status" "Extra storage is already set up — stop using it first."
+	fi
+
+	STORAGE_WORK_DEV=$dev
+	status_write "$RUN/storage.status" "busy=format" "device=$dev" "error="
+	log "formatting USB /dev/$dev ($SV_MODEL, $SV_SIZE bytes)"
+
+	local disk="/dev/$dev" part="/dev/${dev}1"
+	local part_size=$((SV_SECTORS - 4096))
+	[ "$part_size" -gt 0 ] || die "$RUN/storage.status" "That USB stick is too small — use a stick of at least 1 GB."
+
+	if ! { printf 'label: gpt\nstart=2048, size=%s, type=linux\n' "$part_size" | sfdisk --force "$disk" >/dev/null 2>&1; }; then
+		die "$RUN/storage.status" "That stick could not be formatted — try another USB stick."
+	fi
+
+	local waited=0
+	while [ ! -e "$part" ] && [ ! -b "$part" ] && [ "$waited" -lt 5 ]; do
+		sleep 1
+		waited=$((waited + 1))
+	done
+	if [ ! -e "$part" ] && [ ! -b "$part" ]; then
+		die "$RUN/storage.status" "That stick could not be formatted — try another USB stick."
+	fi
+
+	if ! mke2fs -t ext4 -L "$STORAGE_LABEL" -m 1 -F "$part" >/dev/null 2>&1; then
+		die "$RUN/storage.status" "That stick could not be formatted — try another USB stick."
+	fi
+
+	local binfo uuid="" mnt=/mnt/usb-setup
+	binfo=$(storage_block_info "$part")
+	[ -n "$binfo" ] && uuid=$(storage_block_field "$binfo" UUID 2>/dev/null || true)
+
+	mkdir -p "$mnt" 2>/dev/null || true
+	if ! mount -t ext4 "$part" "$mnt" >/dev/null 2>&1; then
+		die "$RUN/storage.status" "That stick could not be formatted — try another USB stick."
+	fi
+
+	if [ -d /overlay/upper ]; then
+		if ! cp -a /overlay/upper "$mnt/upper" >/dev/null 2>&1; then
+			umount "$mnt" >/dev/null 2>&1 || true
+			die "$RUN/storage.status" "That stick could not be prepared — try another USB stick."
+		fi
+	else
+		mkdir -p "$mnt/upper" 2>/dev/null || true
+	fi
+	mkdir -p "$mnt/work" 2>/dev/null || true
+	sync
+	if ! umount "$mnt" >/dev/null 2>&1; then
+		die "$RUN/storage.status" "That stick could not be prepared — try another USB stick."
+	fi
+
+	storage_fstab_write_enable "$uuid"
+	uci -q set travelcat.config.storage_enabled=1
+	if [ -n "$extras" ]; then
+		uci -q set "travelcat.config.storage_extras=$extras"
+	else
+		uci -q delete travelcat.config.storage_extras 2>/dev/null || true
+	fi
+	uci -q commit travelcat
+	chmod 0644 /etc/config/travelcat 2>/dev/null || true
+	rm -f "$RUN/storage.pending_disable"
+	status_write "$RUN/storage.status" "busy=" "device=$dev" "error=" "result=ok"
+	log "USB extroot prepared on $part (uuid=${uuid:-none}); restart required"
+	exit 0
+}
+
+# ---- extras: tailscale -------------------------------------------------------------------------------
+ts_status_write() {   # ts_status_write <busy> <state> <connected> <auth_url> <error>
+	status_write "$RUN/extras.status" "busy=$1" "name=tailscale" "state=$2" "connected=$3" \
+		"auth_url=$4" "error=$5"
+}
+
+ts_configure() {
+	uci -q set network.tailscale=interface
+	uci -q set network.tailscale.proto=none
+	uci -q set network.tailscale.device=tailscale0
+	uci -q commit network
+	chmod 0600 /etc/config/network 2>/dev/null || true
+
+	uci -q set firewall.zone_tailscale=zone
+	uci -q set firewall.zone_tailscale.name=tailscale
+	uci -q set firewall.zone_tailscale.input=ACCEPT
+	uci -q set firewall.zone_tailscale.output=ACCEPT
+	uci -q set firewall.zone_tailscale.forward=ACCEPT
+	uci -q set firewall.zone_tailscale.masq=1
+	uci -q set firewall.zone_tailscale.mtu_fix=1
+	uci -q del_list firewall.zone_tailscale.network=tailscale 2>/dev/null || true
+	uci -q add_list firewall.zone_tailscale.network=tailscale
+	uci -q set firewall.ts_lan=forwarding
+	uci -q set firewall.ts_lan.src=tailscale
+	uci -q set firewall.ts_lan.dest=lan
+	uci -q set firewall.ts_lan.enabled=1
+	uci -q set firewall.lan_ts=forwarding
+	uci -q set firewall.lan_ts.src=lan
+	uci -q set firewall.lan_ts.dest=tailscale
+	uci -q set firewall.lan_ts.enabled=1
+	uci -q commit firewall
+	if [ -x /etc/init.d/firewall ]; then /etc/init.d/firewall reload >/dev/null 2>&1 || true; fi
+}
+
+ts_unconfigure() {
+	uci -q delete network.tailscale 2>/dev/null || true
+	uci -q commit network 2>/dev/null || true
+	uci -q delete firewall.zone_tailscale 2>/dev/null || true
+	uci -q delete firewall.ts_lan 2>/dev/null || true
+	uci -q delete firewall.lan_ts 2>/dev/null || true
+	uci -q commit firewall 2>/dev/null || true
+	if [ -x /etc/init.d/firewall ]; then /etc/init.d/firewall reload >/dev/null 2>&1 || true; fi
+}
+
+cmd_install_extra() {
+	local name=${1:-}
+	[ "$name" = tailscale ] || { log "action refused: unknown extra '$name'"; exit 1; }
+	mkdir -p "$RUN"
+	trap on_exit EXIT INT TERM HUP
+	if ! acquire_lock extras; then
+		die "$RUN/extras.status" "Tailscale is busy — try again in a moment."
+	fi
+	if ! active_overlay; then
+		die "$RUN/extras.status" "Set up the USB stick first to install Tailscale."
+	fi
+	if ! state_online; then
+		die "$RUN/extras.status" "No internet — connect Travel Cat to Wi-Fi first to download Tailscale (10 MB)."
+	fi
+	if vpn_active; then
+		die "$RUN/extras.status" "Disconnect the VPN before turning on Tailscale."
+	fi
+	command -v apk >/dev/null 2>&1 || die "$RUN/extras.status" "Tailscale could not be installed — try again."
+
+	ts_status_write install installed 0 "" ""
+	log "extras: installing tailscale"
+	if ! apk update --timeout 20 >/dev/null 2>&1; then
+		die "$RUN/extras.status" "No internet — connect Travel Cat to Wi-Fi first to download Tailscale (10 MB)."
+	fi
+	if ! apk add --timeout 120 tailscale >/dev/null 2>&1; then
+		die "$RUN/extras.status" "Tailscale could not be installed — try again."
+	fi
+	ts_configure
+	if [ -x /etc/init.d/tailscale ]; then /etc/init.d/tailscale enable >/dev/null 2>&1 || true; fi
+	uci -q set travelcat.config.tailscale=1
+	uci -q commit travelcat
+	chmod 0644 /etc/config/travelcat 2>/dev/null || true
+	ts_status_write "" installed 0 "" ""
+	log "extras: tailscale installed"
+	exit 0
+}
+
+cmd_remove_extra() {
+	local name=${1:-}
+	[ "$name" = tailscale ] || { log "action refused: unknown extra '$name'"; exit 1; }
+	mkdir -p "$RUN"
+	trap on_exit EXIT INT TERM HUP
+	acquire_lock extras || { die "$RUN/extras.status" "Tailscale is busy — try again in a moment."; }
+	ts_status_write "" installed 0 "" ""
+	if [ -x /etc/init.d/tailscale ]; then
+		/etc/init.d/tailscale stop >/dev/null 2>&1 || true
+		/etc/init.d/tailscale disable >/dev/null 2>&1 || true
+	fi
+	if command -v apk >/dev/null 2>&1; then
+		apk del tailscale >/dev/null 2>&1 || true
+	fi
+	ts_unconfigure
+	uci -q delete travelcat.config.tailscale 2>/dev/null || true
+	uci -q commit travelcat
+	chmod 0644 /etc/config/travelcat 2>/dev/null || true
+	ts_status_write "" not_installed 0 "" ""
+	log "extras: tailscale removed"
+	exit 0
+}
+
+cmd_connect_extra() {
+	local name=${1:-} timeout=${TC_TAILSCALE_TIMEOUT:-180}
+	[ "$name" = tailscale ] || { log "action refused: unknown extra '$name'"; exit 1; }
+	case "$timeout" in ''|*[!0-9]*) timeout=180 ;; esac
+	mkdir -p "$RUN"
+	trap on_exit EXIT INT TERM HUP
+	acquire_lock extras || { die "$RUN/extras.status" "Tailscale is busy — try again in a moment."; }
+	storage_probe
+	if [ "${st_ts_installed:-0}" != 1 ]; then
+		die "$RUN/extras.status" "Tailscale is not installed yet."
+	fi
+	if [ "${st_overlay_active:-0}" != 1 ]; then
+		die "$RUN/extras.status" "Set up the USB stick first to use Tailscale."
+	fi
+	if ! state_online; then
+		die "$RUN/extras.status" "No internet — connect Travel Cat to Wi-Fi first to connect Tailscale."
+	fi
+	if vpn_active; then
+		die "$RUN/extras.status" "Disconnect the VPN before turning on Tailscale."
+	fi
+	command -v tailscale >/dev/null 2>&1 || die "$RUN/extras.status" "Tailscale is not installed yet."
+
+	ts_status_write connect connecting 0 "" ""
+	if [ -x /etc/init.d/tailscale ]; then /etc/init.d/tailscale start >/dev/null 2>&1 || true; fi
+
+	local logf="$RUN/tailscale.up.log"
+	: > "$logf"
+	# `tailscale up` blocks until the login is approved (printing the auth URL on
+	# stderr), then exits 0. Watching the process avoids spawning the 33 MB CLI
+	# every second on the RAM-constrained TR1200.
+	tailscale up --accept-dns=false > "$logf" 2>&1 &
+	local child=$!
+	local i=0 url last_url="" done=0 rc=0
+	while [ "$i" -le "$timeout" ]; do
+		if [ -f "$RUN/extras.cancel" ]; then
+			rm -f "$RUN/extras.cancel"
+			kill "$child" 2>/dev/null || true
+			wait "$child" 2>/dev/null || true
+			tailscale down >/dev/null 2>&1 || true
+			uci -q set travelcat.config.tailscale=0
+			uci -q commit travelcat
+			chmod 0644 /etc/config/travelcat 2>/dev/null || true
+			ts_status_write "" installed 0 "" ""
+			log "extras: tailscale sign-in cancelled"
+			exit 0
+		fi
+		url=$(sed -n 's#.*\(https://login\.tailscale\.com/[^[:space:]]*\).*#\1#p' "$logf" 2>/dev/null | head -n 1)
+		if [ -n "$url" ] && [ "$url" != "$last_url" ]; then
+			last_url=$url
+			ts_status_write connect needs_login 0 "$url" ""
+		fi
+		if ! kill -0 "$child" 2>/dev/null; then
+			wait "$child" 2>/dev/null || rc=$?
+			[ "$rc" = 0 ] && done=1
+			break
+		fi
+		sleep 1
+		i=$((i + 1))
+	done
+	if [ "$done" != 1 ]; then
+		kill "$child" 2>/dev/null || true
+		wait "$child" 2>/dev/null || true
+		if [ -n "$last_url" ]; then
+			die "$RUN/extras.status" "Tailscale sign-in timed out — try again."
+		fi
+		die "$RUN/extras.status" "Tailscale could not connect — try again."
+	fi
+	uci -q set travelcat.config.tailscale=1
+	uci -q commit travelcat
+	chmod 0644 /etc/config/travelcat 2>/dev/null || true
+	ts_status_write "" connected 1 "" ""
+	log "extras: tailscale connected"
+	exit 0
+}
+
+cmd_disconnect_extra() {
+	local name=${1:-}
+	[ "$name" = tailscale ] || { log "action refused: unknown extra '$name'"; exit 1; }
+	mkdir -p "$RUN"
+	trap on_exit EXIT INT TERM HUP
+	acquire_lock extras || { die "$RUN/extras.status" "Tailscale is busy — try again in a moment."; }
+	if command -v tailscale >/dev/null 2>&1; then
+		tailscale down >/dev/null 2>&1 || true
+	fi
+	uci -q set travelcat.config.tailscale=0
+	uci -q commit travelcat
+	chmod 0644 /etc/config/travelcat 2>/dev/null || true
+	ts_status_write "" installed 0 "" ""
+	log "extras: tailscale disconnected"
+	exit 0
+}
+
+case "${1:-}" in
+detect) cmd_detect ;;
+status) cmd_detect ;;
+format) shift; cmd_format "$@" ;;
+install-extra) shift; cmd_install_extra "$@" ;;
+remove-extra) shift; cmd_remove_extra "$@" ;;
+connect-extra) shift; cmd_connect_extra "$@" ;;
+disconnect-extra) shift; cmd_disconnect_extra "$@" ;;
+*)
+	echo "usage: tc-storage detect|status|format <sdX> --confirm erase [--size B] [--extras tailscale]|install-extra tailscale|remove-extra tailscale|connect-extra tailscale|disconnect-extra tailscale" >&2
+	exit 2 ;;
+esac

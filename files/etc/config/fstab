@@ -1,0 +1,19 @@
+# travelcat — block-mount defaults. Option (a) from docs/EXTROOT-TAILSCALE.md §2/§6:
+# an extroot entry matching the label our setup writes lets the FIRST boot after a
+# keep-config sysupgrade find the stick (rootfs_data is wiped before block extroot runs).
+# Travel Cat only reports/treats storage as configured when /etc/config/travelcat has
+# storage_enabled=1 (or the extroot is already active), so a unit with no stick stays
+# quiet. The cost is delay_root seconds on every stickless boot; bench-measure and
+# adjust delay_root 3–5 before shipping.
+config global 'global'
+	option anon_mount '0'
+	option anon_swap '0'
+	option auto_mount '1'
+	option auto_swap '1'
+	option delay_root '5'
+
+config mount 'extroot'
+	option label 'travelcat-extroot'
+	option target '/overlay'
+	option options 'noatime'
+	option enabled '1'

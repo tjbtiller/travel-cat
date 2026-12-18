@@ -66,11 +66,15 @@ wifi_password_set=0 wifi_password_rev=0 admin_unlocked=0 admin_seconds_left=0
 # VPN (vpn.sh): active profile id, connection flags, bring-up throttle / connect timeout
 vpn_active_id_cur="" vpn_connected=0 vpn_up=0 vpn_bring_at=0 vpn_bring_id=""
 vpn_state=off vpn_connect_at=0 vpn_connect_id="" vpn_failed_id=""
+# Storage / extras (storage.sh): uci flags cached in read_cfg; probe refreshes st_* every tick
+storage_enabled=0 tailscale_enabled=0 tailscale_boot_reconnect=0
 
 # shellcheck source=/dev/null
 . /usr/share/libubox/jshn.sh
 # shellcheck source=/dev/null
 [ -r /usr/lib/travelcat/vpn.sh ] && . /usr/lib/travelcat/vpn.sh
+# shellcheck source=/dev/null
+. /usr/lib/travelcat/storage.sh
 
 log() { logger -t tc-state "$*"; }
 now() { read -r UP _ < /proc/uptime; UP=${UP%%.*}; }
@@ -442,6 +446,10 @@ read_cfg() {
 	wifi_password_read
 	iface=$(uci -q get travelmate.global.trm_iface)
 	iface=${iface:-trm_wwan}
+	storage_enabled=$(uci -q get travelcat.config.storage_enabled)
+	case "$storage_enabled" in 1) ;; *) storage_enabled=0 ;; esac
+	tailscale_enabled=$(uci -q get travelcat.config.tailscale)
+	case "$tailscale_enabled" in 1) ;; *) tailscale_enabled=0 ;; esac
 }
 
 observe() {   # -> obs_assoc (associated at L2?), obs_ipv4 (a lease?), obs_ssid
@@ -543,6 +551,7 @@ publish() {   # written whole or not at all (rename): no reader ever sees half a
 		json_close_array
 		json_close_object
 	fi
+	storage_publish_into
 	json_add_object update
 	json_add_boolean available "$([ "$upd_count" -gt 0 ] && echo 1 || echo 0)"   # jshn booleans are 0/1
 	json_add_int count "$upd_count"
@@ -823,8 +832,189 @@ act_update_install() {   # packages only. The firmware itself is never flashed f
 
 act_reboot() {   # nothing of ours runs long enough to be worth protecting — except a package update
 	if job_busy "$RUN/update.running" 1800; then log "action refused: reboot during a package update"; return; fi
+	if [ -d "$RUN/storage.lock" ] || [ -d "$RUN/extras.lock" ]; then
+		log "action refused: reboot while USB storage/extras is busy"
+		return
+	fi
 	log "rebooting"
 	reboot
+}
+
+# ---- USB extroot + extras (storage.sh / tc-storage, docs/EXTROOT-TAILSCALE.md §5/§6) ----------------
+extras_status_fail() {   # $1 = plain error; writes extras.status error state
+	local msg=$1
+	[ -d "$RUN" ] || mkdir -p "$RUN"
+	{
+		printf 'busy=\nname=tailscale\nstate=error\nconnected=0\nauth_url=\nerror=%s\nts=%s\n' \
+			"$(printf '%s' "$msg" | tr '\n\r\t' '   ' | cut -c1-220)" "$(date +%s)"
+	} > "$RUN/extras.status.tmp" 2>/dev/null && mv -f "$RUN/extras.status.tmp" "$RUN/extras.status"
+}
+
+extras_whitelist_ok() { [ "$1" = tailscale ]; }
+
+storage_busy_vpn() {
+	[ -n "${vpn_active_id_cur:-}" ] || [ "${vpn_connected:-0}" = 1 ]
+}
+
+act_storage_enable() {   # destructive: admin grant + full revalidation (defence in depth)
+	local f=$1 dev confirm size extras
+	admin_granted || { log "action refused: storage.enable without an admin grant"; return; }
+	dev=$(body "$f" device)
+	confirm=$(body "$f" confirm)
+	storage_device_ok "$dev" || { log "action refused: storage.enable bad device"; return; }
+	[ "$confirm" = erase ] || { log "action refused: storage.enable without confirm=erase"; return; }
+	size=$(body "$f" size 2>/dev/null || true)
+	case "$size" in null) size="" ;; esac
+	case "$size" in ''|*[!0-9]*) log "action refused: storage.enable bad size"; return ;; esac
+	extras=$(jq -r '(.body.extras // []) | if type == "array" and (map(select(. != "tailscale")) | length == 0)
+		then (unique | join(" ")) else "!" end' "$f" 2>/dev/null || echo '!')
+	[ "$extras" != '!' ] || { log "action refused: storage.enable unknown extra"; return; }
+	[ ! -d "$RUN/storage.lock" ] || { log "action refused: storage.enable already running"; return; }
+	storage_probe
+	[ "${st_present:-0}" = 1 ] && [ "${st_device:-}" = "$dev" ] || { log "action refused: storage.enable device is not the detected USB stick"; return; }
+	case "${st_state:-}" in
+	offer|error) ;;
+	*) log "action refused: storage.enable state is $st_state"; return ;;
+	esac
+	[ "${st_mounted:-0}" = 0 ] || { log "action refused: storage.enable device is mounted"; return; }
+	[ "${st_size:-0}" -ge $((STORAGE_MIN_SECTORS * 512)) ] || { log "action refused: storage.enable stick is too small"; return; }
+	if [ "$size" != "$st_size" ]; then
+		log "action refused: storage.enable size does not match the detected stick"
+		return
+	fi
+	log "storage enable requested for /dev/$dev${extras:+ (extras: $extras)}"
+	if [ -n "$extras" ]; then
+		( /usr/bin/tc-storage format "$dev" --confirm erase --size "$st_size" --extras "$extras" ) >/dev/null 2>&1 &
+	else
+		( /usr/bin/tc-storage format "$dev" --confirm erase --size "$st_size" ) >/dev/null 2>&1 &
+	fi
+}
+
+act_storage_disable() {   # non-destructive: no admin grant; no erase
+	[ -d "$RUN/storage.lock" ] && { log "action refused: storage.disable while formatting"; return; }
+	storage_probe
+	local was_active=${st_overlay_active:-0}
+	storage_fstab_write_disable
+	uci -q delete travelcat.config.storage_enabled 2>/dev/null || true
+	uci -q delete travelcat.config.storage_extras 2>/dev/null || true
+	uci -q commit travelcat
+	chmod 0644 /etc/config/travelcat 2>/dev/null || true
+	if [ "$was_active" = 1 ]; then
+		: > "$RUN/storage.pending_disable"
+		storage_sync_internal_disable
+	else
+		rm -f "$RUN/storage.pending_disable"
+	fi
+	rm -f "$RUN/storage.status"
+	log "storage disabled (was_active=$was_active)"
+}
+
+act_extras_install() {
+	local f=$1 name
+	name=$(body "$f" name)
+	extras_whitelist_ok "$name" || { log "action refused: extras.install unknown extra"; return; }
+	[ ! -d "$RUN/extras.lock" ] || { log "action refused: extras.install already running"; return; }
+	storage_probe
+	if [ "${st_ts_installed:-0}" = 1 ]; then log "action refused: extras.install already installed"; return; fi
+	if [ "${st_overlay_active:-0}" != 1 ]; then
+		extras_status_fail "Set up the USB stick first to install Tailscale."
+		log "action refused: extras.install without active extroot"
+		return
+	fi
+	if [ "$state" != ONLINE ]; then
+		extras_status_fail "No internet — connect Travel Cat to Wi-Fi first to download Tailscale (10 MB)."
+		log "action refused: extras.install while not ONLINE"
+		return
+	fi
+	if storage_busy_vpn; then
+		extras_status_fail "Disconnect the VPN before turning on Tailscale."
+		log "action refused: extras.install while VPN is active"
+		return
+	fi
+	( /usr/bin/tc-storage install-extra "$name" ) >/dev/null 2>&1 &
+	log "extras install requested: $name"
+}
+
+act_extras_remove() {
+	local f=$1 name
+	name=$(body "$f" name)
+	extras_whitelist_ok "$name" || { log "action refused: extras.remove unknown extra"; return; }
+	[ ! -d "$RUN/extras.lock" ] || { log "action refused: extras.remove already running"; return; }
+	( /usr/bin/tc-storage remove-extra "$name" ) >/dev/null 2>&1 &
+	log "extras remove requested: $name"
+}
+
+act_extras_connect() {
+	local f=$1 name
+	name=$(body "$f" name)
+	extras_whitelist_ok "$name" || { log "action refused: extras.connect unknown extra"; return; }
+	[ ! -d "$RUN/extras.lock" ] || { log "action refused: extras.connect already running"; return; }
+	storage_probe
+	if [ "${st_ts_installed:-0}" != 1 ]; then
+		extras_status_fail "Tailscale is not installed yet."
+		log "action refused: extras.connect not installed"
+		return
+	fi
+	if [ "${st_overlay_active:-0}" != 1 ]; then
+		extras_status_fail "Set up the USB stick first to use Tailscale."
+		log "action refused: extras.connect without active extroot"
+		return
+	fi
+	if [ "$state" != ONLINE ]; then
+		extras_status_fail "No internet — connect Travel Cat to Wi-Fi first to connect Tailscale."
+		log "action refused: extras.connect while not ONLINE"
+		return
+	fi
+	if storage_busy_vpn; then
+		extras_status_fail "Disconnect the VPN before turning on Tailscale."
+		log "action refused: extras.connect while VPN is active"
+		return
+	fi
+	( /usr/bin/tc-storage connect-extra "$name" ) >/dev/null 2>&1 &
+	log "extras connect requested: $name"
+}
+
+act_extras_disconnect() {
+	local f=$1 name
+	name=$(body "$f" name)
+	extras_whitelist_ok "$name" || { log "action refused: extras.disconnect unknown extra"; return; }
+	if [ -d "$RUN/extras.lock" ]; then
+		if grep -q '^busy=connect$' "$RUN/extras.status" 2>/dev/null; then
+			: > "$RUN/extras.cancel"
+			log "extras: disconnect requested during Tailscale sign-in"
+			return
+		fi
+		log "action refused: extras.disconnect already running"
+		return
+	fi
+	( /usr/bin/tc-storage disconnect-extra "$name" ) >/dev/null 2>&1 &
+	log "extras disconnect requested: $name"
+}
+
+extras_enforce() {   # pending extras after storage.enable, and reconnect after a clean boot
+	local pending
+	[ "${st_overlay_active:-0}" = 1 ] || return 0
+	[ -d "$RUN/extras.lock" ] && return 0
+	if [ "${st_ts_installed:-0}" = 0 ]; then
+		pending=$(uci -q get travelcat.config.storage_extras 2>/dev/null || true)
+		case " $pending " in
+		*" tailscale "*)
+			if [ "$state" = ONLINE ] && ! storage_busy_vpn && [ "${st_ts_install_busy:-0}" = 0 ]; then
+				uci -q delete travelcat.config.storage_extras 2>/dev/null || true
+				uci -q commit travelcat
+				chmod 0644 /etc/config/travelcat 2>/dev/null || true
+				( /usr/bin/tc-storage install-extra tailscale ) >/dev/null 2>&1 &
+			fi ;;
+		esac
+	fi
+	if [ "$tailscale_boot_reconnect" = 1 ] && [ "${st_ts_installed:-0}" = 1 ] &&
+	   [ "${st_ts_enabled:-0}" = 1 ] && [ "$state" = ONLINE ] &&
+	   [ "${st_ts_connected:-0}" = 0 ] && [ "${st_ts_connect_busy:-0}" = 0 ] &&
+	   [ -z "${st_ts_error:-}" ] && ! storage_busy_vpn; then
+		tailscale_boot_reconnect=0
+		( /usr/bin/tc-storage connect-extra tailscale ) >/dev/null 2>&1 &
+		log "extras: reconnecting Tailscale after boot"
+	fi
 }
 
 act_walkthrough_done() {   # DESIGN §6: once per armed unit; a factory reset drops it with /etc/config
@@ -953,6 +1143,12 @@ drain_actions() {
 		ota.install) act_ota_install ;;
 		ota.auto) act_ota_auto "$f" ;;
 		blocklist.update) act_blocklist_update ;;
+		storage.enable) act_storage_enable "$f" ;;
+		storage.disable) act_storage_disable "$f" ;;
+		extras.install) act_extras_install "$f" ;;
+		extras.remove) act_extras_remove "$f" ;;
+		extras.connect) act_extras_connect "$f" ;;
+		extras.disconnect) act_extras_disconnect "$f" ;;
 		vpn.import) act_vpn_import "$f" ;;
 		vpn.mullvad.setup) act_vpn_mullvad_setup "$f" ;;
 		vpn.connect) act_vpn_connect "$f" ;;
@@ -1048,7 +1244,9 @@ tick() {   # one pass: consume actions, look at the world, decide, publish (DNS 
 		dirty_after=1
 		dns_dirty=0
 	fi
+	storage_probe
 	command -v vpn_enforce >/dev/null 2>&1 && vpn_enforce
+	extras_enforce
 	[ -z "$joining" ] && [ "$state" = OFFLINE ] && [ $((UP - scan_at)) -ge "$SCAN_EVERY" ] && scan_now
 	read -r upd_count _ 2>/dev/null < "$RUN/update.count" || upd_count=0
 	case "$upd_count" in ''|*[!0-9]*) upd_count=0 ;; esac
@@ -1117,6 +1315,12 @@ adopt() {   # once per start: make this engine the only writer there is
 	rm -f "$RUN/scan.running" "$RUN/update.check" "$RUN/update.running"
 	[ -s "$NETWORKS" ] || echo '[]' > "$NETWORKS"
 	cat_name=$(jsonfilter -i /etc/travelcat/unit.json -e '@.cat_name' 2>/dev/null)
+	tailscale_boot_reconnect=0
+	if [ "$(uci -q get travelcat.config.tailscale 2>/dev/null)" = 1 ]; then
+		if [ -x /usr/sbin/tailscaled ] || [ -x /usr/sbin/tailscale ] || [ -f /etc/init.d/tailscale ]; then
+			tailscale_boot_reconnect=1
+		fi
+	fi
 	now; scan_at=$((UP - SCAN_EVERY))
 	led_find
 	[ -z "$LED" ] || echo none > "$LED/trigger"   # detach whatever the stock led service attached

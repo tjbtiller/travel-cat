@@ -535,6 +535,11 @@ act_vpn_connect() {
 		[ "${s#vpn_}" = "$id" ] && found=1
 	done
 	[ "$found" = 1 ] || { vpn_log "action refused: vpn.connect unknown profile"; return; }
+	if [ "$(uci -q get travelcat.config.tailscale 2>/dev/null)" = 1 ]; then
+		vpn_set_error "Disconnect Tailscale before using a VPN."
+		vpn_log "action refused: vpn.connect while Tailscale is enabled"
+		return
+	fi
 	for s in $(vpn_profiles); do
 		if [ "${s#vpn_}" = "$id" ]; then uci set "travelcat.$s.active=1"; else uci set "travelcat.$s.active=0"; fi
 	done
