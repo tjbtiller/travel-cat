@@ -152,11 +152,11 @@ tarballs are also built as a fallback path.
 ## Status (2026-12-18)
 
 - **Images built:** OpenWrt 25.12.6 (`ramips/mt76x8`, `cudy_tr1200-v1`, kernel 6.12.112), three
-  sysupgrade artifacts per build (one per identity plus generic fallback), ~7.8 MB each; checksums
+  sysupgrade artifacts per build (one per identity plus generic fallback), ~7.9 MB each; checksums
   and package list are recorded in [`docs/IMAGE-MANIFEST.md`](docs/IMAGE-MANIFEST.md).
 - **Headless proofs green:** `simulate-firstboot.sh all` 209 pass / 0 fail,
   `simulate-tcstate.sh` 387 checks across 19 scenarios / 0 fail, `simulate-ota.sh` 147 pass /
-  0 fail, `simulate-web.mjs` 113 checks / 0 fail.
+  0 fail, `simulate-web.mjs` 113 checks / 0 fail, `tools/e2e/selftest-abort.sh` 40 pass / 0 fail.
 - **Bench-verified on TR1200 v1 hardware:** flashing and first-boot flow, factory-reset
   identity re-arm, first-boot `travel.cat` DNS behaviour (fixed by restarting dnsmasq), open-AP
   behaviour, firewall/flow-offload configuration, and blocklist memory usage measurements.
