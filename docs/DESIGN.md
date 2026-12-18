@@ -639,6 +639,20 @@ single amber note + one retry button; never a red wall of error text. The cat lo
   manual "Update blocklist now". DNS/profile work still runs in the `dns_worker`
   process; the main loop signals blocklist changes through `dns.dirty`.
   Full contract + plain-language UI spec sent to the UX lane (`agent://travelcat-ux`).
+  *Net-contract follow-up (2026-12-18):* `blocklist` now also carries `updated` (epoch
+  of the last successful live download, 0 = never), `busy` (update running) and
+  `error` (last failure's plain message or null), written by `tc-blocklist` to
+  `/var/run/travelcat/blocklist.status` (`mark-busy` sets `busy` before the manual op's
+  background child starts). `vpn` now carries `state` (`off|connecting|connected|
+  error`), `failed_id` (profile whose connect timed out, else null) and `action`
+  (`{id,type:"import",status:"busy|done|error",profile_id,error}`): `vpn.import` is
+  two-phase (action writes busy + pending files, the next tick commits and publishes
+  done with `profile_id` or error with a plain reason), and the POST response includes
+  `request_id` matching `vpn.action.id` (the spool file also carries top-level `id`).
+  A connect that stays ONLINE without a handshake for `TC_VPN_TIMEOUT` seconds
+  (default 45) becomes a terminal error: active flag cleared, `ifdown`, kill switch
+  released, `vpn.error` plain reason + `failed_id` set; retry via `vpn.connect` clears
+  it, `vpn.disconnect`/`vpn.forget` reset it (the countdown pauses while not ONLINE).
   *Implementation (2026-12-14):* the CGI runs unprivileged and changes nothing itself — each
   POST is one file in `/var/run/travelcat/cmd/` (`<ts>-<pid>-<op>.json`, written hidden and
   renamed whole) and `tc-state` is the single consumer that validates and applies it. The

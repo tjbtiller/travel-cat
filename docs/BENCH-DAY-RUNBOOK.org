@@ -325,16 +325,22 @@ noted per step.
   1,232 kB, 50k 3,908 kB, 150k 5,660 kB, 300k 5,816 kB VmRSS). `nslookup
   doubleclick.net 192.168.77.1` returns NXDOMAIN; `crontab -l` shows the 04:37 job.
   Fallback: `/etc/travelcat/blocklist-fallback.domains.gz` (81 KB, 9,927 entries).
+  Status fields: `blocklist.updated` (epoch, 0 = never), `busy`, `error`; manual
+  `blocklist.update` shows busy → done/err.
 - Trust: tap a saved network → Trusted → live `protection:"lenient"`,
   `blocklist.source:"off"`, `uplink_trusted:true`; Untrusted → strict again, no reboot
   and no re-join. Portal/ASSOCIATED/OFFLINE → `protection:"paused"`, blocklist off.
-- VPN: `vpn.import` a home WireGuard `.conf` → profile appears; `vpn.connect` →
-  `vpn.connected:true`, `lan_wan.enabled=0`/`lan_vpn.enabled=1` (kill switch), `wg show`
-  handshake; PORTAL suspends the kill switch (`lan_wan=1`), ONLINE re-arms it;
-  `vpn.disconnect` restores. `vpn.mullvad.setup` with the owner's 16-digit account
-  number (never printed) creates the Mullvad profile; `vpn.forget` removes keys +
-  network sections + zone membership. Tailscale/AGH/Pi-hole do not fit onboard
-  (USB-MODES extroot only).
+- VPN: `vpn.import` a home WireGuard `.conf` → POST returns `request_id`, state
+  `vpn.action` busy → done(`profile_id`)/error(plain message), profile appears;
+  `vpn.connect` → `vpn.state:"connected"`, `vpn.connected:true`,
+  `lan_wan.enabled=0`/`lan_vpn.enabled=1` (kill switch), `wg show` handshake; no
+  handshake ONLINE after timeout (~45 s) → `vpn.state:"error"`, `vpn.failed_id`,
+  plain `vpn.error`, active cleared, kill switch released, ifdown; retry
+  `vpn.connect` clears error/failed; `vpn.disconnect` resets state off. PORTAL
+  suspends the kill switch (`lan_wan=1`), ONLINE re-arms it; `vpn.disconnect`
+  restores. `vpn.mullvad.setup` with the owner's 16-digit account number (never
+  printed) creates the Mullvad profile; `vpn.forget` removes keys + network sections +
+  zone membership. Tailscale/AGH/Pi-hole do not fit onboard (USB-MODES extroot only).
 
 ** Step 2 - DNS switch - DESIGN section 3, section 3.1, section 3.2; BUILD-PLAN Phase 2
 

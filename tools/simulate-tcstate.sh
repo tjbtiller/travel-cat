@@ -25,7 +25,7 @@ cd "$(dirname "$0")/.."
 
 IMG=${TRAVELCAT_SIM_IMAGE:-$PWD/images/travelcat-25.12.6-unit-A-sysupgrade.bin}
 # the design's intervals are 10 s / 60 s / 60 s / 30 s; the engine takes them from the environment
-TICK=1 PROBE_EVERY=3 DOH_EVERY=3 SCAN_EVERY=4 JOIN_TIMEOUT=3
+TICK=1 PROBE_EVERY=3 DOH_EVERY=3 SCAN_EVERY=4 JOIN_TIMEOUT=3 VPN_TIMEOUT=4
 
 # The namespace, the qemu registration, the sandbox and the first-boot code are simulate-firstboot.sh's.
 # shellcheck source=tools/simulate-firstboot.sh
@@ -112,7 +112,7 @@ EOF
 # Scripted curl. captive/DoH from $M/captive, $M/doh; Mullvad from $M/mullvad-wg and $M/relays.json;
 # blocklist downloads fail (the live list is staged by tests in /tmp/run/travelcat). Same -o/-w contract.
 M=/tc-sim/mock
-out='' w='' url=''
+out='' w='' url='' fixture=0
 while [ $# -gt 0 ]; do
 	case $1 in
 	-o) out=$2; shift 2 ;;
@@ -142,10 +142,24 @@ case $url in
 	[ -f "$M/relays.json" ] || exit 6
 	code=200 loc='' body=$(cat "$M/relays.json") ;;
 *hagezi/dns-blocklists*|*raw.githubusercontent.com*|*cdn.jsdelivr.net*)
-	exit 6 ;;
+	if [ -f "$M/blocklist-delay" ]; then
+		if [ ! -f "$M/blocklist-delayed" ]; then
+			sleep "$(cat "$M/blocklist-delay")"
+			: > "$M/blocklist-delayed"
+		fi
+	fi
+	if [ -f "$M/blocklist-fixture" ]; then
+		fixture=1
+		if [ -n "$out" ]; then cp "$M/blocklist-fixture" "$out"; else cat "$M/blocklist-fixture"; fi
+		code=200 loc='' body=''
+	else
+		exit 6
+	fi ;;
 *) exit 6 ;;
 esac
-if [ -z "$out" ]; then printf '%s' "$body"; else printf '%s' "$body" > "$out"; fi
+if [ "$fixture" = 0 ]; then
+	if [ -z "$out" ]; then printf '%s' "$body"; else printf '%s' "$body" > "$out"; fi
+fi
 [ -n "$w" ] && printf '%s' "$w" | sed -e "s|%{http_code}|$code|" -e "s|%{redirect_url}|$loc|"
 exit 0
 EOF
@@ -341,7 +355,7 @@ boot_box() {   # a device on the bench: the image's own userland, sealed, with a
     --bind "${LEDS_MOUNT:-$LEDS}" /sys/class/leds --bind "$MOCK" /tc-sim/mock \
     --setenv PATH /tc-sim/shims:/usr/sbin:/usr/bin:/sbin:/bin --setenv LC_ALL C \
     ${CONSOLE_ONLY:+--setenv TC_SIM_CONSOLE_ONLY 1} \
-    --setenv TC_TICK "$TICK" --setenv TC_PROBE_EVERY "$PROBE_EVERY" --setenv TC_DOH_EVERY "$DOH_EVERY" --setenv TC_SCAN_EVERY "$SCAN_EVERY" --setenv TC_JOIN_TIMEOUT "$JOIN_TIMEOUT" \
+    --setenv TC_TICK "$TICK" --setenv TC_PROBE_EVERY "$PROBE_EVERY" --setenv TC_DOH_EVERY "$DOH_EVERY" --setenv TC_SCAN_EVERY "$SCAN_EVERY" --setenv TC_JOIN_TIMEOUT "$JOIN_TIMEOUT" --setenv TC_VPN_TIMEOUT "$VPN_TIMEOUT" \
     --chdir / \
     /bin/sh /tc-sim/guest.sh > "$B/engine.out" 2>&1 &
   ENGINE_PID=$!
@@ -890,6 +904,9 @@ scenario_trust() {   # saved-network trust toggle + blocklist gating (DESIGN §4
   at_state "saved networks default untrusted" 6 '((.saved_networks | length) == 2) and (([.saved_networks[].trusted] | any) == false)'
   wifi assoc; ifstatus up; captive ok
   at_state "ONLINE on untrusted → strict + fallback blocklist" 12 '.state == "ONLINE" and .protection == "strict" and .uplink_trusted == false and .blocklist.active == true and .blocklist.source == "fallback"'
+  at_state "auto blocklist refresh failure recorded (busy cleared, plain error, never updated)" 8 '.blocklist.busy == false and .blocklist.updated == 0 and (.blocklist.error | test("Could not download the blocklist"))'
+  printf 'busy=0\nlast_success=1700000000\nlast_error=\n' > "$RUNH/blocklist.status"
+  at_state "blocklist.status timestamp published as updated" 5 '.blocklist.updated == 1700000000 and .blocklist.busy == false and .blocklist.error == null'
   ck "fallback linked into dnsmasq confdir" "$(head -1 "$B/tmp/dnsmasq.d/travelcat-block" 2>/dev/null | cut -c1-20)" "# Travel Cat bundled"
   ck "fallback entry count in state" "$(sval '.blocklist.entries > 5000')" true
   has "DNS worker has applied the online profile" 8 grep -q 'dnsmasq-conf noresolv=1' "$LOG"
@@ -922,9 +939,17 @@ scenario_trust() {   # saved-network trust toggle + blocklist gating (DESIGN §4
   has "forgotten" 10 grep -q "uplink forgotten: 'HomeNet'" "$LOG"
   at_state "forgotten network leaves the saved list" 6 '.saved_networks | map(.ssid) == ["Hilton Honors"]'
   ck "forgotten network's trust record removed" "$(grep -c "option ssid 'HomeNet'" "$B/root/etc/config/travelcat")" 0
+  echo 2 > "$MOCK/blocklist-delay"
   cgi bu blocklist.update '{}'
   ck "manual blocklist update queued" "$OUT" '{"ok":true,"queued":true}'
+  at_state "manual update: busy visible in state" 5 '.blocklist.busy == true and .blocklist.error == null'
+  at_state "manual update failed: busy cleared, plain error, last success kept" 12 '.blocklist.busy == false and (.blocklist.error | test("Could not download the blocklist")) and .blocklist.updated == 1700000000'
   has "manual blocklist update requested" 5 grep -q 'blocklist update requested' "$LOG"
+  awk 'BEGIN{for(i=0;i<50000;i++) printf "local=/d%d.example/\n", i}' > "$MOCK/blocklist-fixture"
+  rm -f "$MOCK/blocklist-delay" "$MOCK/blocklist-delayed"
+  cgi bu2 blocklist.update '{}'
+  at_state "manual update success: error cleared, timestamp advanced, entries updated" 30 '.blocklist.busy == false and .blocklist.error == null and .blocklist.updated > 1700000000 and .blocklist.entries == 100000 and .blocklist.source == "live"'
+  ck "successful update replaced the live list" "$(grep -c 'd0.example' "$B/tmp/dnsmasq.d/travelcat-block" 2>/dev/null)" 2
 }
 
 scenario_vpn() {   # WireGuard import + Mullvad account flow + kill switch
@@ -935,9 +960,13 @@ scenario_vpn() {   # WireGuard import + Mullvad account flow + kill switch
   online
   ck "vpn idle in state" "$(sval '.vpn | "\(.connected) \(.busy) \(.active) \(.profiles|length)"')" "false false null 0"
   cgi v1 vpn.import '{"provider":"wireguard","name":"Bad","config":"[Interface]\nPrivateKey = nope\n"}'
-  ck "bad import queued" "$OUT" '{"ok":true,"queued":true}'
+  local rid1 rid2
+  rid1=$(echo "$OUT" | jq -r '.request_id // empty')
+  ck "bad import queued with request id" "$(echo "$OUT" | jq -c '[.ok, .queued, (.request_id | type)]')" '[true,true,"string"]'
+  ck "request id matches the spool ts-pid shape" "$([[ $rid1 =~ ^[0-9]+-[0-9]+$ ]] && echo yes || echo no)" yes
+  at_state "bad import action busy correlates request id" 6 '.vpn.action.status == "busy" and .vpn.action.type == "import" and .vpn.action.id == "'"$rid1"'"'
+  at_state "bad import action error correlates request id with plain reason" 8 '.vpn.action.status == "error" and .vpn.action.id == "'"$rid1"'" and .vpn.action.profile_id == null and (.vpn.action.error | test("private key")) and .vpn.error != null and (.vpn.profiles|length) == 0'
   has "bad config refused" 8 grep -q 'action refused: vpn.import' "$LOG"
-  at_state "import error surfaces in state.vpn.error" 6 '.vpn.error != null and (.vpn.profiles|length) == 0'
 
   cfg="[Interface]
 PrivateKey = $key
@@ -953,22 +982,24 @@ PersistentKeepalive = 25
 "
   body=$(jq -nc --arg c "$cfg" '{provider:"wireguard",name:"Home",config:$c}')
   cgi i1 vpn.import "$body"
-  ck "valid import queued" "$OUT" '{"ok":true,"queued":true}'
-  at_state "imported profile listed inactive" 8 '(.vpn.profiles|length) == 1 and (.vpn.profiles[0] | .id == "home" and .provider == "wireguard" and .name == "Home" and (.active == false) and (.connected == false) and .endpoint == "vpn.example.net:51820") and .vpn.error == null'
+  rid2=$(echo "$OUT" | jq -r '.request_id // empty')
+  ck "valid import queued with request id" "$(echo "$OUT" | jq -c '[.ok, .queued, (.request_id | type)]')" '[true,true,"string"]'
+  at_state "valid import action busy" 6 '.vpn.action.status == "busy" and .vpn.action.id == "'"$rid2"'"'
+  at_state "imported profile listed inactive + action done with profile id" 10 '(.vpn.profiles|length) == 1 and (.vpn.profiles[0] | .id == "home" and .provider == "wireguard" and .name == "Home" and (.active == false) and (.connected == false) and .endpoint == "vpn.example.net:51820") and .vpn.error == null and .vpn.action.status == "done" and .vpn.action.id == "'"$rid2"'" and .vpn.action.profile_id == "home" and .vpn.action.error == null'
   console n1 'echo "$(uci -q get network.wg_home.proto)|$(uci -q get network.wg_home.auto)|$(uci -q get network.wg_home.metric)|$(uci -q get network.wg_home.addresses)|$(uci -q get network.wg_home_peer.endpoint_host)|$(uci -q get network.wg_home_peer.endpoint_port)|$(uci -q get network.wg_home_peer.route_allowed_ips)|$(ls -l /etc/config/network | awk "{print \$1}")|$(uci -q get firewall.zone_vpn.network)"'
   ck "wireguard uci shape (netifd proto, auto=0, metric 10, addresses, endpoint, 0600)" "$OUT" "wireguard|0|10|10.8.0.2/32 fd00:8::2/128|vpn.example.net|51820|1|-rw-------|wg_home"
   ck "private key never in the log" "$(grep -c "$key" "$LOG" || true)" 0
 
   vpn_up up
   cgi c1 vpn.connect '{"id":"home"}'
-  at_state "connected: active + connected" 8 '.vpn.connected == true and .vpn.active == "home" and (.vpn.profiles[0] | (.active == true) and (.connected == true))'
+  at_state "connected: active + connected" 8 '.vpn.state == "connected" and .vpn.connected == true and .vpn.active == "home" and (.vpn.profiles[0] | (.active == true) and (.connected == true))'
   has "kill switch logged" 6 grep -q 'VPN kill switch on' "$LOG"
   has "interface brought up" 6 grep -q '^ifup wg_home$' "$LOG"
   console k1 'echo "$(uci -q get firewall.lan_wan.enabled)/$(uci -q get firewall.lan_vpn.enabled)"'
   ck "kill switch: lan_wan off, lan_vpn on" "$OUT" "0/1"
 
   cgi c2 vpn.disconnect '{}'
-  at_state "disconnected, no active profile" 8 '.vpn.connected == false and .vpn.active == null and (.vpn.profiles[0].active == false)'
+  at_state "disconnected, no active profile" 8 '.vpn.state == "off" and .vpn.connected == false and .vpn.active == null and .vpn.error == null and .vpn.failed_id == null and (.vpn.profiles[0].active == false)'
   has "interface brought down" 6 grep -q '^ifdown wg_home$' "$LOG"
   console k2 'echo "$(uci -q get firewall.lan_wan.enabled)/$(uci -q get firewall.lan_vpn.enabled)"'
   ck "firewall normal again" "$OUT" "1/0"
@@ -986,7 +1017,7 @@ PersistentKeepalive = 25
   at_state "good setup clears the error (default country)" 20 '.vpn.error == null and (.vpn.profiles[] | select(.id == "mullvad") | .country == "us")'
 
   cgi c3 vpn.connect '{"id":"mullvad"}'
-  at_state "mullvad connected" 8 '.vpn.connected == true and .vpn.active == "mullvad" and (.vpn.profiles[] | select(.id == "mullvad") | .connected == true)'
+  at_state "mullvad connected" 8 '.vpn.state == "connected" and .vpn.connected == true and .vpn.active == "mullvad" and (.vpn.profiles[] | select(.id == "mullvad") | .connected == true)'
   captive portal
   at_state "captive portal suspends the kill switch for sign-in" 8 '.state == "PORTAL"'
   console k3 'echo "$(uci -q get firewall.lan_wan.enabled)/$(uci -q get firewall.lan_vpn.enabled)"'
@@ -1000,13 +1031,55 @@ PersistentKeepalive = 25
   console f2 'echo "$(uci -q get network.wg_home || echo gone)|$(uci -q get network.wg_home_peer || echo gone)|$(uci -q show firewall.zone_vpn.network | grep -c wg_home || true)|$(uci -q show firewall.zone_vpn.network | grep -c wg_mullvad || true)"'
   ck "forgotten profile's network + zone membership removed" "$OUT" "gone|gone|0|1"
   cgi f3 vpn.forget '{"id":"mullvad"}'
-  at_state "forgetting the active profile disconnects it" 8 '(.vpn.profiles|length) == 0 and .vpn.connected == false and .vpn.active == null'
+  at_state "forgetting the active profile disconnects it" 8 '(.vpn.profiles|length) == 0 and .vpn.connected == false and .vpn.active == null and .vpn.state == "off" and .vpn.error == null and .vpn.failed_id == null'
   console f4 'echo "$(uci -q get firewall.lan_wan.enabled)/$(uci -q get firewall.lan_vpn.enabled)"'
   ck "firewall restored after forgetting active VPN" "$OUT" "1/0"
 }
 
+scenario_vpn_timeout() {   # terminal connect failure, retry, disconnect reset (DESIGN §4)
+  local key pub cfg body
+  key="$(printf 'A%.0s' {1..43})="
+  pub="$(printf 'B%.0s' {1..43})="
+  boot_engine; online
+  cfg="[Interface]
+PrivateKey = $key
+Address = 10.8.0.2/32
+[Peer]
+PublicKey = $pub
+Endpoint = vpn.example.net:51820
+AllowedIPs = 0.0.0.0/0
+"
+  body=$(jq -nc --arg c "$cfg" '{provider:"wireguard",name:"Home",config:$c}')
+  cgi i1 vpn.import "$body"
+  at_state "profile ready for timeout test" 8 '.vpn.action.status == "done" and .vpn.action.profile_id == "home"'
+  vpn_up down
+  cgi c1 vpn.connect '{"id":"home"}'
+  at_state "connect waits while the tunnel never handshakes" 6 '.vpn.state == "connecting" and .vpn.active == "home" and .vpn.connected == false and (.vpn.profiles[0] | .active == true and .connected == false)'
+  console k1 'echo "$(uci -q get firewall.lan_wan.enabled)/$(uci -q get firewall.lan_vpn.enabled)"'
+  ck "kill switch armed while connecting" "$OUT" "0/1"
+  at_state "terminal failure after timeout: error state, plain reason, active cleared" 12 '.vpn.state == "error" and .vpn.connected == false and .vpn.active == null and .vpn.failed_id == "home" and (.vpn.error | test("did not connect in time")) and (.vpn.profiles[0] | .active == false and .connected == false)'
+  has "timeout logged" 4 grep -q 'vpn connect timed out: home' "$LOG"
+  has "interface torn down on failure" 4 grep -q '^ifdown wg_home$' "$LOG"
+  console k2 'echo "$(uci -q get firewall.lan_wan.enabled)/$(uci -q get firewall.lan_vpn.enabled)"'
+  ck "kill switch released after failure (internet keeps working)" "$OUT" "1/0"
+  vpn_up up
+  cgi c2 vpn.connect '{"id":"home"}'
+  at_state "retry succeeds: connected, error and failed cleared" 8 '.vpn.state == "connected" and .vpn.connected == true and .vpn.active == "home" and .vpn.error == null and .vpn.failed_id == null and (.vpn.profiles[0] | .active == true and .connected == true)'
+  console k3 'echo "$(uci -q get firewall.lan_wan.enabled)/$(uci -q get firewall.lan_vpn.enabled)"'
+  ck "kill switch re-armed on retry" "$OUT" "0/1"
+  cgi c3 vpn.disconnect '{}'
+  at_state "disconnect clears state/error/failed" 8 '.vpn.state == "off" and .vpn.connected == false and .vpn.active == null and .vpn.error == null and .vpn.failed_id == null'
+  vpn_up down
+  cgi c4 vpn.connect '{"id":"home"}'
+  at_state "second attempt waits again" 6 '.vpn.state == "connecting" and .vpn.active == "home"'
+  cgi c5 vpn.disconnect '{}'
+  at_state "disconnect while connecting cancels the countdown" 6 '.vpn.state == "off" and .vpn.connected == false and .vpn.error == null and .vpn.failed_id == null'
+  sleep 5
+  ck "no late timeout error after manual disconnect" "$(sval '"\(.vpn.state) \(.vpn.error) \(.vpn.failed_id)"')" "off null null"
+}
+
 # ---- main -------------------------------------------------------------------------------------------------
-SCENARIOS=(walk adopt dns portal_dance degraded actions led update init api generic restart drain connect trust vpn)
+SCENARIOS=(walk adopt dns portal_dance degraded actions led update init api generic restart drain connect trust vpn vpn_timeout)
 if [[ ${1:-} == list ]]; then printf '%s\n' "${SCENARIOS[@]}"; exit 0; fi
 if [[ ${1:-} == bench ]]; then   # bench '<command>' — one command on a fresh device (engine off), for writing scenarios
   [[ $# -eq 2 ]] || { echo "usage: $0 bench '<command>'" >&2; exit 2; }

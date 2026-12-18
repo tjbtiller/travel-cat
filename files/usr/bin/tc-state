@@ -60,8 +60,10 @@ joining="" join_at=0 tm_stopped=0 dns_worker_pid=""
 LED="" LED_ON=255 led_cur="" blink_pid=""
 # trust + DNS blocklist (DESIGN §4): protection = strict | lenient | paused
 uplink_trusted="" protection=paused block_source=off block_entries=0 dns_dirty=0
-# VPN (vpn.sh): active profile id, connection flags, bring-up throttle
+block_updated=0 block_busy=0 block_error=""
+# VPN (vpn.sh): active profile id, connection flags, bring-up throttle / connect timeout
 vpn_active_id_cur="" vpn_connected=0 vpn_up=0 vpn_bring_at=0 vpn_bring_id=""
+vpn_state=off vpn_connect_at=0 vpn_connect_id="" vpn_failed_id=""
 
 # shellcheck source=/dev/null
 . /usr/share/libubox/jshn.sh
@@ -230,6 +232,18 @@ trust_eval() {
 }
 
 block_live_valid() { [ -s "$RUN/blocklist.entries" ] && [ -s "$RUN/blocklist.live" ]; }
+block_read_status() {   # tc-blocklist's status file -> block_busy / block_updated / block_error
+	local k v
+	block_updated=0 block_busy=0 block_error=""
+	[ -f "$RUN/blocklist.status" ] || return 0
+	while IFS='=' read -r k v; do
+		case $k in
+		busy) case ${v:-0} in 1) block_busy=1 ;; *) block_busy=0 ;; esac ;;
+		last_success) case ${v:-0} in ''|*[!0-9]*) block_updated=0 ;; *) block_updated=$v ;; esac ;;
+		last_error) block_error=${v:-} ;;
+		esac
+	done < "$RUN/blocklist.status"
+}
 block_kick_update() {
 	[ -x /usr/bin/tc-blocklist ] || return 0
 	local now_s last=0
@@ -238,10 +252,12 @@ block_kick_update() {
 	case $last in ''|*[!0-9]*) last=0 ;; esac
 	[ $((now_s - last)) -ge 600 ] || return 0
 	echo "$now_s" > "$RUN/blocklist.try"
+	/usr/bin/tc-blocklist mark-busy >/dev/null 2>&1   # busy shows in the next state before the child starts
 	( /usr/bin/tc-blocklist update ) >/dev/null 2>&1 &
 }
 block_apply() {
 	local want=off cur=off flag=0 src=""
+	block_read_status
 	case $protection in
 	strict)
 		if block_live_valid; then
@@ -455,6 +471,9 @@ publish() {   # written whole or not at all (rename): no reader ever sees half a
 	json_add_boolean active "$([ "$block_source" = off ] && echo 0 || echo 1)"
 	json_add_string source "$block_source"
 	json_add_int entries "$block_entries"
+	json_add_int updated "$block_updated"
+	json_add_boolean busy "$block_busy"
+	if [ -n "$block_error" ]; then json_add_string error "$block_error"; else json_add_null error; fi
 	json_close_object
 	if command -v vpn_publish_into >/dev/null 2>&1; then
 		vpn_publish_into
@@ -528,6 +547,7 @@ act_blocklist_update() {   # manual "Update blocklist now": bypass the cron thro
 	[ -x /usr/bin/tc-blocklist ] || { log "action refused: blocklist.update unavailable"; return; }
 	rm -f "$RUN/blocklist.try"
 	block_kick_update
+	block_read_status
 	log "blocklist update requested"
 }
 
@@ -853,6 +873,7 @@ enter_state() {   # $1 = the new state
 
 tick() {   # one pass: consume actions, look at the world, decide, publish (DNS is enforced by dns_worker)
 	local new interval probe_now=0 d
+	command -v vpn_process_pending >/dev/null 2>&1 && vpn_process_pending   # finish previous tick's import
 	drain_actions
 	command -v vpn_mullvad_result >/dev/null 2>&1 && vpn_mullvad_result
 	now
@@ -1009,6 +1030,7 @@ case "${1:-}" in
 drain)
 	read_cfg
 	drain_actions
+	command -v vpn_process_pending >/dev/null 2>&1 && vpn_process_pending
 ;;
 "")
 	dns_worker_pid=""
