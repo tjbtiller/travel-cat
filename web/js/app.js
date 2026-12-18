@@ -28,12 +28,24 @@ const TIERS = [
   ['advanced', 'Advanced', 'LuCI workshop — needs the side switch'],
 ];
 
+const VPN_COUNTRIES = [
+  ['', 'Pick a country automatically'],
+  ['us', 'United States'], ['ca', 'Canada'], ['gb', 'United Kingdom'],
+  ['de', 'Germany'], ['nl', 'Netherlands'], ['se', 'Sweden'],
+  ['fr', 'France'], ['jp', 'Japan'], ['au', 'Australia'],
+];
+const COUNTRY_NAMES = { us: 'United States', ca: 'Canada', gb: 'United Kingdom', de: 'Germany',
+  nl: 'Netherlands', se: 'Sweden', fr: 'France', jp: 'Japan', au: 'Australia' };
+
 function freshState() {
   return {
     state: 'OFFLINE', uplink_ssid: null, portal_url: null, joining: null,
     dns_profile: 'adguard', dns_degraded: false, uptime: 0, cat: null,
     display_name: null, hostname: null, tier: 'simple', led_night: false,
     family_name: null, walkthrough_done: false, networks: [],
+    uplink_trusted: null, protection: 'paused', saved_networks: [],
+    blocklist: { active: false, source: 'off', entries: 0 },
+    vpn: { connected: false, busy: false, error: null, active: null, profiles: [] },
     update: { available: false, count: 0, running: false },
   };
 }
@@ -60,6 +72,9 @@ const U = {
   updateSig: '', updateChecking: false, updateChecked: false, updateErr: '',
   updateCheckToken: 0, adminToken: 0, adminWaiting: false, updateStarting: false,
   sawUpdateRunning: false, checkTimer: 0,
+  savedSig: '', protUpdating: false, protMsg: '', protErr: '', protMsgTimer: 0,
+  vpnSig: '', vpnActionBusy: null, vpnErr: '', vpnErrTimer: 0,
+  sheetSeq: 0,
 };
 
 /* ---------- mock (pre-hardware demo) ---------- */
@@ -68,6 +83,9 @@ const MOCK = {
   dns_profile: 'adguard', dns_degraded: false, uptime: 14400,
   cat: 'Mochi', display_name: 'Mochi', hostname: 'mochi',
   tier: 'simple', led_night: false, family_name: null, walkthrough_done: false,
+  uplink_trusted: false, protection: 'strict', saved_networks: [],
+  blocklist: { active: true, source: 'live', entries: 363000 },
+  vpn: { connected: false, busy: false, error: null, active: null, profiles: [] },
   networks: [
     { ssid: 'HomeNet', bars: 4, locked: true, current: true },
     { ssid: 'Hilton Honors', bars: 3, locked: true },
@@ -77,6 +95,30 @@ const MOCK = {
   update: { available: false, count: 0, running: false },
 };
 
+function refreshMockProtection() {
+  const m = MOCK;
+  if (!Array.isArray(m.saved_networks)) m.saved_networks = [];
+  const active = m.uplink_ssid || null;
+  const activeSaved = m.saved_networks.find((s) => s.ssid === active);
+  m.uplink_trusted = active ? !!(activeSaved && activeSaved.trusted) : null;
+  for (const n of (m.networks || [])) {
+    n.current = n.ssid === active;
+    const s = m.saved_networks.find((x) => x.ssid === n.ssid);
+    n.saved = !!s;
+    n.trusted = !!(s && s.trusted);
+  }
+  for (const s of m.saved_networks) s.current = s.ssid === active;
+  if (m.state === 'ONLINE') {
+    m.protection = m.uplink_trusted ? 'lenient' : 'strict';
+    m.blocklist = m.protection === 'strict'
+      ? { active: true, source: 'live', entries: 363000 }
+      : { active: false, source: 'off', entries: 0 };
+  } else {
+    m.protection = 'paused';
+    m.blocklist = { active: false, source: 'off', entries: 0 };
+  }
+}
+
 function mockApi(op, body) {
   const m = MOCK;
   const b = body || {};
@@ -84,13 +126,63 @@ function mockApi(op, body) {
   if (op === 'dns.set') { if (DNS_PROFILES.some((p) => p.id === b.profile)) m.dns_profile = b.profile; }
   else if (op === 'network.join') {
     m.uplink_ssid = b.ssid; m.state = 'ONLINE'; m.joining = null;
-    for (const n of m.networks) n.current = n.ssid === b.ssid;
+    if (!m.saved_networks.some((s) => s.ssid === b.ssid)) m.saved_networks.push({ ssid: b.ssid, trusted: false, current: false });
+    refreshMockProtection();
+  } else if (op === 'network.trust.set') {
+    let s = m.saved_networks.find((x) => x.ssid === b.ssid);
+    if (!s) { s = { ssid: b.ssid, trusted: false, current: false }; m.saved_networks.push(s); }
+    s.trusted = !!b.trusted;
+    refreshMockProtection();
   } else if (op === 'network.forget') {
+    m.saved_networks = m.saved_networks.filter((s) => s.ssid !== b.ssid);
     m.networks = m.networks.filter((n) => n.ssid !== b.ssid);
     if (m.uplink_ssid === b.ssid) { m.uplink_ssid = null; m.state = 'OFFLINE'; m.joining = null; }
+    refreshMockProtection();
   } else if (op === 'network.scan') {
     const extra = { ssid: 'Cafe_Free', bars: 2, locked: false };
     if (!m.networks.some((n) => n.ssid === extra.ssid)) m.networks.push(extra);
+  } else if (op === 'blocklist.update') {
+    if (m.protection === 'strict') m.blocklist = { active: true, source: 'live', entries: 363000 };
+  } else if (op === 'vpn.mullvad.setup') {
+    const acct = String(b.account || '').replace(/\D/g, '');
+    m.vpn.error = null;
+    if (acct.length !== 16) { m.vpn.error = 'Enter your 16-digit Mullvad account number'; return { ok: true, queued: true }; }
+    m.vpn.busy = true;
+    const ctry = String(b.country || 'us').toLowerCase() || 'us';
+    setTimeout(() => {
+      m.vpn.busy = false; m.vpn.error = null;
+      let p = m.vpn.profiles.find((x) => x.id === 'mullvad');
+      if (!p) { p = { id: 'mullvad', provider: 'mullvad', name: 'Mullvad VPN', active: false, connected: false, endpoint: '185.65.134.2:51820', country: ctry }; m.vpn.profiles.push(p); }
+      else { p.country = ctry; p.endpoint = '185.65.134.2:51820'; }
+    }, 600);
+  } else if (op === 'vpn.import') {
+    m.vpn.error = null;
+    const cfg = String(b.config || '');
+    if (!/\[Interface\]/.test(cfg) || !/PrivateKey\s*=/.test(cfg) || !/\[Peer\]/.test(cfg)) { m.vpn.error = 'That VPN file is not a valid WireGuard config'; return { ok: true, queued: true }; }
+    const name = String(b.name || 'My VPN').slice(0, 32) || 'My VPN';
+    const baseId = name.toLowerCase().replace(/[^a-z0-9]+/g, '').slice(0, 12) || 'home';
+    let id = baseId, n = 1;
+    while (m.vpn.profiles.some((x) => x.id === id)) id = baseId + (++n);
+    const epMatch = cfg.match(/Endpoint\s*=\s*([^\s]+)/);
+    const endp = epMatch ? epMatch[1] : 'vpn.example.net:51820';
+    m.vpn.busy = true;
+    setTimeout(() => {
+      m.vpn.busy = false;
+      m.vpn.profiles.push({ id, provider: 'wireguard', name, active: false, connected: false, endpoint: endp, country: null });
+    }, 450);
+  } else if (op === 'vpn.connect') {
+    m.vpn.error = null;
+    const p = m.vpn.profiles.find((x) => x.id === b.id);
+    if (!p) { m.vpn.error = 'That VPN profile is missing'; return { ok: true, queued: true }; }
+    m.vpn.active = p.id; m.vpn.connected = false;
+    for (const x of m.vpn.profiles) { x.active = x.id === p.id; x.connected = false; }
+    setTimeout(() => { if (m.vpn.active === p.id) { p.connected = true; m.vpn.connected = true; } }, 400);
+  } else if (op === 'vpn.disconnect') {
+    m.vpn.active = null; m.vpn.connected = false;
+    for (const x of m.vpn.profiles) { x.active = false; x.connected = false; }
+  } else if (op === 'vpn.forget') {
+    m.vpn.profiles = m.vpn.profiles.filter((x) => x.id !== b.id);
+    if (m.vpn.active === b.id) { m.vpn.active = null; m.vpn.connected = false; }
   } else if (op === 'walkthrough.done') m.walkthrough_done = true;
   else if (op === 'rename') m.family_name = b.family_name || null;
   else if (op === 'tier.set') m.tier = b.tier;
@@ -347,6 +439,11 @@ function applyState(st) {
     incoming.walkthrough_done = true;
   }
   S.state = { ...S.state, ...incoming };
+  if (typeof S.state.protection !== 'string') S.state.protection = 'paused';
+  if (!Array.isArray(S.state.saved_networks)) S.state.saved_networks = [];
+  if (!S.state.blocklist || typeof S.state.blocklist !== 'object') S.state.blocklist = { active: false, source: 'off', entries: 0 };
+  if (!S.state.vpn || typeof S.state.vpn !== 'object') S.state.vpn = { connected: false, busy: false, error: null, active: null, profiles: [] };
+  else if (!Array.isArray(S.state.vpn.profiles)) S.state.vpn = { ...S.state.vpn, profiles: [] };
   S.loaded = true;
   S.connLost = false;
 
@@ -384,7 +481,10 @@ function applyState(st) {
 let pollTimer = 0;
 let ticking = false;
 function pollDelay() {
-  return (U.pendingJoin || U.joinRetry || U.wtDoneAt || S.state.joining) ? JOIN_POLL_MS : POLL_MS;
+  const vpn = S.state.vpn || {};
+  return (U.pendingJoin || U.joinRetry || U.wtDoneAt || S.state.joining
+    || U.protUpdating || U.protMsg || U.vpnActionBusy
+    || vpn.busy || (vpn.active && !vpn.connected)) ? JOIN_POLL_MS : POLL_MS;
 }
 function schedulePoll(ms) {
   clearTimeout(pollTimer);
@@ -447,6 +547,8 @@ function render() {
   const st = S.state;
   renderStatus(st);
   renderHome(st);
+  renderProtection(st);
+  renderVpn(st);
   renderNetworks(st);
   renderDns(st);
   renderSettings(st);
@@ -535,10 +637,235 @@ function renderHome(st) {
   const joining = st.joining || U.pendingJoin;
   setText($('#row-net-value'), joinRowValue(joining, st.uplink_ssid));
   setText($('#row-set-value'), tierLabel(st.tier));
+  setText($('#row-protection-value'), protectionInfo(st).rowValue);
+  setText($('#row-vpn-value'), vpnRowValue(st));
 }
 function joinRowValue(joining, uplink) {
   if (joining && uplink !== joining) return 'Connecting…';
   return uplink || 'None';
+}
+
+function formatCount(n) {
+  const v = Math.max(0, Math.round(Number(n) || 0));
+  return String(v).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+}
+
+function protectionInfo(st) {
+  const prot = st.protection || (st.state === 'ONLINE' ? (st.uplink_trusted ? 'lenient' : 'strict') : 'paused');
+  const bl = st.blocklist || {};
+  const entries = Number(bl.entries) || 0;
+  const source = bl.source || 'off';
+  const ssid = st.uplink_ssid || 'this network';
+  const listLabel = source === 'live' ? `Live list · ${formatCount(entries)} sites`
+    : source === 'fallback' ? `Built-in backup · ${formatCount(entries)} sites` : 'Off';
+  const listSub = source === 'live' ? 'Updated automatically every day'
+    : source === 'fallback' ? 'The full list is downloading in the background'
+    : prot === 'lenient' ? 'Turned off for your trusted home network'
+    : 'Turns on for untrusted networks';
+  if (prot === 'strict') {
+    return {
+      tone: 'strict', badge: 'Strict ON', rowValue: 'Strict ON',
+      headline: 'Protection is ON',
+      summary: `Blocking known spyware, malware, ads, trackers and phishing on “${ssid}”.`,
+      detail: entries ? `${formatCount(entries)} known bad sites are blocked before they load.` : 'The protection list is switching on.',
+      listValue: listLabel, listSub,
+    };
+  }
+  if (prot === 'lenient') {
+    return {
+      tone: 'lenient', badge: 'Home · lighter', rowValue: 'Home · lighter',
+      headline: 'Home network — lighter protection',
+      summary: `“${ssid}” is marked as home, so the blocklist is off for faster browsing.`,
+      detail: 'The DNS lock stays on; only the blocklist is relaxed for a home network you trust.',
+      listValue: 'Off on home network', listSub: 'Set this network to Strict to turn filtering back on',
+    };
+  }
+  return {
+    tone: 'paused', badge: 'Paused', rowValue: 'Paused',
+    headline: 'Protection is paused',
+    summary: st.state === 'PORTAL' ? 'Paused while you finish signing in to this network.'
+      : st.state === 'ONLINE' ? 'Mochi is online, but protection is waiting for the next connection.'
+      : 'Mochi isn’t connected yet. Protection turns on automatically on public or untrusted Wi-Fi.',
+    detail: 'Captive sign-in pages and offline networks are never filtered, so you can always sign in.',
+    listValue: source === 'off' ? 'Off until online' : listLabel,
+    listSub: source === 'off' ? 'Turns on automatically when online on an untrusted network' : listSub,
+  };
+}
+
+function renderProtection(st) {
+  const p = protectionInfo(st);
+  const card = $('#prot-card');
+  if (card && card.dataset.tone !== p.tone) card.dataset.tone = p.tone;
+  setText($('#prot-badge'), p.badge);
+  setText($('#prot-headline'), p.headline);
+  setText($('#prot-summary'), p.summary);
+  setText($('#prot-detail'), p.detail);
+  setText($('#prot-list-value'), p.listValue);
+  setText($('#prot-list-sub'), p.listSub);
+  const msg = $('#prot-msg');
+  setHidden(msg, !U.protMsg);
+  if (U.protMsg) setText(msg, U.protMsg);
+  const err = $('#prot-err');
+  setHidden(err, !U.protErr);
+  if (U.protErr) setText(err, U.protErr);
+  const btn = $('#btn-blocklist-update');
+  if (btn) {
+    btn.disabled = !!U.protUpdating;
+    setText(btn, U.protUpdating ? 'Checking…' : 'Update blocklist now');
+  }
+}
+
+async function updateBlocklist() {
+  if (U.protUpdating) return;
+  U.protUpdating = true;
+  U.protErr = '';
+  U.protMsg = '';
+  renderProtection(S.state);
+  try {
+    await api('blocklist.update', {});
+    U.protMsg = 'Checking for a newer list — it updates in the background.';
+    renderProtection(S.state);
+    clearTimeout(U.protMsgTimer);
+    U.protMsgTimer = setTimeout(() => {
+      U.protMsg = '';
+      renderProtection(S.state);
+    }, 6000);
+    tick();
+    schedulePoll(400);
+  } catch (err) {
+    U.protErr = err && (err.offline || err.code === 'offline')
+      ? 'Can’t reach Mochi right now — try again in a moment.'
+      : 'Couldn’t start the blocklist update — try again.';
+  } finally {
+    U.protUpdating = false;
+    renderProtection(S.state);
+  }
+}
+
+function countryName(code) {
+  if (!code) return '';
+  const c = String(code).toLowerCase();
+  return COUNTRY_NAMES[c] || c.toUpperCase();
+}
+
+function vpnRowValue(st) {
+  const vpn = st.vpn || {};
+  const profiles = Array.isArray(vpn.profiles) ? vpn.profiles : [];
+  const active = profiles.find((p) => p.id === vpn.active) || null;
+  if (vpn.busy) return 'Working…';
+  if (active && vpn.connected) {
+    const c = countryName(active.country);
+    return c ? `On · ${c}` : 'Connected';
+  }
+  if (active) return 'Connecting…';
+  return 'Off';
+}
+
+function vpnErrorText(raw) {
+  const s = String(raw || '');
+  if (!s) return '';
+  if (/account number was not accepted|account does not exist/i.test(s)) {
+    return 'Mullvad didn’t accept that account number. Check the 16 digits on your Mullvad account page and try again.';
+  }
+  if (/16-digit|account number/i.test(s)) {
+    return 'That account number doesn’t look right. Enter the 16 digits from your Mullvad account page.';
+  }
+  if (/Could not fetch Mullvad|relay|No Mullvad server/i.test(s)) {
+    return 'Couldn’t reach Mullvad to pick a server. Check Mochi’s internet connection, then try again.';
+  }
+  if (/not a valid WireGuard|valid private key|server key|pre-shared|valid address|AllowedIPs|endpoint|has no server|bad-line|many-peers|unknown-section/i.test(s)) {
+    return 'That VPN file doesn’t look complete. Paste the whole WireGuard .conf file from your home router and try again.';
+  }
+  if (/too large/i.test(s)) return 'That file is too big to be a WireGuard config.';
+  if (/tools missing/i.test(s)) return 'This Mochi firmware doesn’t include the VPN tools yet — reflash the latest image.';
+  if (/incomplete Mullvad/i.test(s)) return 'Mullvad sent an incomplete setup. Please try again.';
+  if (/Could not generate VPN key/i.test(s)) return 'Mochi couldn’t create a VPN key — try again.';
+  return 'Couldn’t finish that VPN step — check the details and try again.';
+}
+
+function providerLabel(p) {
+  return p.provider === 'mullvad' ? 'Mullvad' : 'WireGuard';
+}
+
+function renderVpn(st) {
+  const vpn = st.vpn || {};
+  const profiles = Array.isArray(vpn.profiles) ? vpn.profiles : [];
+  const activeProf = profiles.find((p) => p.id === vpn.active) || null;
+  setText($('#row-vpn-value'), vpnRowValue(st));
+
+  const card = $('#vpn-card');
+  const tone = vpn.busy ? 'wait' : (activeProf && vpn.connected ? 'strict' : activeProf ? 'wait' : 'off');
+  if (card && card.dataset.tone !== tone) card.dataset.tone = tone;
+  let badge = 'Off', headline = 'VPN is off';
+  let summary = 'No VPN is protecting your connection right now.';
+  let kill = 'Kill switch: when a VPN is on, Mochi blocks the internet if it drops — nothing leaks.';
+  if (vpn.busy) {
+    badge = 'Working…'; headline = 'Talking to Mullvad…';
+    summary = 'Setting up your Mullvad VPN — this takes a few seconds.';
+  } else if (activeProf && vpn.connected) {
+    badge = 'Connected'; headline = 'VPN is on';
+    const c = countryName(activeProf.country);
+    summary = `Connected via ${activeProf.name}${c ? ' · ' + c : ''}${activeProf.endpoint ? ' — ' + activeProf.endpoint : ''}.`;
+    kill = 'Kill switch is on: if the VPN drops, Mochi blocks the internet so nothing leaks.';
+  } else if (activeProf) {
+    badge = 'Connecting…'; headline = 'Connecting VPN…';
+    summary = `Bringing up “${activeProf.name}”${activeProf.endpoint ? ' via ' + activeProf.endpoint : ''}.`;
+    kill = 'Kill switch is on while this VPN connects — if it drops, Mochi blocks the internet.';
+  }
+  setText($('#vpn-badge'), badge);
+  setText($('#vpn-headline'), headline);
+  setText($('#vpn-summary'), summary);
+  setText($('#vpn-kill'), kill);
+
+  const errText = vpn.error ? vpnErrorText(vpn.error) : (U.vpnErr || '');
+  const errEl = $('#vpn-error');
+  setHidden(errEl, !errText);
+  if (errText) setText(errEl, errText);
+
+  const heading = $('#vpn-saved-heading');
+  const empty = $('#vpn-empty');
+  setHidden(heading, profiles.length === 0);
+  setHidden(empty, profiles.length > 0);
+
+  const sig = JSON.stringify([U.vpnActionBusy,
+    profiles.map((p) => [p.id, p.name, p.provider, p.active, p.connected, p.endpoint, p.country]),
+    vpn.active, vpn.connected]);
+  if (U.vpnSig === sig) return;
+  U.vpnSig = sig;
+  const list = $('#vpn-profiles');
+  if (!list) return;
+  list.replaceChildren();
+  for (const p of profiles) {
+    const isActive = p.active === true || vpn.active === p.id;
+    const isConnected = isActive && (p.connected === true || vpn.connected === true);
+    const cardEl = el('div', { class: 'vpn-profile' + (isActive ? ' active' : ''), 'data-vpn-id': p.id });
+    const status = el('span', { class: 'vpn-status' + (isConnected ? ' on' : isActive ? ' wait' : '') },
+      isActive ? (isConnected ? 'Connected' : 'Connecting…') : 'Off');
+    cardEl.append(el('div', { class: 'vpn-head' },
+      el('span', { class: 'vpn-name' }, p.name || p.id),
+      el('span', { class: 'vpn-provider' }, providerLabel(p)),
+      status));
+    const c = countryName(p.country);
+    const metaBits = [c, p.endpoint || ''].filter(Boolean);
+    cardEl.append(el('div', { class: 'vpn-meta' }, metaBits.length ? metaBits.join(' · ') : 'No server details yet'));
+    const actions = el('div', { class: 'vpn-actions' });
+    const busy = !!U.vpnActionBusy;
+    const toggle = el('button', {
+      type: 'button',
+      class: 'btn ' + (isActive ? 'btn-ghost' : 'btn-primary'),
+      disabled: busy,
+      'aria-label': `${isActive ? 'Disconnect' : 'Connect'} ${p.name || p.id}`,
+    }, U.vpnActionBusy === p.id ? 'Working…' : (isActive ? 'Disconnect' : 'Connect'));
+    toggle.addEventListener('click', () => toggleVpnProfile(p, isActive));
+    const forget = el('button', {
+      type: 'button', class: 'btn btn-ghost btn-forget', disabled: busy,
+      'aria-label': `Forget ${p.name || p.id}`,
+    }, 'Forget');
+    forget.addEventListener('click', () => openForgetVpnSheet(p));
+    actions.append(toggle, forget);
+    cardEl.append(actions);
+    list.append(cardEl);
+  }
 }
 
 function renderUpdateBanner(st) {
@@ -569,8 +896,39 @@ function renderConn() {
 }
 
 /* ---------- networks ---------- */
+function renderSavedNetworks(st, savedList) {
+  const sig = JSON.stringify(savedList.map((s) => [s.ssid, !!s.trusted, !!s.current]))
+    + '|' + (st.uplink_ssid || '');
+  if (U.savedSig === sig) return;
+  U.savedSig = sig;
+  const heading = $('#saved-heading');
+  const box = $('#saved-list');
+  if (!heading || !box) return;
+  setHidden(heading, savedList.length === 0);
+  setHidden(box, savedList.length === 0);
+  box.replaceChildren();
+  for (const s of savedList) {
+    const current = s.current === true || s.ssid === st.uplink_ssid;
+    const row = el('button', {
+      type: 'button', class: 'row saved-row', 'data-saved-ssid': s.ssid,
+      'aria-label': `${s.ssid}, ${s.trusted ? 'home network, lighter protection' : 'untrusted, strict protection'}${current ? ', connected' : ''}. Change protection`,
+    },
+      el('span', { class: 'row-main' },
+        el('span', { class: 'row-label' }, s.ssid),
+        el('span', { class: 'row-sub2' }, s.trusted ? 'Home network · lighter protection' : 'Public or hotel · strict protection')),
+      current ? el('span', { class: 'current-tag' }, 'Connected') : null,
+      el('span', { class: 'chev', 'aria-hidden': 'true' }, '›'));
+    box.append(row);
+  }
+}
+
 function renderNetworks(st) {
   const nets = Array.isArray(st.networks) ? st.networks : [];
+  const savedList = Array.isArray(st.saved_networks) ? st.saved_networks : [];
+  renderSavedNetworks(st, savedList);
+  const savedMap = new Map(savedList.map((s) => [s.ssid, !!s.trusted]));
+  const isSaved = (n) => n.saved === true || savedMap.has(n.ssid);
+  const isTrusted = (n) => isSaved(n) && (n.trusted === true || savedMap.get(n.ssid) === true);
   const scanning = U.scanningUntil > Date.now();
   const rescan = $('#btn-rescan');
   setText(rescan, scanning ? 'Scanning…' : 'Scan again');
@@ -586,7 +944,8 @@ function renderNetworks(st) {
   setHidden(status, !showStatus);
   if (showStatus) setText(status, `Connecting to “${joiningNow}”…`);
 
-  const sig = JSON.stringify(nets.map((n) => [n.ssid, n.bars, n.locked, n.current])) + (showStatus ? joiningNow : '');
+  const sig = JSON.stringify(nets.map((n) => [n.ssid, n.bars, n.locked, n.current, isSaved(n), isTrusted(n)]))
+    + (showStatus ? joiningNow : '');
   if (U.netSig === sig) return;
   U.netSig = sig;
   const list = $('#net-list');
@@ -605,7 +964,17 @@ function renderNetworks(st) {
     row.classList.toggle('current', !!n.current);
     row.setAttribute('aria-label', `${n.ssid}, ${bars} of 4 bars, ${n.locked ? 'password protected' : 'open'}${n.current ? ', connected' : ''}`);
     if (n.current) row.setAttribute('aria-current', 'true');
-    list.append(frag);
+    const item = el('div', { class: 'net-item' });
+    item.append(row);
+    if (isSaved(n)) {
+      const trusted = isTrusted(n);
+      const chip = el('button', {
+        type: 'button', class: 'trust-chip' + (trusted ? ' on' : ''), 'data-trust-idx': String(i),
+        'aria-label': `Protection for ${n.ssid}: ${trusted ? 'home network, lighter protection' : 'strict protection'}. Change protection`,
+      }, trusted ? 'Home' : 'Strict');
+      item.append(chip);
+    }
+    list.append(item);
   }
 }
 
@@ -928,7 +1297,7 @@ async function checkUpdates() {
   }
   const until = Date.now() + 13000;
   while (token === U.updateCheckToken && Date.now() < until) {
-    await sleep(1500);
+    await sleep(450);
     if (token !== U.updateCheckToken) return;
     try { applyState(await api('state')); } catch (err) { /* router busy; keep waiting */ }
     if (S.state.update && (S.state.update.available || S.state.update.running)) break;
@@ -1120,6 +1489,389 @@ function openForgetSheet(ssid) {
       { label: 'Cancel', kind: 'ghost', onClick: closeSheet },
     ],
   });
+}
+
+/* ---------- protection trust + VPN sheets ---------- */
+function makeSheetSpinner() {
+  const text = el('span', { class: 'sheet-status' }, '');
+  const row = el('div', { class: 'sheet-spinner-row', hidden: true },
+    el('div', { class: 'spinner', 'aria-hidden': 'true' }), text);
+  return {
+    row,
+    show(msg) { setHidden(row, false); setText(text, msg || ''); },
+    hide() { setHidden(row, true); setText(text, ''); },
+  };
+}
+
+function openTrustSheet(ssid, trusted) {
+  let choice = !!trusted;
+  const rows = [];
+  const option = (val, label, blurb) => {
+    const input = el('input', { type: 'radio', name: 'trust-choice', value: val ? 'yes' : 'no' });
+    input.checked = choice === val;
+    const lab = el('label', { class: 'row choice' + (choice === val ? ' selected' : '') },
+      input,
+      el('span', { class: 'choice-text' },
+        el('span', { class: 'row-label' }, label),
+        el('span', { class: 'row-sub2' }, blurb)));
+    input.addEventListener('change', () => {
+      if (input.checked) choice = val;
+      for (const r of rows) r.label.classList.toggle('selected', r.input.checked);
+    });
+    rows.push({ input, label: lab });
+    return lab;
+  };
+  const err = el('p', { class: 'field-error', id: 'trust-error', role: 'alert', hidden: true });
+  openSheet({
+    type: 'trust',
+    title: 'Protection for this network',
+    body: [
+      el('p', { class: 'sheet-text' }, `Is “${ssid}” a network you trust?`),
+      el('div', { class: 'rows choice-list' },
+        option(true, 'Home network — trusted', 'Lighter protection: the blocklist is off for faster browsing. The DNS lock stays on.'),
+        option(false, 'Public or hotel — untrusted', 'Strict protection: blocks spyware, malware, ads, trackers and phishing.')),
+      el('p', { class: 'field-hint' }, 'This applies whenever Mochi connects to this network. You can change it any time.'),
+      err,
+    ],
+    actions: [
+      { label: 'Save protection', kind: 'primary', id: 'trust-save', onClick: save },
+      { label: 'Cancel', kind: 'ghost', onClick: closeSheet },
+    ],
+  });
+  async function save() {
+    const btn = $('#trust-save');
+    if (!btn || btn.disabled) return;
+    setHidden(err, true);
+    btn.disabled = true;
+    setText(btn, 'Saving…');
+    try {
+      await api('network.trust.set', { ssid, trusted: choice });
+      if (U.sheet && U.sheet.type === 'trust') closeSheet();
+      toast(choice ? `“${ssid}” is your home network — lighter protection.` : `“${ssid}” uses strict protection.`, 2400);
+      tick();
+      schedulePoll(300);
+    } catch (e) {
+      setText(err, e && (e.offline || e.code === 'offline')
+        ? 'Can’t reach Mochi right now — try again in a moment.'
+        : 'Couldn’t save that choice — try again.');
+      setHidden(err, false);
+      btn.disabled = false;
+      setText(btn, 'Save protection');
+    }
+  }
+}
+
+function openForgetVpnSheet(p) {
+  const err = el('p', { class: 'field-error', id: 'vpn-forget-error', role: 'alert', hidden: true });
+  openSheet({
+    type: 'vpn-forget',
+    title: `Forget “${p.name || p.id}”?`,
+    body: [
+      el('p', { class: 'sheet-text' }, 'Mochi will remove this VPN and its keys from the router. If it’s connected, it will disconnect first.'),
+      err,
+    ],
+    actions: [
+      { label: 'Forget VPN', kind: 'danger', id: 'vpn-forget-btn', onClick: forget },
+      { label: 'Cancel', kind: 'ghost', onClick: closeSheet },
+    ],
+  });
+  async function forget() {
+    const btn = $('#vpn-forget-btn');
+    if (!btn || btn.disabled) return;
+    setHidden(err, true);
+    btn.disabled = true;
+    setText(btn, 'Forgetting…');
+    try {
+      await api('vpn.forget', { id: p.id });
+      if (U.sheet && U.sheet.type === 'vpn-forget') closeSheet();
+      toast(`Forgot “${p.name || p.id}”.`, 2200);
+      tick();
+      schedulePoll(300);
+    } catch (e) {
+      setText(err, e && (e.offline || e.code === 'offline')
+        ? 'Can’t reach Mochi right now — try again in a moment.'
+        : 'Couldn’t forget that VPN — try again.');
+      setHidden(err, false);
+      btn.disabled = false;
+      setText(btn, 'Forget VPN');
+    }
+  }
+}
+
+async function toggleVpnProfile(p, wasActive) {
+  if (U.vpnActionBusy) return;
+  U.vpnActionBusy = p.id;
+  U.vpnErr = '';
+  clearTimeout(U.vpnErrTimer);
+  renderVpn(S.state);
+  renderHome(S.state);
+  try {
+    if (wasActive) await api('vpn.disconnect', {});
+    else await api('vpn.connect', { id: p.id });
+    toast(wasActive ? 'VPN disconnected.' : `Connecting ${p.name || 'VPN'}…`, 2000);
+    tick();
+    schedulePoll(350);
+  } catch (err) {
+    U.vpnErr = err && (err.offline || err.code === 'offline')
+      ? 'Can’t reach Mochi right now — try again in a moment.'
+      : 'Couldn’t change the VPN — try again.';
+    U.vpnErrTimer = setTimeout(() => { U.vpnErr = ''; renderVpn(S.state); }, 6000);
+  } finally {
+    U.vpnActionBusy = null;
+    renderVpn(S.state);
+    renderHome(S.state);
+  }
+}
+
+function openMullvadSheet() {
+  const account = el('input', {
+    class: 'input', id: 'mv-account', type: 'text', inputmode: 'numeric',
+    autocomplete: 'off', autocapitalize: 'none', autocorrect: 'off', spellcheck: 'false',
+    maxlength: '23', placeholder: '1234 5678 9012 3456', 'aria-describedby': 'mv-error',
+  });
+  const country = el('select', { class: 'input', id: 'mv-country' });
+  for (const [code, label] of VPN_COUNTRIES) country.append(el('option', { value: code }, label));
+  const err = el('p', { class: 'field-error', id: 'mv-error', role: 'alert', hidden: true });
+  const spinner = makeSheetSpinner();
+  openSheet({
+    type: 'mullvad',
+    title: 'Set up Mullvad VPN',
+    body: [
+      el('div', { class: 'sheet-form' },
+        el('p', { class: 'sheet-text' }, 'Mullvad is a pay-as-you-go privacy VPN. Mochi creates the key on the router — you only need your account number.'),
+        el('label', { class: 'field-label', for: 'mv-account' }, 'Mullvad account number'),
+        account,
+        el('p', { class: 'field-hint' }, '16 digits — spaces and dashes are fine.'),
+        el('a', { class: 'link-btn', href: 'https://mullvad.net/en/account', target: '_blank', rel: 'noopener noreferrer' }, 'Where do I find my account number?'),
+        el('label', { class: 'field-label', for: 'mv-country' }, 'Country (optional)'),
+        country,
+        err, spinner.row),
+    ],
+    actions: [
+      { label: 'Set up Mullvad', kind: 'primary', id: 'mv-submit', onClick: submit },
+      { label: 'Cancel', kind: 'ghost', onClick: closeSheet },
+    ],
+  });
+  const seq = U.sheet && U.sheet.seq;
+
+  async function submit() {
+    const btn = $('#mv-submit');
+    if (!btn || btn.disabled) return;
+    const digits = String(account.value || '').replace(/\D/g, '');
+    setHidden(err, true);
+    setText(err, '');
+    if (digits.length !== 16) {
+      setText(err, 'Enter your 16-digit Mullvad account number — you can find it on your Mullvad account page.');
+      setHidden(err, false);
+      account.focus();
+      return;
+    }
+    btn.disabled = true;
+    setText(btn, 'Setting up…');
+    spinner.show('Talking to Mullvad…');
+    const oldErr = S.state.vpn && S.state.vpn.error;
+    const before = new Set(((S.state.vpn && S.state.vpn.profiles) || []).map((p) => p.id));
+    const beforeMull = (((S.state.vpn && S.state.vpn.profiles) || []).find((p) => p.id === 'mullvad') || null);
+    const beforeMullSig = beforeMull ? JSON.stringify(beforeMull) : '';
+    let sawBusy = false;
+    const start = Date.now();
+    try {
+      await api('vpn.mullvad.setup', { account: String(account.value || ''), country: country.value || '' });
+    } catch (e) {
+      spinner.hide();
+      btn.disabled = false;
+      setText(btn, 'Set up Mullvad');
+      setText(err, e && (e.offline || e.code === 'offline') ? 'Can’t reach Mochi right now — try again.' : 'Couldn’t start Mullvad setup — try again.');
+      setHidden(err, false);
+      return;
+    }
+    let profile = null, failure = '';
+    while (Date.now() - start < 25000) {
+      await sleep(650);
+      if (!U.sheet || U.sheet.seq !== seq) return;
+      let st;
+      try { st = await api('state'); } catch (e) { continue; }
+      applyState(st);
+      render();
+      const v = st.vpn || {};
+      if (v.error && (Date.now() - start > 1500 || v.error !== oldErr)) { failure = v.error; break; }
+      const newProf = (v.profiles || []).find((p) => !before.has(p.id));
+      if (newProf) { profile = newProf; break; }
+      const mull = (v.profiles || []).find((p) => p.id === 'mullvad');
+      if (v.busy) sawBusy = true;
+      if (mull && !v.busy && !v.error) {
+        const sig = JSON.stringify(mull);
+        if (sawBusy || (beforeMullSig && sig !== beforeMullSig)) { profile = mull; break; }
+      }
+    }
+    if (!U.sheet || U.sheet.seq !== seq) return;
+    if (!profile) {
+      spinner.hide();
+      btn.disabled = false;
+      setText(btn, 'Set up Mullvad');
+      setText(err, failure ? vpnErrorText(failure) : 'Mullvad didn’t answer in time. Check Mochi’s internet connection and try again.');
+      setHidden(err, false);
+      return;
+    }
+    spinner.show('Mullvad is ready — connecting…');
+    try {
+      await api('vpn.connect', { id: profile.id });
+    } catch (e) {
+      spinner.hide();
+      btn.disabled = false;
+      setText(btn, 'Set up Mullvad');
+      setText(err, e && (e.offline || e.code === 'offline')
+        ? 'Mullvad is set up, but Mochi is offline right now. Connect from the VPN screen when you’re back.'
+        : 'Mullvad is set up, but couldn’t connect. Try Connect on the VPN screen.');
+      setHidden(err, false);
+      return;
+    }
+    if (U.sheet && U.sheet.seq === seq) closeSheet();
+    toast('Mullvad is set up — connecting your VPN now.', 2400);
+    tick();
+    schedulePoll(350);
+  }
+}
+
+function openHomeVpnSheet() {
+  const nameInput = el('input', {
+    class: 'input', id: 'hv-name', type: 'text', maxlength: '32', autocomplete: 'off',
+    placeholder: 'Home VPN',
+  });
+  const fileInput = el('input', { type: 'file', id: 'hv-file', class: 'file-input', accept: '.conf,.txt,text/plain' });
+  const fileLabel = el('label', { class: 'btn file-btn', for: 'hv-file' }, 'Choose a .conf file');
+  const fileName = el('p', { class: 'file-name', id: 'hv-file-name', hidden: true });
+  const ta = el('textarea', {
+    class: 'input', id: 'hv-config', rows: '7', spellcheck: 'false',
+    autocapitalize: 'none', autocorrect: 'off',
+    placeholder: '[Interface]\nPrivateKey = …\nAddress = …\n\n[Peer]\nPublicKey = …\nEndpoint = …\nAllowedIPs = …',
+    'aria-describedby': 'hv-error',
+  });
+  const err = el('p', { class: 'field-error', id: 'hv-error', role: 'alert', hidden: true });
+  const spinner = makeSheetSpinner();
+  fileInput.addEventListener('change', () => {
+    const f = fileInput.files && fileInput.files[0];
+    if (!f) return;
+    setHidden(err, true);
+    if (f.size > 8192) {
+      setText(err, 'That file is too big to be a WireGuard config (8 KB limit).');
+      setHidden(err, false);
+      fileInput.value = '';
+      return;
+    }
+    const rd = new FileReader();
+    rd.onload = () => {
+      ta.value = String(rd.result || '');
+      setText(fileName, `Loaded ${f.name}`);
+      setHidden(fileName, false);
+    };
+    rd.onerror = () => {
+      setText(err, 'Couldn’t read that file — try copying and pasting it instead.');
+      setHidden(err, false);
+    };
+    rd.readAsText(f);
+  });
+  openSheet({
+    type: 'homevpn',
+    title: 'Set up Home VPN',
+    body: [
+      el('div', { class: 'sheet-form' },
+        el('p', { class: 'sheet-text' }, 'Your home router can give you a WireGuard file (usually ends in .conf). Open your router’s WireGuard or VPN page, download a config for a new device, then paste its text here or choose the file.'),
+        el('label', { class: 'field-label', for: 'hv-name' }, 'Name (optional)'),
+        nameInput,
+        el('label', { class: 'field-label', for: 'hv-config' }, 'WireGuard config'),
+        fileLabel, fileInput, fileName,
+        ta,
+        el('p', { class: 'field-hint' }, 'Paste the whole file, including [Interface] and [Peer]. Keys stay on Mochi and are never logged.'),
+        err, spinner.row),
+    ],
+    actions: [
+      { label: 'Save & connect', kind: 'primary', id: 'hv-submit', onClick: submit },
+      { label: 'Cancel', kind: 'ghost', onClick: closeSheet },
+    ],
+  });
+  const seq = U.sheet && U.sheet.seq;
+
+  async function submit() {
+    const btn = $('#hv-submit');
+    if (!btn || btn.disabled) return;
+    const cfg = String(ta.value || '').trim();
+    setHidden(err, true);
+    setText(err, '');
+    if (!cfg) {
+      setText(err, 'Paste your WireGuard config, or choose the .conf file your home router gave you.');
+      setHidden(err, false);
+      ta.focus();
+      return;
+    }
+    if (cfg.length > 8192) {
+      setText(err, 'That config is too big — WireGuard files are usually under 1 KB.');
+      setHidden(err, false);
+      return;
+    }
+    if (!/\[Interface\]/.test(cfg) || !/\[Peer\]/.test(cfg) || !/PrivateKey\s*=/.test(cfg) || !/Endpoint\s*=/.test(cfg)) {
+      setText(err, 'That doesn’t look like a complete WireGuard file. Paste the whole file — it needs [Interface], [Peer], a PrivateKey and an Endpoint.');
+      setHidden(err, false);
+      ta.focus();
+      return;
+    }
+    const name = String(nameInput.value || '').trim() || 'Home VPN';
+    btn.disabled = true;
+    setText(btn, 'Saving…');
+    spinner.show('Adding your Home VPN…');
+    const oldErr = S.state.vpn && S.state.vpn.error;
+    const before = new Set(((S.state.vpn && S.state.vpn.profiles) || []).map((p) => p.id));
+    const start = Date.now();
+    try {
+      await api('vpn.import', { provider: 'wireguard', name, config: cfg });
+    } catch (e) {
+      spinner.hide();
+      btn.disabled = false;
+      setText(btn, 'Save & connect');
+      setText(err, e && (e.offline || e.code === 'offline') ? 'Can’t reach Mochi right now — try again.' : 'Couldn’t send that VPN file — try again.');
+      setHidden(err, false);
+      return;
+    }
+    let profile = null, failure = '';
+    while (Date.now() - start < 20000) {
+      await sleep(650);
+      if (!U.sheet || U.sheet.seq !== seq) return;
+      let st;
+      try { st = await api('state'); } catch (e) { continue; }
+      applyState(st);
+      render();
+      const v = st.vpn || {};
+      const prof = (v.profiles || []).find((p) => !before.has(p.id));
+      if (prof) { profile = prof; break; }
+      if (v.error && (Date.now() - start > 1500 || v.error !== oldErr)) { failure = v.error; break; }
+    }
+    if (!U.sheet || U.sheet.seq !== seq) return;
+    if (!profile) {
+      spinner.hide();
+      btn.disabled = false;
+      setText(btn, 'Save & connect');
+      setText(err, failure ? vpnErrorText(failure) : 'Mochi didn’t finish adding that VPN. Check the file and try again.');
+      setHidden(err, false);
+      return;
+    }
+    spinner.show('Home VPN saved — connecting…');
+    try {
+      await api('vpn.connect', { id: profile.id });
+    } catch (e) {
+      spinner.hide();
+      btn.disabled = false;
+      setText(btn, 'Save & connect');
+      setText(err, e && (e.offline || e.code === 'offline')
+        ? 'Home VPN is saved, but Mochi is offline right now. Connect from the VPN screen when you’re back.'
+        : 'Home VPN is saved, but couldn’t connect. Try Connect on the VPN screen.');
+      setHidden(err, false);
+      return;
+    }
+    if (U.sheet && U.sheet.seq === seq) closeSheet();
+    toast('Home VPN is set up — connecting your VPN now.', 2400);
+    tick();
+    schedulePoll(350);
+  }
 }
 
 /* ---------- install as app ---------- */
@@ -1348,7 +2100,8 @@ async function checkPortal() {
 function openSheet({ type, title, body, actions, focus }) {
   syncViewport();
   U.lastFocus = document.activeElement;
-  U.sheet = { type: type || 'generic' };
+  U.sheetSeq = (U.sheetSeq || 0) + 1;
+  U.sheet = { type: type || 'generic', seq: U.sheetSeq };
   U.adminToken = (U.adminToken || 0) + 1;
   U.updateCheckToken = (U.updateCheckToken || 0) + 1;
   U.updateChecking = false;
@@ -1405,7 +2158,7 @@ function setSheetError(msg) {
 }
 
 /* ---------- routing ---------- */
-const SCREENS = ['home', 'networks', 'dns', 'settings'];
+const SCREENS = ['home', 'networks', 'protection', 'vpn', 'dns', 'settings'];
 function route() {
   let name = (location.hash || '#home').replace(/^#\/?/, '');
   if (!SCREENS.includes(name)) name = 'home';
@@ -1428,6 +2181,11 @@ window.addEventListener('hashchange', () => {
 /* ---------- wiring ---------- */
 function wire() {
   $$('[data-go]').forEach((b) => b.addEventListener('click', () => go(b.dataset.go)));
+  $('#row-protection').addEventListener('click', () => go('#protection'));
+  $('#row-vpn').addEventListener('click', () => go('#vpn'));
+  $('#row-add-mullvad').addEventListener('click', openMullvadSheet);
+  $('#row-add-home').addEventListener('click', openHomeVpnSheet);
+  $('#btn-blocklist-update').addEventListener('click', updateBlocklist);
   $('#row-dns').addEventListener('click', () => go('#dns'));
   $('#row-settings-dns').addEventListener('click', () => go('#dns'));
   $('#row-networks').addEventListener('click', () => go('#networks'));
@@ -1442,7 +2200,23 @@ function wire() {
   });
   $('#portal-recheck').addEventListener('click', checkPortal);
 
+  $('#saved-list').addEventListener('click', (e) => {
+    const row = e.target.closest('button[data-saved-ssid]');
+    if (!row) return;
+    const ssid = row.dataset.savedSsid;
+    const saved = (S.state.saved_networks || []).find((s) => s.ssid === ssid);
+    openTrustSheet(ssid, saved ? !!saved.trusted : false);
+  });
   $('#net-list').addEventListener('click', (e) => {
+    const chip = e.target.closest('.trust-chip');
+    if (chip) {
+      const n = (S.state.networks || [])[Number(chip.dataset.trustIdx)];
+      if (n) {
+        const saved = (S.state.saved_networks || []).find((s) => s.ssid === n.ssid);
+        openTrustSheet(n.ssid, saved ? !!saved.trusted : n.trusted === true);
+      }
+      return;
+    }
     const row = e.target.closest('button[data-idx]');
     if (!row) return;
     const n = (S.state.networks || [])[Number(row.dataset.idx)];

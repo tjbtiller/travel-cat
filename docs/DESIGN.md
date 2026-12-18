@@ -448,6 +448,18 @@ and shows a "you can always come back" note).
 - Saved network trust (tap a saved network → Trusted / Untrusted; `network.trust.set`;
   §4) and the plain-language VPN screen (Home WireGuard `.conf` import + Mullvad
   account number setup, connect/disconnect, `vpn.*` ops; §4)
+- **Protection & VPN UI (2026-12-18):** Home rows **Protection** and **VPN** open plain-language
+  screens. Protection shows Strict ON / Home · lighter / Paused, live-or-fallback blocklist
+  entries, an explainer (spyware & malware, phishing & scams, ads & trackers) and
+  "Update blocklist now" (`blocklist.update`); onboarding stays short with no protection setup
+  — untrusted networks are protected automatically and trusted home networks are lighter.
+  Saved networks list on the Wi-Fi picker (tap to toggle Home vs Public in a confirmation
+  sheet); saved scan rows carry a `Home`/`Strict` chip. VPN lists saved profiles (provider,
+  name, Connected/Connecting/Off, Connect/Disconnect, Forget); adding Mullvad asks only for
+  the 16-digit account number and optional country, and Home VPN accepts a pasted or uploaded
+  WireGuard `.conf`. The kill-switch note is in plain words, and Tailscale is an honest
+  "needs a USB stick" disclosure (not a toggle). All sheets share the visualViewport-scroll
+  engine, plain error/loading states, and 320×300 scroll reachability.
 - Show me around again (walkthrough replay)
 
 **Basic** (+):
