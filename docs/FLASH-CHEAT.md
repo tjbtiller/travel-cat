@@ -167,6 +167,9 @@ Print A6, then the `docs/gift-card.md` quality gates (scan from paper, two phone
   Wireless (`encryption=psk2` + key on both `default_radio*`), or add the PWA row before gifting.
 - **Bricked** → OEM u-boot TFTP recovery restores stock (RESEARCH §4; needs Cudy's stock firmware — download it to
   `images/upstream/cudy/` before bench day). No case opening.
+- **After an OTA update** (`docs/OTA.md`): the cat is back on its previous version by itself and says so → it rolled
+  back, nothing to do. It is up but the app shows "needs Tyler" → `logread | grep -E 'tc-ota|upgrade'`,
+  `cat /etc/travelcat/ota-state.json`, then re-flash by cable (§3). It does not come up at all → TFTP recovery (above).
 
 ## 10. Decisions to confirm today
 
@@ -176,6 +179,7 @@ Print A6, then the `docs/gift-card.md` quality gates (scan from paper, two phone
    `tools/gen-identity.sh --force --ssid-a "…" --ssid-b "…"` (no Wi-Fi password is regenerated — APs stay open) and a rebuild.
 3. **Root password** is whatever you type in §4 — one per unit.
 
-After ANY rebuild: re-run `tools/simulate-firstboot.sh all` (2 min) and
-`tools/simulate-tcstate.sh` (2 min, the engine on the image's own userland), and refresh the
+After ANY rebuild: re-run `tools/simulate-firstboot.sh all` (2 min),
+`tools/simulate-tcstate.sh` (2 min, the engine on the image's own userland) and
+`tools/simulate-ota.sh` (3 min, the updater against a local mock channel), and refresh the
 shas in `docs/IMAGE-MANIFEST.md` §1 — a rebuild silently invalidates both.

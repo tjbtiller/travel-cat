@@ -797,6 +797,7 @@ act_ota_auto() {   # the auto-update switch (PWA): persists in uci
 	*) log "action refused: ota.auto needs auto true|false"; return ;;
 	esac
 	cfg_commit
+	/usr/bin/tc-ota status >/dev/null 2>&1   # the PWA reads the status file: show the new switch at once
 }
 
 drain_actions() {

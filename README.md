@@ -23,13 +23,16 @@ docs/
   BUILD-PLAN.md   Dec 16 execution plan, bench checklist, owner decisions
   IMAGE-MANIFEST.md  What was built, from what, and what is proven vs bench-only
   FLASH-CHEAT.md  The Dec 16 bench card: flash, first boot, checks, re-arm, fallbacks
+  OTA.md          How every cat updates itself: signed channel, five checks, keep-config, rollback
   USB-MODES.md    What the one USB port can do: ethernet uplink, phone tether, LTE, media stick — verified 25.12.6 package names + realistic throughput
 web/              The PWA (vanilla JS, no build toolchain, uhttpd-served)
 files/            OpenWrt image overlay: board.d identity hook, uci-defaults, init scripts, the
-                  state engine (tc-state), CGI bridge
+                  state engine (tc-state), the updater (tc-ota), CGI bridge
 identities/       Per-unit identity templates + generator (APs open, no PSK; identities gitignored)
-tools/            Off-device helpers (identity generator, image builder, headless first-boot
-                  simulator, headless state-engine simulator, card QR/SVG pipeline)
+tools/            Off-device helpers (identity generator, image builder, headless first-boot /
+                  state-engine / OTA simulators, release publisher + upstream watcher, card QR/SVG)
+keys/             The OTA release key's public half (the secret stays on the build host)
+VERSION           The release name people see; `tools/bump-version.sh`
 ```
 
 ## Status (2026-12-18)
@@ -47,9 +50,19 @@ exceed the 16 MB flash and are documented as USB-extroot-only, not shipped. Spec
 `docs/DESIGN.md` §2.4/§3.3/§4, checks in `docs/BUILD-PLAN.md` and
 `docs/BENCH-DAY-RUNBOOK.org`; ceilings measured on unit A.
 
+**Autonomous OTA** (2026-12-18): `/usr/bin/tc-ota` keeps every cat on the newest signed
+Travel Cat image by itself — nightly in the quiet hour, five checks before a flash, settings
+kept, judged after the reboot, rolled back when not well. `tools/publish-ota.sh` cuts a
+release only with all three simulators green; `tools/watch-upstream.sh` (hourly user timer)
+rebuilds for a new OpenWrt 25.12.x and publishes without anyone. Proven headless by
+`tools/simulate-ota.sh`; the unit-A end-to-end test and the one-time channel set-up are in
+`docs/OTA.md`.
+
 ## Constraints the whole repo obeys
 
 - The giftees never see a terminal, an IP address, or a settings wall.
 - No secrets in git: the APs ship open (no Wi-Fi PSK is generated); the root password is set by hand on the bench.
-- No blind auto-flash, ever. Updates are one-click, in the PWA, with the user watching.
+- Updates are autonomous and signed (owner ruling 2026-12-18): nothing flashes that did not pass
+  five checks, nothing the giftee set up is lost, and a version that is not well goes back by
+  itself (`docs/OTA.md`).
 - Cat personality lives in the icon, mascot, and microcopy. Everything else stays quiet.

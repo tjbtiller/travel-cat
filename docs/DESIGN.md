@@ -15,7 +15,10 @@ Audience: four non-technical iPhone users (two couples), gift context, zero supp
 Non-negotiables:
 1. The giftee never sees a terminal, an IP address, or a settings wall.
 2. The giftee's entry point is a **gift card with two QR codes** (join wifi → open `travel.cat`).
-3. The device **cannot silently reflash itself**. All updates are one-click and watched.
+3. The cat **updates itself** (owner ruling 2026-12-18: "it just has to work. no fuss" —
+   supersedes "cannot silently reflash itself"). One signed channel; five checks before a
+   flash; the quiet hour; every setting kept; judged after the reboot and rolled back when
+   not well. Nobody clicks, nobody configures — `docs/OTA.md`.
 4. Cat personality in icon/mascot/microcopy; restraint everywhere else. Linear-clean.
 5. **Owner credentials are never embedded.** Nothing that leaves this bench contains a password to Tyler's own networks — not baked at build, not hidden in a partition, not shipped in a seed list. A lost or stolen gift router must be worthless against his home.
 
@@ -414,21 +417,38 @@ free, 580 MHz single core; measured on unit A 2026-12-18):
   → `system.@system[0].zonename`/`timezone` mapping table) — no geo-IP needed, works
   in airplane mode.
 
-### 4.1 Update policy — "never blind, never mid-trip"
+### 4.1 Update policy — "it updates itself, and never makes things worse"
 
-- **No automatic flashing. Ever.** A travel router must not reflash itself in a hotel
-  at 11 pm; a failed flash mid-trip is a dead gift.
-- Nightly: `opkg update` (package-list refresh only) — `apk update` on 25.12, which has no opkg.
-- Weekly (and on PWA open, cached): release check — fetch the latest 25.12.x version
-  string from downloads.openwrt.org metadata; compare to running version
-  (`ubus call system board`).
-- New version → **amber chip in the PWA: "Update available"** → tap →
-  settings card explains what it does → **"Update now"** → sysupgrade (keep-settings
-  default **on**; our config lives in `/etc/config/travelcat` + uci, which survive
-  sysupgrade; `/etc/travelcat/unit.json` survives by design) with a progress screen
-  and a 5-minute watch-dog that flags failure honestly. The giftee can also just
-  ignore it — nagging is capped at one chip, never a modal.
-- Package security updates: same flow, one button, explicit list shown before install.
+*Supersedes the 2026-12-14 policy ("never blind, never mid-trip", one-click updates) by the
+owner's ruling of 2026-12-18. Full design, schema, contract and procedures: `docs/OTA.md`.*
+
+- **One signed channel carries everything.** Upstream OpenWrt point releases are rebuilt into
+  the Travel Cat image and published there; every Travel Cat change rides the same rebuild.
+  A device asks "is there a newer Travel Cat" — a `build_id` in a usign-signed manifest answers.
+  `apk` package upgrades are not a path: a release's feed is frozen, fixes come as the next
+  point release, i.e. as an image.
+- **Nothing flashes unverified.** Signature against the key in ROM; build newer than the
+  running one, never one this cat rolled back from; the board matches; size and sha256 as
+  signed; `sysupgrade -T` (the image's own validator). `sysupgrade` then runs **keeping the
+  configuration** — never `-n`, never `-F`: cat name, joined networks and their keys, the
+  root password, every setting survive (the keep list is exactly `/etc/config/travelcat` and
+  `/etc/travelcat/ota-state.json`; identity and stamp live in ROM).
+- **Never mid-trip, never surprising.** The nightly pass waits for a synced clock, runs in the
+  quiet hour (default 03:00 local, a minute of its own plus 0–9 random minutes), and skips a
+  cat whose walkthrough is unfinished, one whose owner is in a captive portal or has the app
+  open, one with an update already in flight, or one with no uplink (it tries again next night).
+- **Judged after the reboot.** Within 15 minutes the new image must come up healthy by itself
+  (engine writing its state, app served, `travel.cat` resolved, an AP up — the uplink is never
+  judged). If it does not, or it keeps rebooting, the updater goes back to the previous
+  release from the channel and withdraws the bad build for that cat. The hardware has one
+  firmware partition and no dual boot, so an image that does not boot at all is the one case
+  software cannot undo: that is Cudy's u-boot TFTP recovery (RESEARCH §4).
+- **The PWA shows, never nags:** "Up to date · checked <when>", "Update available" with a
+  *Check now* link, an *Update now* button (the same verified step, now) and an *Auto-update*
+  switch (on). A failure is one calm sentence, never a modal (§5, `docs/OTA.md` §5).
+- Nobody operates it: an hourly timer on the build host rebuilds for a new 25.12.x, runs all
+  three simulators, publishes to `beta` and promotes to `stable` after a soak
+  (`tools/watch-upstream.sh`).
 
 ---
 
@@ -464,8 +484,11 @@ and shows a "you can always come back" note).
 
 **Basic** (+):
 - Status light switch (LED night mode; `led.set`)
-- Software update: check, release/package list, "Update now" (`update.check` /
-  `update.install`; admin-gated by the side switch)
+- Software update: "Up to date · checked <when>" / "Update available", *Check now*, *Update now*,
+  the auto-update switch (`ota.check` / `ota.install` / `ota.auto`; no admin grant — it is the
+  same verified step the cat takes by itself). *(UI piece pending — `docs/OTA.md` §5 has the
+  contract; it belongs in Simple: a giftee never opens Basic to learn the cat is current. The
+  old package-list ops `update.check` / `update.install` are superseded and go with it.)*
 - **Still to build from the design:** AP channel / bandwidth, band toggles, timezone
   override, hotel-network tips card, speed chip.
 - **Gap (owner decision pending):** no "Wi-Fi password" row exists yet, although the
@@ -618,7 +641,9 @@ single amber note + one retry button; never a red wall of error text. The cat lo
   JSON), `POST tc-api?op=<action>` (dns.set, network.join, network.forget, network.scan,
   portal.check, reboot, update.check, update.install, walkthrough.done, rename, tier.set,
   led.set, admin.request, network.trust.set, vpn.import, vpn.mullvad.setup,
-  vpn.connect, vpn.disconnect, vpn.forget, **blocklist.update**).
+  vpn.connect, vpn.disconnect, vpn.forget, **blocklist.update**, ota.check, ota.install,
+  ota.auto). `ota.*` drive `/usr/bin/tc-ota` (`docs/OTA.md`); `GET state` carries its status as
+  the top-level `ota` object.
   The UX pass (2026-12-18) added `joining`, `tier`, `led_night`, `family_name`,
   `walkthrough_done` and `ota` to the state answer, made `GET state` a single jq over cached
   files (~0.15 s on unit A, down from ~0.33 s), and made the PWA durable across a lost or

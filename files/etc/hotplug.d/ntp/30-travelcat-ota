@@ -1,0 +1,9 @@
+#!/bin/sh
+# 30-travelcat-ota — the clock marker tc-ota waits for (docs/OTA.md). BusyBox ntpd runs the ntp
+# hotplug chain after every time step and stratum change (the stock 25-dnsmasqsec and
+# 25-travelmate ride the same events). Until this file exists the clock is only the image's
+# build date, so the nightly update pass does not trust it: it would fire at any real hour.
+[ "$ACTION" = step ] || [ "$ACTION" = stratum ] || exit 0
+case "${stratum:-2}" in ''|*[!0-9]*) exit 0 ;; esac
+[ "${stratum:-2}" -lt 16 ] || exit 0
+mkdir -p /var/run/travelcat && touch /var/run/travelcat/ntp.synced

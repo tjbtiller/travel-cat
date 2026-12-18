@@ -1,0 +1,409 @@
+#!/bin/sh
+# tc-ota — Travel Cat's updater (DESIGN §4.1, docs/OTA.md).
+#
+# ONE signed channel carries everything a newer Travel Cat image is: upstream OpenWrt point
+# releases (rebuilt into our image) and every Travel Cat change. Nothing here decides what is
+# new — the signed manifest's build_id does — and nothing is ever flashed unless ALL of these
+# pass, in this order:
+#   1. the manifest's usign (Ed25519) signature, against /etc/travelcat/ota.pubkey from ROM
+#   2. build_id newer than the running one, not rolled back before, min_build satisfied
+#   3. the board the manifest names is this board
+#   4. the image's size and sha256 are the manifest's
+#   5. sysupgrade -T: the image's own validator (board, compat_version, metadata)
+# then `sysupgrade` KEEPS the configuration (never -n, never -F): cat name, uplinks, trusted
+# networks, the root password and /etc/config/travelcat all ride over in the backup archive.
+#
+# After the reboot, `tc-ota postboot` settles the update: the new image has HEALTH_WAIT seconds
+# to come up healthy (tc-state alive, the app served, travel.cat resolved, an AP up). If it
+# does not — or it keeps rebooting — the updater fetches the PREVIOUS release's signed manifest
+# from the channel and goes back, and the bad build is never offered to this cat again.
+#
+# Usage: tc-ota run        the nightly pass (cron): gates, check, install when there is one
+#        tc-ota check      ask the channel now; never installs
+#        tc-ota install    install what the channel offers now, through the same five gates
+#        tc-ota postboot   at boot: settle a pending update (confirm it, or roll back)
+#        tc-ota cron       (re)install the nightly crontab line
+#        tc-ota status     the status JSON, as tc-api serves it
+#        tc-ota health     what postboot checks, for the bench
+#        tc-ota unblock <build_id>   owner: offer a rolled-back build to this cat again
+#
+# State: /var/run/travelcat/ota.json (tmpfs; merged into state.json for the PWA) and
+# /etc/travelcat/ota-state.json (flash; the only file of ours an upgrade keeps). Written whole
+# or not at all, and only when something changed.
+#
+# Truth this box lacks: BusyBox has no timeout(1), so every wait lives inside curl or sleep;
+# the clock is the image's build date until ntpd fires the ntp hotplug chain
+# (/etc/hotplug.d/ntp/30-travelcat-ota writes $SYNC), so the nightly pass never trusts it before.
+
+RUN=/var/run/travelcat
+STATUS=$RUN/ota.json
+LOG=$RUN/ota.log
+LOCK=$RUN/ota.lock
+SYNC=$RUN/ntp.synced
+UI=$RUN/ui/active          # touched by tc-api (unprivileged) on every state read: someone has the app open
+ENGINE=$RUN/state.json
+UPD_RUNNING=$RUN/update.running   # tc-state's flag: rapid LED + "update running" in state.json
+
+ROM=/etc/travelcat
+VERSION=$ROM/version.json
+PUBKEY=$ROM/ota.pubkey
+UNIT=$ROM/unit.json
+FSTATE=$ROM/ota-state.json
+
+WORK=/tmp/travelcat-ota
+IMG=$WORK/image.bin
+MEMINFO=${TC_OTA_MEMINFO:-/proc/meminfo}
+
+DEFAULT_URL='https://github.com/tjbtiller/travel-cat-ota/releases/download'
+HOUR=${TC_OTA_HOUR:-$(uci -q get travelcat.config.ota_hour 2>/dev/null)}
+HOUR=${HOUR:-3}                    # quiet hour, local time
+JITTER=${TC_OTA_JITTER:-540}       # random extra seconds inside that hour
+HEALTH_WAIT=${TC_OTA_HEALTH_WAIT:-900}
+POLL=${TC_OTA_POLL:-30}
+UI_IDLE=${TC_OTA_UI_IDLE:-900}     # the app was used in the last 15 min: leave the cat alone
+LOG_MAX=64                         # KiB of log kept in tmpfs
+FDEFAULT='{"schema":1,"pending":null,"blocked":[],"seen":null,"last_check":null,"last_applied":null,"last_applied_version":null,"outcome":null,"problem":null}'
+NL='
+'
+
+now() { date +%s; }
+cfg() { uci -q get "travelcat.config.$1" 2>/dev/null; }
+age() { [ -e "$1" ] && echo $(( $(now) - $(date -r "$1" +%s 2>/dev/null || echo 0) )) || echo 999999; }
+
+log() {   # syslog (the ring) and a capped file (what the ring has already lost)
+	logger -t tc-ota "$*"
+	[ -d "$RUN" ] || return 0
+	echo "$(date '+%F %T') $*" >> "$LOG"
+	[ "$(wc -c < "$LOG")" -gt $((LOG_MAX * 1024)) ] && tail -n 200 "$LOG" > "$LOG.tmp" && mv -f "$LOG.tmp" "$LOG"
+}
+
+# ---- flash state -----------------------------------------------------------------------------------------
+st_load() {
+	[ -s "$FSTATE" ] || printf '%s\n' "$FDEFAULT" > "$FSTATE"
+	jq -e 'type == "object" and (.schema == 1)' "$FSTATE" >/dev/null 2>&1 || printf '%s\n' "$FDEFAULT" > "$FSTATE"
+}
+st_set() {   # st_set <filter> [jq options…]: the file changes only when the result differs, never to a broken one
+	local f=$1; shift
+	jq "$@" "$f" "$FSTATE" > "$FSTATE.tmp" 2>/dev/null || { rm -f "$FSTATE.tmp"; return 1; }
+	cmp -s "$FSTATE.tmp" "$FSTATE" && rm -f "$FSTATE.tmp" || mv -f "$FSTATE.tmp" "$FSTATE"
+}
+pending() { jq -c '.pending // empty' "$FSTATE" 2>/dev/null; }
+
+# ---- what this cat is ------------------------------------------------------------------------------------
+vget() { jq -r "$1" "$VERSION" 2>/dev/null; }
+my_build() {
+	local b; b=$(vget .build_id)
+	case "$b" in ''|*[!0-9]*|null) echo 0 ;; *) echo "$b" ;; esac
+}
+cur_json() {   # the running image's stamp; an image without one predates the updater
+	jq -c '{version, build_id, openwrt, commit}' "$VERSION" 2>/dev/null || echo '{"version":null,"build_id":0,"openwrt":null,"commit":null}'
+}
+unit_id() { jq -r '.unit // empty' "$UNIT" 2>/dev/null; }
+board() { cat /tmp/sysinfo/board_name 2>/dev/null; }
+
+# ---- the status the PWA reads ----------------------------------------------------------------------------
+publish() {   # $1 = busy (checking|downloading|verifying|installing|settling) or empty
+	local f
+	mkdir -p "$RUN"
+	f=$(cat "$FSTATE" 2>/dev/null) || f=$FDEFAULT
+	[ -n "$f" ] || f=$FDEFAULT
+	# what the last check saw is on flash, so "Update available" survives a reboot too
+	jq -n --argjson f "$f" --argjson cur "$(cur_json)" --arg unit "$(unit_id)" --arg channel "$(cfg ota_channel)" \
+	      --arg auto "$(cfg ota_auto)" --arg busy "${1:-}" '
+		$f | del(.schema, .seen, .pending, .blocked)
+		    | .auto = ($auto != "0") | .supported = ($unit != "")
+		    | .unit = (if $unit == "" then null else $unit end)
+		    | .channel = (if $channel == "" then "stable" else $channel end)
+		    | .current = $cur
+		    | .available = (if ($f.seen.build_id // 0) > $cur.build_id and (($f.blocked // []) | index($f.seen.build_id) | not)
+		                    then $f.seen else null end)
+		    | .busy = (if $busy == "" then null else $busy end)' \
+	  > "$STATUS.tmp" 2>/dev/null && mv -f "$STATUS.tmp" "$STATUS"
+}
+finish() {   # finish <exit code>: status is current; the lock was this process's fd 9
+	publish ""
+	rm -rf "$WORK"
+	exit "$1"
+}
+
+# ---- gates -----------------------------------------------------------------------------------------------
+lock() {   # one updater at a time (cron, the engine's actions, postboot): the lock is this process's fd 9
+	mkdir -p "$RUN"
+	exec 9>>"$LOCK"
+	flock -n 9 || { log "busy: another update pass holds the lock"; exit 75; }
+}
+url_ok() {   # the channel is https — or plain http on loopback, which is only ever the bench's mock channel
+	case "$1" in
+	https://*) return 0 ;;
+	http://127.*|http://localhost[:/]*|http://\[::1\][:/]*) return 0 ;;
+	esac
+	return 1
+}
+base_url() { local b; b=$(cfg ota_url); echo "${b:-$DEFAULT_URL}" | sed 's|/*$||'; }
+clock_synced() { [ -f "$SYNC" ]; }
+in_window() { [ "${TC_OTA_HOUR_NOW:-$(date +%H)}" = "$(printf '%02d' "$HOUR")" ]; }
+ui_quiet() { [ "$(age "$UI")" -ge "$UI_IDLE" ]; }
+user_mid_signin() { [ "$(jq -r .state "$ENGINE" 2>/dev/null)" = PORTAL ]; }
+setup_done() { [ "$(cfg walkthrough_done)" = 1 ]; }
+room_for() {   # $1 = bytes: RAM for the image and the upgrade's ramdisk, and /tmp to hold it
+	local mem tmp
+	mem=$(awk '/^MemAvailable:/ {print $2}' "$MEMINFO" 2>/dev/null)
+	tmp=$(df -k /tmp 2>/dev/null | awk 'NR == 2 {print $4}')
+	[ "${mem:-0}" -ge $((16384 + $1 / 1024)) ] && [ "${tmp:-0}" -ge $((2048 + $1 / 1024)) ]
+}
+
+# ---- the channel -----------------------------------------------------------------------------------------
+fetch() { curl -sSL -f --connect-timeout 20 --max-time "$2" -o "$1" "$3" 2>>"$LOG"; }
+fetch_signed() {   # $1 = manifest url, $2 = destination (default $WORK/manifest.json); FETCH = unreachable | unsigned
+	local m=${2:-$WORK/manifest.json}
+	FETCH=unreachable
+	fetch "$m" 90 "$1" && fetch "$m.sig" 60 "$1.sig" || return 1
+	FETCH=unsigned
+	usign -V -q -p "$PUBKEY" -m "$m" -x "$m.sig" 2>/dev/null
+}
+num() { case "$1" in ''|*[!0-9]*|null) echo 0 ;; *) echo "$1" ;; esac; }
+blocked() { jq -e --argjson b "$1" '(.blocked // []) | index($b) != null' "$FSTATE" >/dev/null 2>&1; }
+
+problem_for() {   # one calm sentence per outcome; the PWA shows it as it is
+	case $1 in
+	unsigned|insecure) echo "The update channel did not pass its security check. Nothing was changed." ;;
+	malformed|board) echo "The update channel answered with something this cat cannot use. Nothing was changed." ;;
+	too-old) echo "This cat is too far behind to update itself. Tyler will update it by cable." ;;
+	blocked) echo "That update was withdrawn. This cat stays on the previous version until a newer one arrives." ;;
+	image) echo "The update file did not match what was signed. Nothing was changed." ;;
+	validator) echo "This cat cannot take that update. Nothing was changed." ;;
+	space) echo "Not enough free memory to update right now. Nothing was changed." ;;
+	unsupported) echo "This cat has no identity, so it cannot update itself." ;;
+	nostart) echo "The update could not start. Nothing was changed." ;;
+	unfinished) echo "The update did not finish. This cat needs Tyler." ;;
+	rolledback) echo "The new version did not settle, so this cat went back to the previous one." ;;
+	*) echo "" ;;
+	esac
+}
+outcome_for() {
+	case $1 in
+	ok) echo update-available ;;
+	same) echo up-to-date ;;
+	unreachable) echo unreachable ;;
+	blocked|too-old|unsigned|insecure|malformed|board) echo failed ;;
+	*) echo "" ;;
+	esac
+}
+
+do_check() {   # -> RC: ok (an update is on offer) | same | older | unreachable | unsigned | malformed | board | too-old | blocked | insecure
+	local m=$WORK/manifest.json base bid seen url
+	base=$(base_url)
+	RC=insecure
+	url_ok "$base" || { log "refused: channel '$base' is not https"; return 0; }
+	RC=unreachable
+	mkdir -p "$WORK"
+	fetch_signed "$base/$(cfg ota_channel)/latest.json" || { RC=$FETCH; [ "$RC" != unreachable ] || log "check: the channel is unreachable"; return 0; }
+	RC=malformed
+	[ "$(jq -r '.schema // ""' "$m")" = 1 ] && [ "$(jq -r '.product // ""' "$m")" = travel-cat ] || return 0
+	bid=$(jq -r '.build_id // ""' "$m")
+	[ -n "$bid" ] && [ "$bid" = "$(num "$bid")" ] && [ -n "$(image_entry "$m")" ] || return 0
+	RC=board
+	[ "$(jq -r '.board // ""' "$m")" = "$(board)" ] || { log "refused: manifest is for '$(jq -r '.board' "$m")', this cat is '$(board)'"; return 0; }
+	seen=$(jq -c --arg key "$(unit_id)" '{build_id, version, notes: (.notes // ""), size: .units[$key].size}' "$m")
+	RC=too-old
+	[ "$(my_build)" -ge "$(num "$(jq -r '.min_build // 0' "$m")")" ] || return 0
+	RC=blocked
+	blocked "$bid" && return 0
+	[ "$bid" -gt "$(my_build)" ] || { st_set '.seen = null'; RC=same; return 0; }   # same or older: nothing to do
+	st_set ".seen = $seen"
+	RC=ok
+	# the channel may move one day: a signed manifest is the only thing allowed to say so
+	url=$(jq -r '.url // ""' "$m")
+	if [ -n "$url" ] && url_ok "$url" && [ "${url%/}" != "$(cfg ota_url)" ]; then
+		uci set travelcat.config.ota_url="${url%/}"; uci commit travelcat; chmod 0644 /etc/config/travelcat
+		log "channel moved to ${url%/}"
+	fi
+	return 0
+}
+
+record_check() {   # "Checked <when>" survives reboots: one small flash write per check, fewer when nothing changed
+	local last out
+	[ "$RC" != insecure ] || return 0   # a refused configuration is not a check
+	last=$(jq -r '.last_check // 0' "$FSTATE"); out=$(outcome_for "$RC")
+	[ "$out" = "$(jq -r '.outcome // ""' "$FSTATE")" ] && [ $(( $(now) - ${last:-0} )) -lt 3600 ] && return 0
+	st_set ".last_check = $(now) | .outcome = (if \$o == \"\" then null else \$o end) | .problem = (if \$p == \"\" then null else \$p end)" \
+	       --arg p "$(problem_for "$RC")" --arg o "$out"
+}
+
+# ---- install: gates 4 and 5, then the flash --------------------------------------------------------------
+image_entry() {   # $1 = manifest -> this unit's "file sha256 size", or nothing (no identity, or none for it)
+	jq -r --arg key "$(unit_id)" '.units[$key] | select(.file? and .sha256? and (.size | type) == "number")
+	        | [.file, .sha256, (.size | tostring)] | join(" ")' "$1" 2>/dev/null
+}
+release_dir() { echo "$1/$(jq -r '.path // ""' "$2")"; }   # <base> <manifest> -> where its files live
+get_image() {   # $1 = manifest path, $2 = base -> IMG, verified against the manifest; RC = unsupported | space | image
+	local m=$1
+	RC=ok
+	set -- $(image_entry "$m") "$2"
+	[ -n "${1:-}" ] && [ -n "$4" ] || { RC=unsupported; return 1; }
+	room_for "$3" || { RC=space; return 1; }
+	publish downloading
+	fetch "$IMG.part" 1800 "$(release_dir "$4" "$m")/$1" || { rm -f "$IMG.part"; RC=image; return 1; }
+	mv -f "$IMG.part" "$IMG"
+	publish verifying
+	[ "$(wc -c < "$IMG" | tr -d ' ')" = "$3" ] && [ "$(sha256sum "$IMG" | cut -d' ' -f1)" = "$2" ] || { RC=image; return 1; }
+	return 0
+}
+flash() {   # $1 = image: gate 5, then the upgrade itself, settings kept. Returns only when it did not start.
+	publish installing
+	sysupgrade -T "$1" >>"$LOG" 2>&1 || { RC=validator; return 1; }
+	sync
+	echo "$(awk '{print int($1)}' /proc/uptime)" > "$UPD_RUNNING"   # tc-state: rapid LED, "update running"
+	sysupgrade -v "$1" </dev/null >>"$LOG" 2>&1
+	RC=$?
+	# 0 = procd has it: every process here is about to be torn down, and the backup archive already
+	# holds the pending marker. Nothing may "clean up" now — that is what tells the next boot to judge.
+	[ "$RC" -ne 0 ] || exit 0
+	RC=nostart
+	return 1
+}
+mark_pending() {   # $1 = target build, $2 = rollback true|false — on flash BEFORE the flash
+	st_set ".pending = {target: $1, from: $(my_build), started: $(now), boots: 0, rollback: $2}
+	       | .outcome = null | .problem = null | .seen = null"
+}
+refused() {   # nothing was flashed: the pending marker must not survive
+	local p; p=$(problem_for "$RC")
+	st_set '.pending = null | .outcome = "failed" | .problem = (if $p == "" then null else $p end)' --arg p "$p"
+	rm -f "$UPD_RUNNING" "$IMG"
+	log "install refused: $RC"
+}
+do_install() {   # $1 = manifest (already signature-checked), $2 = channel base
+	[ -n "$(unit_id)" ] || { RC=unsupported; return 1; }
+	get_image "$1" "$2" || return 1
+	mark_pending "$(jq -r .build_id "$1")" false
+	flash "$IMG"
+}
+
+# ---- after the reboot ------------------------------------------------------------------------------------
+health() {   # what the new image must do by itself, with no uplink. These are what postboot rolls back on.
+	local lan
+	HEALTH=ok
+	[ -s "$ENGINE" ] && [ "$(age "$ENGINE")" -lt 60 ] || HEALTH="$HEALTH tc-state"
+	[ "$(curl -s -m 5 -o /dev/null -w '%{http_code}' http://127.0.0.1/travelcat/ 2>/dev/null)" = 200 ] || HEALTH="$HEALTH app"
+	curl -s -m 5 'http://127.0.0.1/cgi-bin/tc-api?op=state' 2>/dev/null | jq -e 'type == "object" and has("state")' >/dev/null 2>&1 || HEALTH="$HEALTH api"
+	lan=$(uci -q get network.lan.ipaddr); lan=${lan%%/*}; lan=${lan%% *}
+	nslookup travel.cat 127.0.0.1 2>/dev/null | grep -q "$lan" || HEALTH="$HEALTH dns"
+	ubus -t 5 call network.wireless status 2>/dev/null |
+		jq -e '[.[] | .interfaces[]? | select(.config.mode == "ap" and .up == true)] | length > 0' >/dev/null 2>&1 ||
+		HEALTH="$HEALTH ap"
+	# the uplink is never judged: hotel wifi being down at 3 am says nothing about the image
+	[ "$HEALTH" = ok ]
+}
+pget() { echo "$P" | jq -r "$1"; }   # a field of the pending marker
+
+settled() {   # the new image came up healthy: this is what the cat runs now
+	if [ "$(pget .rollback)" = true ]; then
+		st_set ".pending = null | .seen = null | .outcome = \"rolled-back\" | .problem = \$p
+		       | .last_applied = $(now) | .last_applied_version = \"$(vget .version)\"" --arg p "$(problem_for rolledback)"
+		log "rolled back to build $(pget .target): healthy"
+	else
+		st_set ".pending = null | .seen = null | .outcome = \"updated\" | .problem = null
+		       | .last_applied = $(now) | .last_applied_version = \"$(vget .version)\""
+		log "update to $(vget .version) (build $(pget .target)) is healthy"
+	fi
+}
+
+rollback() {   # $1 = why. The previous release's own signed manifest names the image to go back to.
+	local from
+	from=$(pget .from)
+	log "update to build $(pget .target) did not settle: $1"
+	# offered to this cat never again, whatever happens next
+	st_set '.seen = null | if (.blocked | index($b)) == null then .blocked += [$b] else . end' --argjson b "$(pget .target)"
+	give_up() { st_set '.pending = null | .outcome = "failed" | .problem = $p' --arg p "$(problem_for unfinished)"; rm -f "$IMG"; }
+	[ "$(pget .rollback)" != true ] || { log "the rolled-back image is unhealthy too"; give_up; return 0; }
+	mkdir -p "$WORK"
+	fetch_signed "$(base_url)/v$from/manifest.json" "$WORK/rollback.json" || { log "rollback: previous release not on the channel ($FETCH)"; give_up; return 0; }
+	get_image "$WORK/rollback.json" "$(base_url)" || { log "rollback: image ($RC)"; give_up; return 0; }
+	mark_pending "$from" true
+	flash "$IMG" || give_up
+}
+
+cmd_postboot() {   # an update was in flight when the cat last went down: judge the image that came up
+	local mine boots waited ok=0
+	P=$(pending)
+	[ -n "$P" ] || { publish ""; return 0; }
+	publish settling
+	mine=$(my_build)
+	boots=$(( $(pget .boots) + 1 ))
+	st_set ".pending.boots = $boots"
+	log "boot $boots with an update in flight: target=$(pget .target) from=$(pget .from) running=$mine"
+	if [ "$mine" = "$(pget .target)" ]; then
+		if [ "$boots" -ge 3 ]; then rollback "three boots without settling"; return 0; fi   # it keeps going down
+		waited=0
+		while [ "$waited" -lt "$HEALTH_WAIT" ]; do   # healthy twice in a row, a minute apart, is healthy
+			if health; then ok=$((ok + 1)); else ok=0; fi
+			[ "$ok" -lt 2 ] || break
+			sleep "$POLL"; waited=$((waited + POLL))
+		done
+		if [ "$ok" -ge 2 ]; then settled; else rollback "unhealthy after ${HEALTH_WAIT}s: $HEALTH"; fi
+	elif [ "$mine" = "$(pget .from)" ]; then
+		# still the old image: the upgrade never started. Once may be a power cut before the write.
+		[ "$boots" -lt 2 ] || { st_set '.pending = null | .outcome = "failed" | .problem = $p' --arg p "$(problem_for unfinished)"; log "the update never started"; }
+	else
+		st_set '.pending = null'   # something else was flashed by hand: nothing of ours to settle
+	fi
+	publish ""
+}
+
+# ---- the commands ----------------------------------------------------------------------------------------
+cmd_run() {   # the nightly pass. Each gate asks: would anyone be surprised by a reboot right now?
+	local base
+	[ "$(cfg ota_auto)" != 0 ] || { log "skip: auto-update is off"; return 0; }
+	[ -z "$(pending)" ] || { log "skip: an update is still settling"; return 0; }
+	setup_done || { log "skip: the walkthrough is not finished"; return 0; }
+	clock_synced || { log "skip: the clock is not set yet"; return 0; }
+	in_window || { log "skip: not the quiet hour"; return 0; }
+	[ "$JITTER" -gt 0 ] && sleep $((RANDOM % (JITTER + 1)))   # two cats never flash in the same minute
+	user_mid_signin && { log "skip: someone is signing in to a network"; return 0; }
+	ui_quiet || { log "skip: the app is in use"; return 0; }
+	base=$(base_url)
+	do_check
+	record_check
+	publish ""
+	[ "$RC" = ok ] || { log "check: $RC"; return 0; }
+	do_install "$WORK/manifest.json" "$base" || refused
+}
+cmd_check() {
+	do_check; record_check
+}
+cmd_install() {   # "Update now": the same five gates; only the waiting is skipped
+	do_check; record_check
+	[ "$RC" = ok ] || { log "install: nothing to install ($RC)"; return 0; }
+	do_install "$WORK/manifest.json" "$(base_url)" || refused
+}
+cmd_cron() {   # the nightly line: the quiet hour, a minute picked once per cat, kept across upgrades
+	local line min hour
+	hour=$(printf '%02d' "$HOUR"); min=$(printf '%02d' $((RANDOM % 60)))
+	line="$min $hour * * * /usr/bin/tc-ota run"
+	crontab -l 2>/dev/null | grep -q -E "^[0-9]{2} $hour \* \* \* /usr/bin/tc-ota run\$" && return 0
+	(crontab -l 2>/dev/null | grep -v '/usr/bin/tc-ota run'; echo "$line") | crontab -
+}
+cmd_status() {   # fresh from flash and uci (the switch, the channel), unless an updater is mid-flight
+	exec 9>>"$LOCK"
+	if flock -n 9; then st_load; publish ""; fi
+	cat "$STATUS" 2>/dev/null || echo '{}'
+}
+
+case "${1:-}" in
+run|check|install|postboot)
+	lock
+	st_load
+	"cmd_$1"; rc=$?
+	finish "$rc"
+	;;
+cron) cmd_cron ;;
+status) cmd_status ;;
+health) health; echo "${HEALTH:-ok}" ;;
+unblock)
+	[ $# -eq 2 ] && [ "$2" = "$(num "$2")" ] || { echo "usage: tc-ota unblock <build_id>" >&2; exit 2; }
+	st_load; st_set '.blocked = [(.blocked // [])[] | select(. != $b)]' --argjson b "$2"; log "build $2 may be offered again"
+	;;
+*)
+	echo "usage: tc-ota [run|check|install|postboot|cron|status|health|unblock <build_id>]" >&2; exit 2
+	;;
+esac

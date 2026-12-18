@@ -1,1 +1,9 @@
-/etc/travelcat
+# travelcat — what an upgrade KEEPS (docs/OTA.md). The device's own state only:
+#	/etc/config/travelcat          every setting the PWA changes
+#	/etc/travelcat/ota-state.json  the updater's memory (an update in flight, rolled-back builds)
+# Everything else under /etc/travelcat is the image's — unit identity, version.json,
+# ota.pubkey — and must come from the NEW image: a keep-config sysupgrade restores whatever
+# is listed here over the new ROM, and an old version.json would make an updated cat report
+# the version it came from.
+/etc/config/travelcat
+/etc/travelcat/ota-state.json

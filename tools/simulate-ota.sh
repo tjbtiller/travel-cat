@@ -1,0 +1,591 @@
+#!/usr/bin/env bash
+# simulate-ota.sh — run tc-ota on the build host, inside the image's own userland.
+#
+# The device under test is the image as built, first-booted by simulate-firstboot.sh's own code;
+# its MIPS binaries run under qemu-user in a bubblewrap sandbox, so the updater runs on the image's
+# own BusyBox ash (flock, uci, crontab), jq, usign, sha256sum and curl. The channel is a LOCAL MOCK:
+# a directory on the host served by python's http.server on loopback, holding releases staged by
+# the real publisher code (tools/ota-lib.sh) and signed with the real release key when this host
+# has it, else a throwaway pair the sandbox is made to trust. Everything tc-ota touches outside
+# itself is a shim that records what it was told — sysupgrade above all — so a scenario asserts
+# on the status JSON, on the flash state, on that trace and on the uci the image's own uci wrote.
+#
+# Also here: what a KEEP-CONFIG upgrade really keeps. The image's own `sysupgrade -b` builds the
+# backup archive on a configured device; the archive is unpacked onto a new ROM and that boots
+# the way a box boots after an upgrade — every uci-defaults script again on the kept config.
+#
+# What stays for the bench (docs/OTA.md): procd's teardown when the real sysupgrade hands over,
+# the real flash, ntpd firing the hotplug chain, jffs2, the LED.
+#
+# Usage: tools/simulate-ota.sh [scenario ...]      default: all; `list` names them
+# Needs what simulate-firstboot.sh needs, plus python3. Image: $TRAVELCAT_SIM_IMAGE or images/.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+# shellcheck source=tools/simulate-firstboot.sh
+source tools/simulate-firstboot.sh
+sim_prologue "$@"
+# shellcheck source=tools/ota-lib.sh
+. tools/ota-lib.sh
+B=$PWD/build/sim-ota
+IMG=${TRAVELCAT_SIM_IMAGE:-$PWD/images/travelcat-$OWRT-unit-A-sysupgrade.bin}
+RUNENV=(--setenv PATH /tc-sim/shims:/usr/sbin:/usr/bin:/sbin:/bin --setenv LC_ALL C --setenv TC_OTA_JITTER 0
+        --setenv TC_OTA_POLL 1 --setenv TC_OTA_HEALTH_WAIT 4 --setenv TC_OTA_HOUR_NOW 03)
+PASS=0; FAIL=0; OUT=; RC=; PORT=; CHAN_PID=; EXTRA=()
+
+ck() {   # ck <label> <got> <want>
+  local got=${2%"${2##*[! ]}"} want=${3%"${3##*[! ]}"}   # "a b " from tr reads the same as "a b"
+  if [[ $got == "$want" ]]; then PASS=$((PASS + 1)); echo "  PASS $1"
+  else FAIL=$((FAIL + 1)); echo "  FAIL $1: got '$got' want '$want'"; fi
+}
+has() {   # has <label> <substring> — in the last command's output
+  if [[ $OUT == *"$2"* ]]; then PASS=$((PASS + 1)); echo "  PASS $1"
+  else FAIL=$((FAIL + 1)); echo "  FAIL $1: '$2' not in output"; fi
+}
+my_build() { jq -r .build_id "$B/pristine/etc/travelcat/version.json"; }
+fstate() { jq -r "$1" "$B/root/etc/travelcat/ota-state.json" 2>/dev/null; }   # the flash state, from the host
+status() { jq -r "$1" "$B/tmp/run/travelcat/ota.json" 2>/dev/null; }           # what tc-api would serve
+sysupgrade_calls() { grep -E '^sysupgrade ' "$B/mock/log" 2>/dev/null | sed 's/^sysupgrade //' | tr '\n' ';'; }
+
+# ---- the device and its shims -----------------------------------------------------------------------------
+shim() { printf '%s\n' "$2" > "$B/pristine/tc-sim/shims/$1"; chmod 755 "$B/pristine/tc-sim/shims/$1"; }
+stage() {
+  local out
+  [ -f "$IMG" ] || { echo "no image at $IMG — tools/build-image.sh, or set TRAVELCAT_SIM_IMAGE" >&2; exit 1; }
+  rm -rf "$B"
+  extract_rootfs "$IMG" "$B/pristine"   # (which starts from an empty directory)
+  mkdir -p "$B/pristine/tc-sim/shims" "$B/pristine/tc-sim/mock"
+  cp -a files/. "$B/pristine/"   # what the next build ships in place of the image's copies
+  ln -sf ../init.d/tc-ota "$B/pristine/etc/rc.d/S11tc-ota"   # what the ImageBuilder does for an overlay init script
+  if [ ! -s "$TC_OTA_KEY" ]; then   # no release key here (another host): a throwaway pair, trusted by this sandbox only
+    TC_OTA_KEY=$B/test.sec; export TC_OTA_KEY
+    ota_usign -G -p "$B/pristine/etc/travelcat/ota.pubkey" -s "$TC_OTA_KEY" -c "simulate-ota throwaway key" >/dev/null
+    export TC_OTA_PUBKEY=$B/pristine/etc/travelcat/ota.pubkey
+  fi
+  prepare_inputs; guest_boot "" > "$B/guest-boot.sh"
+  out=$(run_guest "$B/pristine" "$B/guest-boot.sh") || true
+  echo "== first boot of the image with this overlay (simulate-firstboot.sh's own checks): $(echo "$out" | tail -n 1)"
+  echo "$out" | grep -E '^  FAIL' || true
+  echo "$out" | tail -n 1 | grep -q 'fail=0$' || { echo "first boot failed — fix that first" >&2; exit 1; }
+  shim sysupgrade '#!/bin/sh
+# Records what tc-ota asked for. `-T` is the validator: fails when mock/sysupgrade-test says fail,
+# lingers while mock/sysupgrade-slow exists (for the lock). The real call: fails to start when
+# mock/sysupgrade-start says fail, otherwise 0 = procd took it (the box "reboots").
+M=/tc-sim/mock
+echo "sysupgrade $*" >> "$M/log"
+case " $* " in
+*" -T "*) [ -f "$M/sysupgrade-slow" ] && sleep 8; [ "$(cat "$M/sysupgrade-test" 2>/dev/null)" != fail ] ;;
+*)       [ "$(cat "$M/sysupgrade-start" 2>/dev/null)" != fail ] ;;
+esac'
+  shim logger '#!/bin/sh
+echo "log: $*" >> /tc-sim/mock/log'
+  shim ubus '#!/bin/sh
+# netifd: what network.wireless status answers (mock/ubus/wireless.json)
+M=/tc-sim/mock
+while [ $# -gt 0 ]; do case $1 in -t) shift 2 ;; -*) shift ;; *) break ;; esac; done
+[ "$1 $2" = "call network.wireless" ] && exec cat "$M/ubus/wireless.json" 2>/dev/null
+exit 4'
+  shim nslookup '#!/bin/sh
+[ "$(cat /tc-sim/mock/dns 2>/dev/null)" = fail ] && exit 1
+echo "Name:      travel.cat"
+echo "Address 1: 192.168.77.1"'
+  shim curl '#!/bin/sh
+# The app is not served in this sandbox: travel.cat and tc-api answer from mock flags (app/api =
+# down). Everything else — the channel — is the image'"'"'s real curl, on the real wire.
+M=/tc-sim/mock out= url= next=
+for a in "$@"; do
+	case $a in -o) next=out ;; -*) ;; *) case $next in out) out=$a; next= ;; *) url=$a ;; esac ;; esac
+done
+case $url in
+http://127.0.0.1/travelcat/)
+	[ "$(cat "$M/app" 2>/dev/null)" = down ] && { printf 503; exit 0; }
+	[ -n "$out" ] && printf "<html>app</html>" > "$out"; printf 200 ;;
+*cgi-bin/tc-api*)
+	[ "$(cat "$M/api" 2>/dev/null)" = down ] && { printf 503; exit 0; }
+	if [ -n "$out" ]; then printf 200; else printf "{\"state\":\"OFFLINE\"}"; fi ;;
+*) exec /usr/bin/curl "$@" ;;
+esac'
+}
+
+# ---- the mock channel -------------------------------------------------------------------------------------
+channel() {   # the channel: a static tree on loopback, served by python. Prints its base url.
+  # Called in a substitution, so everything the scenarios need later goes through files.
+  local port=$(( 30000 + RANDOM % 20000 )) i
+  mkdir -p "$B/channel"; echo "$port" > "$B/channel.port"
+  nohup python3 -m http.server "$port" --bind 127.0.0.1 --directory "$B/channel" >/dev/null 2>&1 &
+  echo $! > "$B/channel.pid"
+  # (no trap here: this runs in a substitution, and an EXIT trap would fire at the substitution's end —
+  # taking simulate-firstboot.sh's binfmt_misc unmount with it. The runner sets the trap.)
+  for ((i = 0; i < 100; i++)); do curl -s -o /dev/null "http://127.0.0.1:$port/" && break; sleep 0.1; done
+  echo "http://127.0.0.1:$port"
+}
+port() { cat "$B/channel.port"; }
+release() {   # release <build-id|0> <notes> -> the staged dir; 0 = the image's own stamp
+  local id=${1:-0}; [ "$id" != 0 ] || id=$(my_build)
+  local dir=$B/channel/v$id
+  TC_OTA_BUILD_ID=$1 TC_OTA_URL="http://127.0.0.1:$(port)" ota_stage_release "$dir" "${2:-A test release}" "$IMG"
+  echo "$dir"
+}
+point() {   # point <release-dir> <channel>: the channel hands out this manifest
+  mkdir -p "$B/channel/$2"; cp "$1/manifest.json" "$B/channel/$2/latest.json"; cp "$1/manifest.json.sig" "$B/channel/$2/latest.json.sig"
+}
+
+# ---- driving the device -----------------------------------------------------------------------------------
+fresh() {   # a configured cat, as it stands after the walkthrough: fresh tmpfs, nothing in flight
+  rm -rf "$B/root" "$B/tmp" "$B/mock"; cp -a "$B/pristine" "$B/root"
+  mkdir -p "$B/tmp/run/travelcat/cmd" "$B/mock/ubus"
+  : > "$B/mock/log"; ap_up
+  touch "$B/tmp/run/travelcat/ntp.synced"      # ntpd fired the hotplug chain
+  echo '{"state":"ONLINE"}' > "$B/tmp/run/travelcat/state.json"
+  rm -rf "$B/tmp/travelcat-ota"
+}
+reboot() {   # a reboot: tmpfs is gone, the flash (root) is not. $1 = the build that came up.
+  rm -rf "$B/tmp"; mkdir -p "$B/tmp/run/travelcat/cmd"   # the engine is up again by the time postboot looks
+  echo '{"state":"ONLINE"}' > "$B/tmp/run/travelcat/state.json"
+  if [ -n "${1:-}" ]; then
+    jq ".build_id = $1" "$B/root/etc/travelcat/version.json" > "$B/v.json"; mv -f "$B/v.json" "$B/root/etc/travelcat/version.json"
+  fi
+}
+logged() { grep -q -F -- "$1" "$B/mock/log"; }
+ap_up() {   # netifd's answer: one radio, its AP interface up
+  echo '{"radio0":{"up":true,"pending":false,"interfaces":[{"section":"default_radio0","ifname":"phy0-ap0","up":true,"config":{"mode":"ap","ssid":"Mochi express"}}]}}' > "$B/mock/ubus/wireless.json"
+}
+ap_down() { echo '{"radio0":{"up":false,"interfaces":[]}}' > "$B/mock/ubus/wireless.json"; }
+guestscript() {   # guestscript <tag> <script-text|@file>: what procd hands a booting box, then the script
+  local tag=$1 body=$2
+  { echo 'umask 022; mkdir -p /tmp/sysinfo /tmp/.uci /var/run /var/lock /var/log /var/tmp /tmp/travelcat-ota 2>/dev/null; chmod 0700 /tmp/.uci'
+    echo 'echo cudy,tr1200-v1 > /tmp/sysinfo/board_name'
+    if [[ $body == @* ]]; then cat "${body#@}"; else printf '%s\n' "$body"; fi
+    echo 'echo "rc=$?"'; } > "$B/guest.$tag.sh"
+  echo "$B/guest.$tag.sh"
+}
+on_box() {   # on_box <root> <guest-script> [bwrap options…] -> output, last line rc=<status>
+  sandbox "$1" "$2" --bind "$B/tmp" /tmp --bind "$B/mock" /tc-sim/mock "${RUNENV[@]}" "${EXTRA[@]}" "${@:3}" 2>&1 || true
+}
+guest() {   # guest <shell command> [bwrap options…]: OUT = output, RC = status, on the box under test
+  local script; script=$(guestscript cmd "$1")
+  OUT=$(on_box "$B/root" "$script" "${@:2}")
+  RC=${OUT##*rc=}; OUT=${OUT%rc=*}; OUT=${OUT%$'\n'}
+}
+run_script() {   # run_script <root> <script file> [bwrap options…]
+  local script; script=$(guestscript run "@$2")
+  OUT=$(on_box "$1" "$script" "${@:3}")
+  RC=${OUT##*rc=}; OUT=${OUT%rc=*}; OUT=${OUT%$'\n'}
+}
+ota() {   # ota <tc-ota arguments…>: the updater exactly as cron or the engine runs it
+  guest "/usr/bin/tc-ota $*"
+}
+
+device_url() { guest "uci set travelcat.config.ota_url=$1; uci commit travelcat; chmod 0644 /etc/config/travelcat"; }
+flags() { grep -E '^sysupgrade ' "$B/mock/log" 2>/dev/null | tr ' ' '\n' | grep -E '^-[a-zA-Z]*[nF]$' | tr '\n' ' '; }
+
+# ---- scenarios ---------------------------------------------------------------------------------------------
+scenario_cron() {   # the nightly line: the quiet hour, a minute of the cat's own, never two lines
+  fresh; ota cron; guest 'crontab -l'
+  ck "one nightly line inside the quiet hour" "$(echo "$OUT" | grep -c -E '^[0-9]{2} 03 \* \* \* /usr/bin/tc-ota run$')" 1
+  local first=$OUT
+  ota cron; guest 'crontab -l'
+  ck "every later boot finds it and writes nothing" "$OUT" "$first"
+  EXTRA=(--setenv TC_OTA_HOUR 4); ota cron; guest 'crontab -l'; EXTRA=()
+  ck "a changed quiet hour moves the line" "$(echo "$OUT" | grep -c -E '^[0-9]{2} 04 \* \* \* /usr/bin/tc-ota run$')" 1
+  ck "…and there is still exactly one" "$(echo "$OUT" | grep -c 'tc-ota run')" 1
+}
+
+scenario_check() {   # asking the channel: signature, board, order, reachability. Never installs.
+  local base rel new=$(( $(my_build) + 100 ))
+  fresh; base=$BASE; device_url "$base"
+  rel=$(release "$new" "New and shiny"); point "$rel" stable
+  ota check
+  ck "check exits 0" "$RC" 0
+  ck "the offer is on show: build, version, size" "$(jq -r '[.available.build_id, .available.version, .available.size] | join(" ")' "$B/tmp/run/travelcat/ota.json")" \
+     "$new 1.0.0 $(stat -c %s "$IMG")"
+  ck "release notes travel with it" "$(status .available.notes)" "New and shiny"
+  ck "outcome" "$(status .outcome)" update-available
+  ck "who and how" "$(jq -c '{supported, auto, channel, unit, busy, current: .current.build_id}' "$B/tmp/run/travelcat/ota.json")" \
+     "{\"supported\":true,\"auto\":true,\"channel\":\"stable\",\"unit\":\"A\",\"busy\":null,\"current\":$(my_build)}"
+  ck "checked <when> is on record" "$(jq -r '.last_check > 1760000000' "$B/root/etc/travelcat/ota-state.json")" true
+  ck "a check never reaches sysupgrade" "$(sysupgrade_calls)" ""
+  ck "…and never downloads the image" "$([ -e "$B/tmp/travelcat-ota" ] && echo yes || echo no)" no
+  ck "the offer is remembered on flash (it outlives a reboot)" "$(fstate .seen.build_id)" "$new"
+  reboot
+  ck "a reboot empties tmpfs: no status until someone asks" "$([ -e "$B/tmp/run/travelcat/ota.json" ] && echo yes || echo no)" no
+  ota status
+  ck "…and the first ask rebuilds it from flash, offer included" "$(status '.available.build_id, .outcome' | tr '\n' ' ')" "$new update-available"
+  ota status
+  ck "…and the status file exists again" "$([ -s "$B/tmp/run/travelcat/ota.json" ] && echo yes || echo no)" yes
+
+  fresh; device_url "$base"
+  point "$rel" stable; sed -i 's/"version": "[^"]*"/"version": "9.9.9"/' "$B/channel/stable/latest.json"   # bytes changed after signing
+  ota check
+  ck "a tampered manifest: outcome failed" "$(status .outcome)" failed
+  ck "…one calm sentence" "$(status .problem)" "The update channel did not pass its security check. Nothing was changed."
+  ck "…nothing on offer" "$(status '.available, .problem != null' | tr '\n' ' ')" "null true"
+  ck "…sysupgrade untouched" "$(sysupgrade_calls)" ""
+
+  fresh; device_url "$base"
+  ota_usign -G -p "$B/other.pub" -s "$B/other.sec" -c "someone else" >/dev/null
+  ota_usign -S -s "$B/other.sec" -m "$rel/manifest.json" -x "$B/channel/stable/latest.json.sig" >/dev/null
+  cp "$rel/manifest.json" "$B/channel/stable/latest.json"
+  ota check
+  ck "a manifest signed by another key is refused" "$(status .outcome)" failed
+  ck "…and shows no offer" "$(status .available)" null
+
+  fresh; device_url "$base"
+  jq '.board = "other,vendor"' "$rel/manifest.json" > "$B/channel/stable/latest.json"
+  ota_usign -S -s "$TC_OTA_KEY" -m "$B/channel/stable/latest.json" -x "$B/channel/stable/latest.json.sig" >/dev/null
+  ota check
+  ck "a correctly signed manifest for another board is refused" "$(status '.outcome, .available' | tr '\n' ' ')" "failed null"
+
+  fresh; device_url "$base"
+  jq '.min_build = 999999999999' "$rel/manifest.json" > "$B/channel/stable/latest.json"
+  ota_usign -S -s "$TC_OTA_KEY" -m "$B/channel/stable/latest.json" -x "$B/channel/stable/latest.json.sig" >/dev/null
+  ota check
+  ck "too far behind for this update: says so, offers nothing" "$(status '.outcome, .problem' | tr '\n' ' ')" "failed This cat is too far behind to update itself. Tyler will update it by cable."
+
+  fresh; device_url "http://127.0.0.1:$(( $(port) + 1 ))"; point "$rel" stable
+  ota check
+  ck "no uplink is not an error" "$(status '.outcome, .problem, .available' | tr '\n' ' ')" "unreachable null null"
+
+  fresh; device_url "http://192.0.2.1:80"
+  ota check
+  ck "a plain-http channel off loopback is refused before any fetch" "$(logged 'is not https' && echo yes || echo no)" yes
+  ck "…and nothing was checked" "$(fstate '.last_check, .outcome' | tr '\n' ' ')" "null null"
+
+  fresh; device_url "$base"
+  rel=$(release 0 "Same build"); point "$rel" stable
+  ota check
+  ck "the running build is up to date" "$(status '.outcome, .available' | tr '\n' ' ')" "up-to-date null"
+  rel=$(release $(( $(my_build) - 50 )) "An old build"); point "$rel" stable
+  ota check
+  ck "an older build on the channel is not an update (no downgrades)" "$(status '.outcome, .available' | tr '\n' ' ')" "up-to-date null"
+  ck "…and nothing was flashed for it" "$(sysupgrade_calls)" ""
+}
+
+scenario_install() {   # gates 4 and 5, then the flash itself
+  local base rel new=$(( $(my_build) + 100 )) img
+  fresh; base=$BASE; device_url "$base"
+  rel=$(release "$new"); point "$rel" stable
+  ota install
+  ck "sysupgrade: validate, then flash" "$(sysupgrade_calls)" "-T /tmp/travelcat-ota/image.bin;-v /tmp/travelcat-ota/image.bin;"
+  ck "settings kept: never -n, never -F" "$(flags)" ""
+  ck "the update is in flight, on flash: target from boots rollback" "$(fstate '.pending | [.target, .from, .boots, .rollback] | join(" ")')" "$new $(my_build) 0 false"
+  ck "the status says installing" "$(status .busy)" installing
+  ck "the engine's flag is up (rapid LED, update.running)" "$([ -e "$B/tmp/run/travelcat/update.running" ] && echo yes || echo no)" yes
+
+  fresh; device_url "$base"; rel=$(release $(( new + 1 ))); point "$rel" stable
+  img=$(ls "$rel"/travelcat-*.bin); printf 'x' | dd of="$img" bs=1 seek=1000 conv=notrunc 2>/dev/null
+  ota install
+  ck "an image that is not what was signed (sha256) never reaches sysupgrade" "$(sysupgrade_calls)" ""
+  ck "…outcome and sentence" "$(status '.outcome, .problem' | tr '\n' ' ')" "failed The update file did not match what was signed. Nothing was changed."
+  ck "…nothing in flight, no flag" "$(fstate .pending)$( [ -e "$B/tmp/run/travelcat/update.running" ] && echo flag)" "null"
+  ck "…the bad file is gone" "$([ -e "$B/tmp/travelcat-ota" ] && echo yes || echo no)" no
+
+  fresh; device_url "$base"; rel=$(release $(( new + 2 ))); point "$rel" stable
+  img=$(ls "$rel"/travelcat-*.bin); truncate -s -1 "$img"
+  ota install
+  ck "a short download (size) never reaches sysupgrade" "$(sysupgrade_calls)$(status .outcome)" "failed"
+
+  fresh; device_url "$base"; rel=$(release $(( new + 3 ))); point "$rel" stable; echo fail > "$B/mock/sysupgrade-test"
+  ota install
+  ck "the image's own validator refusing it means no flash" "$(sysupgrade_calls)" "-T /tmp/travelcat-ota/image.bin;"
+  ck "…outcome and sentence" "$(status '.outcome, .problem' | tr '\n' ' ')" "failed This cat cannot take that update. Nothing was changed."
+  ck "…nothing in flight" "$(fstate .pending)" null
+
+  fresh; device_url "$base"; rel=$(release $(( new + 4 ))); point "$rel" stable; echo fail > "$B/mock/sysupgrade-start"
+  ota install
+  ck "an upgrade procd does not take: no marker survives it" "$(fstate .pending)" null
+  ck "…outcome and sentence" "$(status '.outcome, .problem' | tr '\n' ' ')" "failed The update could not start. Nothing was changed."
+  ck "…the flag is down again" "$([ -e "$B/tmp/run/travelcat/update.running" ] && echo yes || echo no)" no
+
+  fresh; device_url "$base"; rel=$(release $(( new + 5 ))); point "$rel" stable
+  printf 'MemAvailable: 1000 kB\n' > "$B/mock/meminfo"
+  EXTRA=(--setenv TC_OTA_MEMINFO /tc-sim/mock/meminfo); ota install; EXTRA=()
+  ck "not enough RAM for the image: nothing is downloaded" "$(sysupgrade_calls)$(status .problem)" "Not enough free memory to update right now. Nothing was changed."
+
+  fresh; device_url "$base"; rel=$(release $(( new + 6 ))); point "$rel" stable; ota status >/dev/null
+  jq --argjson b "$(( new + 6 ))" '.blocked += [$b]' "$B/root/etc/travelcat/ota-state.json" > "$B/s.json"; mv -f "$B/s.json" "$B/root/etc/travelcat/ota-state.json"
+  ota install
+  ck "a build rolled back before is never installed again" "$(sysupgrade_calls)$(status .problem)" "That update was withdrawn. This cat stays on the previous version until a newer one arrives."
+  ota "unblock" "$(( new + 6 ))"; ota install
+  ck "…until the owner unblocks it" "$(sysupgrade_calls)" "-T /tmp/travelcat-ota/image.bin;-v /tmp/travelcat-ota/image.bin;"
+
+  fresh; device_url "$base"; rm "$B/root/etc/travelcat/unit.json"; point "$rel" stable
+  ota install
+  ck "a cat without identity does not update itself" "$(status '.supported, .outcome' | tr '\n' ' ')$(sysupgrade_calls)" "false failed"
+}
+
+scenario_lock() {   # one updater at a time: cron, the engine's actions and postboot share one lock
+  local base rel new=$(( $(my_build) + 100 )) script lpid i
+  fresh; base=$BASE; device_url "$base"; rel=$(release "$new"); point "$rel" stable
+  touch "$B/mock/sysupgrade-slow"
+  script=$(guestscript lock "/usr/bin/tc-ota install")
+  on_box "$B/root" "$script" > "$B/lock.out" 2>&1 &
+  lpid=$!
+  for ((i = 0; i < 200; i++)); do grep -q '^sysupgrade -T' "$B/mock/log" && break; sleep 0.1; done
+  ota check
+  ck "a second updater cannot take the lock while one is flashing" "$RC" 75
+  ck "…and says so, once" "$(grep -c 'another update pass holds the lock' "$B/mock/log")" 1
+  ck "…it fetched nothing: one check in all" "$(grep -c 'busy' "$B/mock/log")" 1
+  wait "$lpid"
+  ck "the first one ran to the flash" "$(sysupgrade_calls)" "-T /tmp/travelcat-ota/image.bin;-v /tmp/travelcat-ota/image.bin;"
+  ota status
+  ck "…and the lock is free again" "$RC" 0
+}
+scenario_gates() {   # the nightly pass asks, gate by gate: would anyone be surprised by a reboot now?
+  local base rel new=$(( $(my_build) + 100 ))
+  fresh; base=$BASE; device_url "$base"; rel=$(release "$new"); point "$rel" stable
+  ota status >/dev/null
+  guest "uci set travelcat.config.ota_auto=0; uci commit travelcat; chmod 0644 /etc/config/travelcat"; ota run
+  ck "auto-update off" "$(logged 'auto-update is off' && echo yes || echo no)" yes
+  ck "…nothing fetched" "$(sysupgrade_calls)$(fstate .last_check)" null
+  guest "uci set travelcat.config.ota_auto=1; uci set travelcat.config.walkthrough_done=0; uci commit travelcat; chmod 0644 /etc/config/travelcat"; ota run
+  ck "walkthrough unfinished" "$(logged 'walkthrough is not finished' && echo yes || echo no)" yes
+  guest "uci set travelcat.config.walkthrough_done=1; uci commit travelcat; chmod 0644 /etc/config/travelcat"
+  rm "$B/tmp/run/travelcat/ntp.synced"; ota run
+  ck "clock still the image's build date" "$(logged 'clock is not set yet' && echo yes || echo no)" yes
+  touch "$B/tmp/run/travelcat/ntp.synced"
+  EXTRA=(--setenv TC_OTA_HOUR_NOW 14); ota run; EXTRA=()
+  ck "middle of the day" "$(logged 'not the quiet hour' && echo yes || echo no)" yes
+  echo '{"state":"PORTAL"}' > "$B/tmp/run/travelcat/state.json"; ota run
+  ck "someone is signing in to a hotel network" "$(logged 'signing in' && echo yes || echo no)" yes
+  echo '{"state":"ONLINE"}' > "$B/tmp/run/travelcat/state.json"; mkdir -p "$B/tmp/run/travelcat/ui"; touch "$B/tmp/run/travelcat/ui/active"; ota run
+  ck "the app is open on someone's phone" "$(logged 'app is in use' && echo yes || echo no)" yes
+  ck "every skip so far left the channel alone" "$(fstate .last_check)" null
+  ota status >/dev/null
+  jq --argjson t $(( new + 7 )) '.pending = {target: $t, from: 0, started: 0, boots: 0, rollback: false}' "$B/root/etc/travelcat/ota-state.json" > "$B/s.json"
+  mv -f "$B/s.json" "$B/root/etc/travelcat/ota-state.json"; ota run
+  ck "an earlier update is still settling" "$(logged 'still settling' && echo yes || echo no)" yes
+  fresh; device_url "$base"; point "$rel" stable; ota run
+  ck "all gates open: the nightly pass installs" "$(sysupgrade_calls)" "-T /tmp/travelcat-ota/image.bin;-v /tmp/travelcat-ota/image.bin;"
+  fresh; device_url "http://127.0.0.1:$(( $(port) + 1 ))"; ota run
+  ck "no uplink at night is not an error: nothing flashed, try tomorrow" "$(sysupgrade_calls)$(status '.outcome, .problem' | tr '\n' ' ')" "unreachable null"
+  fresh; device_url "$base"; rel=$(release 0); point "$rel" stable; ota run
+  ck "up to date: nothing to do" "$(sysupgrade_calls)$(status .outcome)" "up-to-date"
+
+  # jitter: the only sleep a nightly pass takes is the random wait before it works
+  local i v vals=""
+  shim sleep '#!/bin/sh
+echo "sleep $1" >> /tc-sim/mock/log'
+  point "$(release "$new")" stable; EXTRA=(--setenv TC_OTA_JITTER 9)
+  for i in 1 2 3 4 5 6; do
+    fresh; device_url "$base"; ota run; vals="$vals $(sed -n 's/^sleep //p' "$B/mock/log" | tr '\n' ' ')"
+  done
+  EXTRA=(); rm -f "$B/pristine/tc-sim/shims/sleep"
+  ck "six nights of jitter: one wait each, all inside 0..9 s" "$(echo $vals | wc -w) $(for v in $vals; do echo $(( v >= 0 && v <= 9 )); done | sort -u | tr '\n' ' ')" "6 1"
+  ck "…and not the same wait every night (waits seen:$vals)" "$([ "$(echo $vals | tr ' ' '\n' | sort -u | wc -l)" -ge 3 ] && echo yes || echo no)" yes
+}
+
+inflight() {   # inflight <build the box is running> <target> <from> [boots] [rollback]
+  fresh; device_url "$BASE"; ota status >/dev/null
+  jq --argjson t "$2" --argjson f "$3" --argjson b "${4:-0}" --argjson r "${5:-false}" \
+     '.pending = {target: $t, from: $f, started: 1, boots: $b, rollback: $r}' "$B/root/etc/travelcat/ota-state.json" > "$B/s.json"
+  mv -f "$B/s.json" "$B/root/etc/travelcat/ota-state.json"
+  reboot "$1"
+}
+
+scenario_postboot() {   # the box came back with an update in flight: judge, confirm, or go back
+  local base new=$(( $(my_build) + 100 )) mine
+  mine=$(my_build); base=$BASE
+  inflight "$new" "$new" "$mine"
+  ota postboot
+  ck "the new image is healthy: the update is confirmed" "$(fstate '.pending, .outcome, .problem' | tr '\n' ' ')" "null updated null"
+  ck "…last applied is on record" "$(fstate '(.last_applied > 1760000000), .last_applied_version' | tr '\n' ' ')" "true 1.0.0"
+  ck "…no rollback was started" "$(sysupgrade_calls)" ""
+  ck "…status is quiet again" "$(status '.busy, .available, .outcome' | tr '\n' ' ')" "null null updated"
+
+  release 0 >/dev/null; point "$B/channel/v$mine" stable   # the previous release is on the channel
+  inflight "$new" "$new" "$mine"; echo down > "$B/mock/app"
+  ota postboot
+  ck "unhealthy new image: sysupgrade is sent BACK to the previous release" "$(sysupgrade_calls)" "-T /tmp/travelcat-ota/image.bin;-v /tmp/travelcat-ota/image.bin;"
+  ck "…the bad build is never offered again" "$(fstate '.blocked | join(",")')" "$new"
+  ck "…and nothing else is" "$(fstate '.blocked | length')" 1
+  ck "…why, in the log" "$(logged 'unhealthy after' && echo yes || echo no)" yes
+  ck "…the flight is now the rollback: target from rollback" "$(fstate '.pending | [.target, .from, .rollback] | join(" ")')" "$mine $new true"
+  echo up > "$B/mock/app"; : > "$B/mock/log"; reboot "$mine"
+  ota postboot
+  ck "back on the previous release and healthy" "$(fstate '.pending, .outcome' | tr '\n' ' ')" "null rolled-back"
+  ck "…in one calm sentence" "$(status .problem)" "The new version did not settle, so this cat went back to the previous one."
+  ck "…the withdrawn build stays withdrawn" "$(fstate ".blocked | index($new) != null")" true
+  ota status
+  ck "…and the status offers nothing" "$(status .available)" null
+
+  inflight "$new" "$new" $(( mine - 999 )); echo down > "$B/mock/app"; : > "$B/mock/log"   # unhealthy, and from a build the channel never had
+  ota postboot
+  ck "no way back: stops, and says the cat needs Tyler" "$(fstate '.pending, .outcome' | tr '\n' ' ')$(sysupgrade_calls)" "null failed"
+  ck "…in one calm sentence" "$(status .problem)" "The update did not finish. This cat needs Tyler."
+  ck "…the bad build is still withdrawn" "$(fstate '.blocked | join(",")')" "$new"
+
+  inflight "$new" "$new" "$mine" 2   # third boot on an image that has not settled
+  ota postboot
+  ck "three boots without settling: straight back" "$(sysupgrade_calls)" "-T /tmp/travelcat-ota/image.bin;-v /tmp/travelcat-ota/image.bin;"
+  ck "…the image went back to is the previous one" "$(fstate '.pending | [.target, .rollback] | join(" ")')" "$mine true"
+
+  inflight "$mine" "$new" "$mine"; : > "$B/mock/log"; release 0 >/dev/null
+  ota postboot
+  ck "still the old image once: might be a power cut before the write — wait" "$(fstate '.pending.boots')" 1
+  reboot "$mine"; ota postboot
+  ck "still the old image twice: it never started — give up, say so" "$(fstate '.pending, .outcome' | tr '\n' ' ')" "null failed"
+  ck "…in one calm sentence" "$(status .problem)" "The update did not finish. This cat needs Tyler."
+  ck "…and nothing was flashed" "$(sysupgrade_calls)" ""
+
+  inflight $(( new + 50 )) "$new" "$mine"
+  ota postboot
+  ck "something else was flashed by hand: nothing of ours to settle" "$(fstate '.pending, .outcome' | tr '\n' ' ')" "null null"
+
+  fresh; ota postboot
+  ck "nothing in flight: postboot only makes sure the status exists" "$(status '.busy, .supported' | tr '\n' ' ')" "null true"
+}
+
+scenario_health() {   # what postboot judges an image by — and what it deliberately does not
+  fresh; ota health; ck "a healthy box" "$OUT" "ok"
+  echo down > "$B/mock/app"; ota health; ck "the app not served" "$OUT" "ok app"
+  : > "$B/mock/app"; echo fail > "$B/mock/dns"; ota health; ck "travel.cat not resolving" "$OUT" "ok dns"
+  : > "$B/mock/dns"; echo down > "$B/mock/api"; ota health; ck "the API not answering JSON" "$OUT" "ok api"
+  : > "$B/mock/api"; ap_down; ota health; ck "no AP up" "$OUT" "ok ap"
+  ap_up; touch -d '5 minutes ago' "$B/tmp/run/travelcat/state.json"; ota health; ck "tc-state not writing state" "$OUT" "ok tc-state"
+  touch "$B/tmp/run/travelcat/state.json"; echo '{"state":"OFFLINE"}' > "$B/tmp/run/travelcat/state.json"; ota health
+  ck "no uplink is NOT a health failure (3 am in a hotel)" "$OUT" "ok"
+}
+
+# ---- what a keep-config upgrade really keeps ---------------------------------------------------------------
+newrom() {   # newrom <build> <pubkey marker>: a fresh ROM with this overlay — the image after an upgrade
+  rm -rf "$B/rom"; extract_rootfs "$IMG" "$B/rom"; cp -a files/. "$B/rom/"
+  ln -sf ../init.d/tc-ota "$B/rom/etc/rc.d/S11tc-ota"
+  jq ".build_id = $1" "$B/rom/etc/travelcat/version.json" > "$B/v.json"; mv -f "$B/v.json" "$B/rom/etc/travelcat/version.json"
+  printf 'untrusted comment: marker\n%s\n' "$2" > "$B/rom/etc/travelcat/ota.pubkey"
+}
+ev() { sed -n "s/^$1=//p" <<<"$OUT"; }
+KEPT='etc/config/travelcat etc/config/travelmate etc/config/wireless etc/shadow etc/travelcat/ota-state.json etc/uci-defaults/10_disable_services '
+
+scenario_keep() {   # the image's own `sysupgrade -b` on a configured cat, unpacked on a new ROM, booted
+  local mine; mine=$(my_build)
+  cat > "$B/configure.sh" <<'EOF'
+# the giftee's cat after a month: settings, a joined network, a root password, a switched-off service
+uci set travelcat.config.dns_profile=quad9
+uci set travelcat.config.tier=basic
+uci set travelcat.config.family_name='The Smiths'
+uci set travelcat.config.led_night=1
+uci set travelcat.config.ota_auto=0
+uci commit travelcat; chmod 0644 /etc/config/travelcat
+uci set travelmate.hilton=uplink
+uci set travelmate.hilton.device=radio1
+uci set travelmate.hilton.ssid='Hilton Honors'
+uci set travelmate.hilton.enabled=1
+uci commit travelmate
+uci set wireless.trm_uplink1=wifi-iface
+uci set wireless.trm_uplink1.mode=sta
+uci set wireless.trm_uplink1.device=radio1
+uci set wireless.trm_uplink1.network=trm_wwan
+uci set wireless.trm_uplink1.ssid='Hilton Honors'
+uci set wireless.trm_uplink1.encryption=psk2
+uci set wireless.trm_uplink1.key='hotel-psk-123'
+uci set wireless.trm_uplink1.disabled=1
+uci commit wireless
+sed -i 's|^root:[^:]*:|root:$1$abc$xyzhash:|' /etc/shadow
+rm -f /etc/rc.d/S20https-dns-proxy
+jq -n '{schema:1,pending:{target:2,from:1,started:1,boots:1,rollback:false},blocked:[],seen:null,last_check:5,last_applied:null,last_applied_version:null,outcome:null,problem:null}' > /etc/travelcat/ota-state.json
+/sbin/sysupgrade -b /tc-sim/mock/sysupgrade.tgz   # the image's real one, not the recording shim
+EOF
+  cat > "$B/reboot.sh" <<'EOF'
+# the first boot after an upgrade: board.json is regenerated, the radios come back, every
+# uci-defaults script of the new ROM runs again — on top of the configuration that was kept
+umask 022
+mkdir -p /tmp/sysinfo /tmp/.uci /var/run /var/lock /var/log /var/tmp /tmp/resolv.conf.d; chmod 0700 /tmp/.uci
+echo cudy,tr1200-v1 > /tmp/sysinfo/board_name
+/bin/board_detect /tmp/board.json >/dev/null && mv /tmp/board.json /etc/board.json
+ucode /usr/share/hostap/wifi-detect.uc
+jq '.wlan += input' /etc/board.json /inputs-radios.json > /etc/board.json.new && mv /etc/board.json.new /etc/board.json
+ucode /lib/wifi/mac80211.uc | uci -q batch
+for phy in phy0 phy1; do
+  ACTION=add DEVPATH=/devices/virtual/ieee80211/$phy HOTPLUG_TYPE=ieee80211 /sbin/hotplug-call ieee80211 2>/dev/null
+done
+eval "$(sed -n '/^uci_apply_defaults() {/,/^}/p' /etc/init.d/boot)"
+uci_apply_defaults >/dev/null 2>&1; cd /
+echo "host=$(uci -q get system.@system[0].hostname)"
+echo "ssid=$(uci -q get wireless.default_radio0.ssid)/$(uci -q get wireless.default_radio1.ssid)"
+echo "enc=$(uci -q get wireless.default_radio0.encryption)"
+echo "profile=$(uci -q get travelcat.config.dns_profile) $(uci -q get travelcat.config.tier) $(uci -q get travelcat.config.family_name) $(uci -q get travelcat.config.led_night) $(uci -q get travelcat.config.ota_auto) $(uci -q get travelcat.config.walkthrough_done)"
+echo "sta=$(uci -q get wireless.trm_uplink1.ssid)/$(uci -q get wireless.trm_uplink1.key)"
+echo "uplink=$(uci -q get travelmate.hilton.ssid)/$(uci -q get travelmate.hilton.enabled)"
+echo "shadow=$(grep -c '^root:$1$abc$xyzhash:' /etc/shadow)"
+echo "travelcat_dns=$(uci -q get dhcp.@dnsmasq[0].address | grep -o '/travel.cat/192.168.77.1' | wc -l)"
+echo "build=$(jq -r .build_id /etc/travelcat/version.json)"
+echo "key=$(sed -n 2p /etc/travelcat/ota.pubkey | cut -c1-16)"
+echo "pending=$(jq -c .pending /etc/travelcat/ota-state.json)"
+echo "defaults=[$(ls /etc/uci-defaults | tr '\n' ' ')]"
+echo "schema=$(uci -q get travelcat.config.schema)"
+echo "doh_link=$([ -e /etc/rc.d/S20https-dns-proxy ] && echo yes || echo no)"
+EOF
+  fresh; run_script "$B/root" "$B/configure.sh"
+  ck "the backup archive is the image's own sysupgrade -b at work" "$([ -s "$B/mock/sysupgrade.tgz" ] && echo yes || echo no)" yes
+  ck "it carries the cat's state — and no file of the image's" "$(tar -tzf "$B/mock/sysupgrade.tgz" | grep -E '^(etc/travelcat/|etc/config/travelcat$|etc/shadow$|etc/config/(wireless|travelmate)$|etc/uci-defaults/)' | sort | tr '\n' ' ')" "$KEPT"
+  newrom $(( mine + 100 )) NEW-ROM-KEY
+  tar -xzf "$B/mock/sysupgrade.tgz" -C "$B/rom"   # what preinit does with sysupgrade.tgz after the flash
+  run_script "$B/rom" "$B/reboot.sh" --ro-bind "$WORK/radios.json" /inputs-radios.json
+  ck "identity" "$(ev host)/$(ev ssid)/$(ev enc)" "mochi/Mochi express/Mochi express/none"
+  ck "the giftee's settings" "$(ev profile)" "quad9 basic The Smiths 1 0 1"
+  ck "the joined network, key included" "$(ev sta)/$(ev uplink)" "Hilton Honors/hotel-psk-123/Hilton Honors/1"
+  ck "the root password" "$(ev shadow)" 1
+  ck "travel.cat exactly once, although the uci-defaults ran again" "$(ev travelcat_dns)" 1
+  ck "version, key and pending marker are the NEW image's" "$(ev build) $(ev key) $(ev pending)" \
+     "$(( mine + 100 )) NEW-ROM-KEY {\"target\":2,\"from\":1,\"started\":1,\"boots\":1,\"rollback\":false}"
+  ck "every uci-defaults script of the new ROM ran again and was consumed" "$(ev defaults)" "[]"
+  ck "…the schema stamp lives in the kept config" "$(ev schema)" 1
+  ck "a service the owner switched off stays off" "$(ev doh_link)" no
+
+  fresh; printf '/etc/travelcat\n' > "$B/root/lib/upgrade/keep.d/travelcat"   # the keep list this replaces
+  run_script "$B/root" "$B/configure.sh"
+  newrom $(( mine + 100 )) NEW-ROM-KEY; tar -xzf "$B/mock/sysupgrade.tgz" -C "$B/rom"
+  run_script "$B/rom" "$B/reboot.sh" --ro-bind "$WORK/radios.json" /inputs-radios.json
+  ck "why the keep list is narrow: keeping all of /etc/travelcat makes the OLD stamp and key shadow the new image" \
+     "$(ev build) $(ev key)" "$mine $(sed -n 2p "$B/pristine/etc/travelcat/ota.pubkey" | cut -c1-16)"
+}
+
+ask() { guest "$1"; echo "$OUT"; }   # ask <command>: its output (guest keeps it in OUT for the assertions)
+cgi_post() {   # cgi_post <op> <body-json>: the real tc-api, the way uhttpd hands it a POST
+  guest "printf %s '$2' | REQUEST_METHOD=POST QUERY_STRING=op=$1 /www/cgi-bin/tc-api 2>/dev/null | tail -n 1"
+}
+drain() { guest "/usr/bin/tc-state drain; $1"; }   # the engine consumes the spool, then waits as told
+
+scenario_api() {   # the PWA's path: tc-api → the action spool → tc-state → tc-ota
+  local new=$(( $(my_build) + 100 ))
+  fresh; device_url "$BASE"; point "$(release "$new")" stable
+  ota status >/dev/null
+  cgi_post ota.auto '{"auto":false}'
+  ck "POST ota.auto is queued" "$OUT" '{"ok":true,"queued":true}'
+  drain ''
+  ck "…the engine switches it off, in uci" "$(ask 'uci -q get travelcat.config.ota_auto')" 0
+  ota status; ck "…and the status says so" "$(status .auto)" false
+  cgi_post ota.auto '{"auto":"maybe"}'; drain ''
+  ck "a value that is not true or false is refused where it lands" "$(ask 'uci -q get travelcat.config.ota_auto')" 0
+  cgi_post ota.auto '{"auto":true}'; drain ''
+  ck "…and back on" "$(ask 'uci -q get travelcat.config.ota_auto')" 1
+  cgi_post ota.check '{}'
+  ck "POST ota.check is queued" "$OUT" '{"ok":true,"queued":true}'
+  drain 'i=0; while [ $i -lt 250 ] && ! grep -q "\"last_check\":[0-9]" /var/run/travelcat/ota.json 2>/dev/null; do sleep 0.2; i=$((i + 1)); done'
+  ck "the engine ran the check: the offer is there" "$(status '.outcome, .available.build_id' | tr '\n' ' ')" "update-available $new"
+  ck "…sysupgrade untouched by a check" "$(sysupgrade_calls)" ""
+  guest "REQUEST_METHOD=GET QUERY_STRING=op=state /www/cgi-bin/tc-api 2>/dev/null | tail -n 1"
+  ck "GET op=state carries the ota object" "$(jq -c '{a: .ota.available.build_id, s: .ota.supported, b: .ota.busy, st: .state}' <<<"$OUT")" "{\"a\":$new,\"s\":true,\"b\":null,\"st\":\"ONLINE\"}"
+  cgi_post ota.install '{}'
+  drain 'i=0; while [ $i -lt 300 ] && ! grep -q "^sysupgrade -v" /tc-sim/mock/log 2>/dev/null; do sleep 0.2; i=$((i + 1)); done'
+  ck "POST ota.install → engine → tc-ota → sysupgrade, settings kept" "$(sysupgrade_calls)$(flags)" "-T /tmp/travelcat-ota/image.bin;-v /tmp/travelcat-ota/image.bin;"
+  cgi_post ota.nonsense '{}'
+  ck "an unknown op is refused at the CGI" "$OUT" '{"error":"unknown op"}'
+}
+
+# ---- the bench -----------------------------------------------------------------------------------------------
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi   # sourced for a bench: helpers only
+SCENARIOS=(cron lock check install gates postboot health keep api)
+if [[ ${1:-} == list ]]; then printf '%s\n' "${SCENARIOS[@]}"; exit 0; fi
+stage
+BASE=$(channel)
+trap 'pkill -f "http.server .* --directory $B/channel" 2>/dev/null; umount "$BINFMT" 2>/dev/null || true; rmdir "$BINFMT" 2>/dev/null || true' EXIT
+echo "== mock channel on $BASE"
+for s in ${*:-${SCENARIOS[*]}}; do
+  p=$PASS f=$FAIL; t=$SECONDS
+  echo "== $s"
+  "scenario_$s" || echo "  (scenario aborted)"
+  echo "RESULT $s: pass=$((PASS - p)) fail=$((FAIL - f)) ($((SECONDS - t))s)"
+done
+echo "RESULT ota: pass=$PASS fail=$FAIL"
+[ "$FAIL" -eq 0 ]

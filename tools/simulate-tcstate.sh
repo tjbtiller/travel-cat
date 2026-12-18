@@ -23,7 +23,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-IMG=${TRAVELCAT_SIM_IMAGE:-$PWD/images/travelcat-25.12.6-unit-A-sysupgrade.bin}
+IMG=${TRAVELCAT_SIM_IMAGE:-$PWD/images/travelcat-$(sed -n 's/^OPENWRT=//p' tools/build-image.sh)-unit-A-sysupgrade.bin}
 # the design's intervals are 10 s / 60 s / 60 s / 30 s; the engine takes them from the environment
 TICK=1 PROBE_EVERY=3 DOH_EVERY=3 SCAN_EVERY=4 JOIN_TIMEOUT=3
 
