@@ -172,6 +172,12 @@ Print A6, then run the `docs/setup-card.md` quality gates (scan from paper, two 
 - **After an OTA update** (`docs/OTA.md`): the cat is back on its previous version by itself and says so → it rolled
   back, nothing to do. It is up but the app reports a support-needed message → `logread | grep -E 'tc-ota|upgrade'`,
   `cat /etc/travelcat/ota-state.json`, then re-flash by cable (§3). It does not come up at all → TFTP recovery (above).
+- **5 GHz crawls (few KB/s, big jitter, 30-75% packet loss) but associates at full rate** → this TR1200's
+  MT7613/mt7615e 5 GHz silicon stalls its data plane in VHT80 (bench 2026-12-18, unit A: association at
+  433 Mbps / -29 dBm, then 8 MB in 111 s ≈ 74 KB/s; channel survey clean, `tx failed 0`; VHT40 jittery,
+  VHT20 loss-free at ~1.8 MB/s). `61-travelcat-net` caps affected radios to `VHT20` on first boot — keep
+  it. Evidence checklist if revisited: `iw dev phy1-ap0 station dump` (bitrate vs throughput),
+  `iw dev phy1-ap0 survey dump` (busy %), `iw reg get`, per-mode `dd if=/dev/zero bs=64k | ssh` timings.
 
 ## 10. Decisions to confirm today
 
