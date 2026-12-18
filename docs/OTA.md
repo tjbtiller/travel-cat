@@ -480,9 +480,10 @@ a marker. A refusal from before the hand-off never meets this path, and no secur
 made of the hand-off.
 
 **Still owed: the hardware retest of the install, post-boot health confirmation, and steps 2–5.**
-Unit A is on build `202612181802` with `outcome: failed` and that build in `blocked`; clear it
-with `tc-ota unblock 202612181802` or reflash a fresh baseline by cable before retesting. Until
-the hardware steps pass nothing goes to `stable`. The harness tails the updater's log over ssh
+The fixed software is build `202612181937` (tree `4c639ef`). Unit A is on the earlier candidate
+`202612181802` with `outcome: failed` and that build in `blocked`; clear it with
+`tc-ota unblock 202612181802` or reflash a fresh baseline by cable before retesting. Until the
+hardware steps pass nothing goes to `stable`. The harness tails the updater's log over ssh
 during the attempt (`logs/updater-*.log`; `/var/run/travelcat/ota.log` is tmpfs and gone after a
 reboot) and runs the no-risk `sysupgrade -b -` first (the settings backup a real flash writes
 before anything).

@@ -7,18 +7,22 @@ after the engine landed on main; **rebuilt 2026-12-18 for the open-Wi-Fi default
 `WIFI:T:nopass;S:<ssid>;;` — DESIGN §1), then through the same-day UX, iOS-overlay, onboarding/uplink
 reliability, net-protect/net-contract, OTA and Wi-Fi-password/admin-gate passes. **Final 2026-12-18
 build (sanitized source tree `docs/public-readme` @ `8f6b2db`, plus OTA bench harness `cda300c`,
-identity-agnostic simulator fix `b0fbaf7`, and the OTA handoff fix `3c34405`/`e7cae02`, `VERSION 1.0.0`,
-build_id `202612181801`) merges everything:** net-protect hardening + Hagezi DNS blocklist/saved-network trust
+identity-agnostic simulator fix `b0fbaf7`, OTA handoff fix `3c34405`/`e7cae02`, and the OTA post-boot
+AP health + bench-harness fix on `fix/ota-health` @ `4c639ef`, `VERSION 1.0.0`, build_id
+`202612181937`) merges everything:** net-protect hardening + Hagezi DNS blocklist/saved-network trust
 + Mullvad/WireGuard VPN, net-contract status/timeout/import request-id fields, Protection/VPN/trust
 PWA screens, AP Wi-Fi password set/clear with the physical admin gate, and the autonomous signed OTA
-updater with channel URL `tjbtiller/travel-cat`.
+updater with channel URL `tjbtiller/travel-cat`. The latest build includes the license/OTA fixes:
+`tc-ota health` now judges AP health from the real netifd `network.wireless status` shape (radio
+`up` plus an enabled `config.mode == "ap"` interface; no nonexistent interface `up`), and the bench
+harness compares pre-install/post-install facts, probes portably and recognises an in-flight flash.
 
 **Sanitized source:** public docs and code carry neutral strings (the PWA fallback name is
 "Travel Cat", identity examples use placeholders). The gift units' real names come only from the
 untracked `identities/unit-{A,B}.{conf,json}` files at build time and are not reproduced here; the
 built unit-A/unit-B images bake those configured identities, while the PWA's fallback and the web
 manifest labels stay generic. Sim proofs on this build: firstboot **209 pass**, tcstate **387 checks /
-19 scenarios**, OTA **147 pass**, web **113/113**, e2e selftest **40/0**. Re-run with `tools/simulate-firstboot.sh all`
+19 scenarios**, OTA **150 pass**, web **113/113**, e2e selftest **50/0**. Re-run with `tools/simulate-firstboot.sh all`
 (≈40 s), `tools/simulate-tcstate.sh` (≈5 min), `tools/simulate-ota.sh` (≈4 min) and
 `node tools/simulate-web.mjs` (≈60 s). Bench card: `FLASH-CHEAT.md`.
 
@@ -26,18 +30,18 @@ manifest labels stay generic. Sim proofs on this build: firstboot **209 pass**, 
 
 | File | Bytes | sha256 | What it is |
 |---|---|---|---|
-| `travelcat-25.12.6-unit-A-sysupgrade.bin` | 7930131 | `cb16bc53f7b814503844beea6beb132f545cb4dbb77da08862dbc6a2275a68e0` | **Unit A** — configured per-unit identity in ROM (untracked `identities/unit-A`), open AP, OTA key + version stamp, re-arms after any reset |
-| `travelcat-25.12.6-unit-B-sysupgrade.bin` | 7930131 | `1ad72508549c7d0ab49c12661f1949f33b2a35ff257fa0223172ab9e070ab170` | **Unit B** — configured per-unit identity in ROM (`identities/unit-B`), same |
-| `travelcat-25.12.6-unit-generic-sysupgrade.bin` | 7930131 | `79d4dcf9aa9ca6a15820e651137ad5744abc2bd2e14308a83cb3183e2ce038df` | No identity (stock behaviour). Fallback only (still carries OTA key + version stamp + stock net config) |
+| `travelcat-25.12.6-unit-A-sysupgrade.bin` | 7930131 | `a40424fd99c8208c099d7c1ff6e9cac569d9938bf6a56ac08fea41943a714730` | **Unit A** — configured per-unit identity in ROM (untracked `identities/unit-A`), open AP, OTA key + version stamp, re-arms after any reset |
+| `travelcat-25.12.6-unit-B-sysupgrade.bin` | 7930131 | `31fcefe7f53f9aa161cdfe255d698e50f0a401b7cc56ddbe4db077a7beec7aaa` | **Unit B** — configured per-unit identity in ROM (`identities/unit-B`), same |
+| `travelcat-25.12.6-unit-generic-sysupgrade.bin` | 7930131 | `c565dbf2f159c5e06dc8166d30f88b8b03502510bb296e1c4304918fc6fe45c6` | No identity (stock behaviour). Fallback only (still carries OTA key + version stamp + stock net config) |
 | `travelcat-identity-A.tar.gz` | 281 | `334338b43adb54673299dd83312908cb16a9b60d37c778532311f3bd246e7aa4` | Identity for `sysupgrade -f` onto the generic image (no PSK, no root_password) |
 | `travelcat-identity-B.tar.gz` | 278 | `3d1079003cc1da1fb558d9d7dfa65db64488aa7bd1cdcba2d52d67d3bb34208c` | same |
 | `travelcat-25.12.6-unit-{A,B,generic}-sysupgrade.manifest` | 5526 | `64763f590947923860fd3f0a806c692230452317add4018184d67d397b08a041` | Full package list, 171 packages, identical for all three |
 | `SHA256SUMS` | 851 | | machine-checkable copy of the above |
 
 Baked OTA stamp and key (unit A; B identical, generic carries the same key + stamp but no identity):
-`/etc/travelcat/version.json` = `{"product":"travel-cat","version":"1.0.0","build_id":202612181801,
-"commit":"e7cae02","openwrt":"25.12.6","target":"ramips/mt76x8","profile":"cudy_tr1200-v1",
-"date":"2026-12-18T18:01:20Z"}` (221 B); `/etc/travelcat/ota.pubkey` byte-identical to
+`/etc/travelcat/version.json` = `{"product":"travel-cat","version":"1.0.0","build_id":202612181937,
+"commit":"4c639ef","openwrt":"25.12.6","target":"ramips/mt76x8","profile":"cudy_tr1200-v1",
+"date":"2026-12-18T19:37:29Z"}` (221 B); `/etc/travelcat/ota.pubkey` byte-identical to
 `keys/ota.pubkey` (sha256 `777c144c35e119f95d23ad6e06c80dde848d94fb67fc80bc198291a568332eaa`,
 fingerprint `80c43204c820806d`); `/etc/config/travelcat` `ota_url` =
 `https://github.com/tjbtiller/travel-cat/releases/download` (matches `tc-ota` `DEFAULT_URL`).
@@ -111,7 +115,7 @@ generic image has none):
   -rwxr-xr-x  root/root    5189  /etc/uci-defaults/61-travelcat-net
   -rwxr-xr-x  root/root    1167  /etc/uci-defaults/70-travelcat-migrate
   -rwxr-xr-x  root/root    5547  /usr/bin/tc-blocklist
-  -rwxr-xr-x  root/root   22702  /usr/bin/tc-ota
+  -rwxr-xr-x  root/root   23431  /usr/bin/tc-ota
   -rwxr-xr-x  root/root   46294  /usr/bin/tc-state
   -rwxr-xr-x  root/root   27913  /usr/lib/travelcat/vpn.sh
   -rw-r--r--  root/root     594  /lib/upgrade/keep.d/travelcat
@@ -207,7 +211,7 @@ Also proven by the same run:
   1.5 s foreground poll, Online ~2.5 s, Protection/blocklist trust, VPN import/failed_id/mullvad
   sheets, Wi-Fi password set/clear/link-drop pending, admin grant/Advanced/update gating,
   a11y/overflow/320x300).
-- **Feature integration (final sanitized build tree `e7cae02`, build_id `202612181801`):**
+- **Feature integration (final sanitized build tree `4c639ef`, build_id `202612181937`):**
   net-protect (`tc-blocklist`, `/usr/lib/travelcat/vpn.sh`, `61-travelcat-net` hardening, Hagezi
   fallback 81,533 B, saved-network trust, Mullvad/WireGuard profiles + kill switch), net-contract
   status fields (`blocklist updated/busy/error`, VPN `failed_id`/404 error, `vpn.import`
@@ -215,7 +219,7 @@ Also proven by the same run:
   (`/etc/rc.button/mode`, `state.admin`), and autonomous signed OTA (`/usr/bin/tc-ota`,
   `/etc/init.d/tc-ota` at `S11tc-ota`, NTP hotplug, crontab line, `keys/ota.pubkey` fingerprint
   `80c43204c820806d`, schema-1 migrator, `ota_url` = `tjbtiller/travel-cat` releases).
-  `simulate-ota.sh` **147 pass, 0 fail** on a local mock channel; the live GitHub channel must be
+  `simulate-ota.sh` **150 pass, 0 fail** on a local mock channel; the live GitHub channel must be
   public for devices (docs/OTA.md §6–8). Sanitized source means public code/docs hold no gift-unit
   names; the PWA fallback is "Travel Cat" and the web manifest labels are generic, while the
   built unit-A/unit-B images display their configured cat name from the untracked identity state.
@@ -227,9 +231,19 @@ Also proven by the same run:
   exit (`handoff()`): pid 1 running `upgraded` = taken (keep image, marker and flag for stage2);
   procd still answering `ubus call system board` = refused (show failure at once); neither for
   `TC_OTA_HANDOFF_WAIT` (60 s) = nothing started (failure, no marker left holding the nightly
-  pass). `simulate-ota.sh` adds the `handoff` scenario (**147 pass, 0 fail**); bench E2E harness
-  self-test `tools/e2e/selftest-abort.sh` **40/0**. An image built before this needs a cable
-  flash of this build before OTA can update itself (docs/OTA.md §6/§9).
+  pass). `simulate-ota.sh` adds the `handoff` scenario and the real-netifd AP-health cases (**150
+  pass, 0 fail**); bench E2E harness self-test `tools/e2e/selftest-abort.sh` **50/0**. An image built
+  before this needs a cable flash of this build before OTA can update itself (docs/OTA.md §6/§9).
+- **OTA AP health + harness fix (`4c639ef`, build_id `202612181937`):** real hardware OTA booted the
+  new build but post-boot health failed on `ok ap` because `network.wireless status` in netifd 25.12.6
+  has no `up` key on interfaces (only the radio is `up`). `tc-ota health` now checks a radio `up` plus
+  an enabled `config.mode == "ap"` interface (not disabled, and interface `up` not false when present),
+  handling the array (real) and keyed-object (older) radio shapes. `simulate-ota.sh` uses the real
+  fixture with radio-down, disabled-AP and no-interface regression cases. E2E harness fixes:
+  pre-install baseline facts compared after the flash, portable `reachable()` (`nc`, HTTP/curl
+  fallback, not `/dev/tcp` alone), reboot confirmed via ssh/uptime, install recognises a flash already
+  landed or under way, and the unreachable message's got/want order is fixed; `health.sh` and
+  `reflash.sh` ported into `tools/e2e/`.
 
 ## 6. Findings that changed the design
 
@@ -301,7 +315,7 @@ fallback for native Chrome install (§7/DESIGN §7). `node tools/simulate-web.mj
 reliability, Protection/VPN sheets, trust, Wi-Fi password set/clear/link-drop pending, admin
 slider grant/Advanced/update gating, a11y/overflow/320x300 fits, CSP/no-JS-errors). The OTA
 updater `/usr/bin/tc-ota` + `/etc/init.d/tc-ota` (`S11tc-ota`), `tc-blocklist`, `vpn.sh`, and the
-`61-travelcat-net` hardening uci-defaults all ship; `tools/simulate-ota.sh`: **147 pass, 0 fail**
+  `61-travelcat-net` hardening uci-defaults all ship; `tools/simulate-ota.sh`: **150 pass, 0 fail**
 (local mock channel; signed manifests, keep-config sysupgrade, healthy/rollback paths, API ops).
 
 Still not in it: the speed chip, a PWA reset from the UI (the `reset.armed` scaffold was removed;
@@ -320,7 +334,7 @@ tools/gen-identity.sh            # once; SSIDs/hostnames only (no PSK; gitignore
 tools/build-image.sh all         # ImageBuilder (downloaded + sha256-checked on first run), three images
 tools/simulate-firstboot.sh all  # the proof in §5: 209 pass
 tools/simulate-tcstate.sh        # the engine, on the image's own userland: 387 checks
-tools/simulate-ota.sh            # updater on the image's own userland against a mock channel: 147 pass
-tools/e2e/selftest-abort.sh      # OTA bench harness self-test (no hardware): 40 pass
+tools/simulate-ota.sh            # updater on the image's own userland against a mock channel: 150 pass
+tools/e2e/selftest-abort.sh      # OTA bench harness self-test (no hardware): 50 pass
 node tools/simulate-web.mjs      # PWA onboarding/protection/VPN/admin/AP password (headless Chrome + CDP): 113 checks
 ```

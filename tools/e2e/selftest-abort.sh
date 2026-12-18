@@ -192,7 +192,7 @@ t "…exactly two tries were made" "$(grep -c 'try [0-9] of 3' "$S/install.log")
 t "…the flash is told from the flap by the time away" "$(grep -c 'away for minutes and is back' "$S/install.log")" 1
 t "…install captured the pre-install baseline (build $BASE)" "$(sed -n 's/^build=//p' "$(cat "$BEFORE_INSTALL" 2>/dev/null)" 2>/dev/null)" "$BASE"
 t "…the staged candidate image is untouched (sha256 of the test copy's file)" "$(sha256sum "$img" | cut -d' ' -f1)" "$CAND_A_SHA"
-t "…the tunnel is closed, the bench itself stays up for `after`" "$(laptop)" "server=up tunnel=down pending=no"
+t '…the tunnel is closed, the bench itself stays up for after' "$(laptop)" "server=up tunnel=down pending=no"
 
 echo "== S10 install recognises a flash already landed from an earlier try (no new POST)"
 fresh_cat; step prep >/dev/null
