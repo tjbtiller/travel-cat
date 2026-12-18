@@ -1,39 +1,42 @@
 # Travel Cat firmware — image manifest
 
-Built 2026-12-14, no hardware. Everything listed here is gitignored and regenerates in about 90 s with
+Built 2026-12-14, no hardware. Everything listed here is gitignored and regenerates in about 75 s with
 `tools/build-image.sh all` (network needed for the ImageBuilder's package index). Rebuilt 2026-12-14
 after the engine landed on main; **rebuilt 2026-12-18 for the open-Wi-Fi default** (APs
-`encryption=none`, no key, `ieee80211w=0`; no PSK generated or shipped; card QR
-`WIFI:T:nopass;S:<ssid>;;` — DESIGN §1), then again the same day with the **UX pass merged**
-(`feat/ux-pass`: install-as-app PWA, manifest scope `/travelcat/`, maskable icons + screenshots)
-and `tc-state`'s first-boot dnsmasq `restart` fix (§6.9); rebuilt again with the **iOS overlay fix**
-(walkthrough/sheets follow `window.visualViewport`; DESIGN §7), then with the **onboarding/uplink
-reliability fix** (`feat/ux-pass` 5a189cd: direct single-station join, 2 s tick / 1 s while joining,
-separate `dns_worker`, one-jq cached `tc-api`, durable `walkthrough_done` + `tc-wt-pending`
-localStorage, 70-travelcat-migrate schema stamp). **Final 2026-12-18 build (tree `4cb5656`,
-`VERSION 1.0.0`, build_id `202612181514`) merges all features:** net-protect hardening +
-Hagezi DNS blocklist/saved-network trust + Mullvad/WireGuard VPN, net-contract status/timeout/import
-request-id fields, Protection/VPN/trust PWA screens, and the autonomous signed OTA updater with
-channel URL `tjbtiller/travel-cat` (`dfa722c`). Re-run the proofs with `tools/simulate-firstboot.sh all`
-(≈40 s), `tools/simulate-tcstate.sh` (≈3 min), `tools/simulate-ota.sh` (≈4 min) and
-`node tools/simulate-web.mjs` (≈50 s). Bench card: `FLASH-CHEAT.md`.
+`encryption=none`, no key, `ieee80211w=0`; no PSK generated or shipped; QR
+`WIFI:T:nopass;S:<ssid>;;` — DESIGN §1), then through the same-day UX, iOS-overlay, onboarding/uplink
+reliability, net-protect/net-contract, OTA and Wi-Fi-password/admin-gate passes. **Final 2026-12-18
+build (sanitized source tree `docs/public-readme` @ `8f6b2db`, plus OTA bench harness `cda300c`
+and identity-agnostic simulator fix `b0fbaf7`, `VERSION 1.0.0`, build_id `202612181656`) merges everything:** net-protect hardening + Hagezi DNS blocklist/saved-network trust
++ Mullvad/WireGuard VPN, net-contract status/timeout/import request-id fields, Protection/VPN/trust
+PWA screens, AP Wi-Fi password set/clear with the physical admin gate, and the autonomous signed OTA
+updater with channel URL `tjbtiller/travel-cat`.
+
+**Sanitized source:** public docs and code carry neutral strings (the PWA fallback name is
+"Travel Cat", identity examples use placeholders). The gift units' real names come only from the
+untracked `identities/unit-{A,B}.{conf,json}` files at build time and are not reproduced here; the
+built unit-A/unit-B images bake those configured identities, while the PWA's fallback and the web
+manifest labels stay generic. Sim proofs on this build: firstboot **209 pass**, tcstate **387 checks /
+19 scenarios**, OTA **125 pass**, web **113/113**. Re-run with `tools/simulate-firstboot.sh all`
+(≈40 s), `tools/simulate-tcstate.sh` (≈5 min), `tools/simulate-ota.sh` (≈4 min) and
+`node tools/simulate-web.mjs` (≈60 s). Bench card: `FLASH-CHEAT.md`.
 
 ## 1. Artifacts (`images/`)
 
 | File | Bytes | sha256 | What it is |
 |---|---|---|---|
-| `travelcat-25.12.6-unit-A-sysupgrade.bin` | 7864595 | `75d367fd6db75839215012f3ab0b08cebe299c6ff23f108a4879b9054d1ed4a9` | **Unit A (Cat-A express)** — identity in ROM, open AP, OTA key + version stamp, re-arms after any reset |
-| `travelcat-25.12.6-unit-B-sysupgrade.bin` | 7864595 | `d184c264996da9761e193f5c5cc230062c7a249bf5da8f6ffbff2ff41b3e8b9e` | **Unit B (Cat-B express)** — same |
-| `travelcat-25.12.6-unit-generic-sysupgrade.bin` | 7864595 | `46c54279b4572d57d6f7ed8b2dbe1c5aebd9beddd5fc999d97adea3a127c8f9d` | No identity (stock behaviour). Fallback only (still carries OTA key + version stamp + stock net config) |
+| `travelcat-25.12.6-unit-A-sysupgrade.bin` | 7930131 | `567d1f96e30c16f248eb4db64c33ccb1946d9841d6e5c1ee8e10bc780261f537` | **Unit A** — configured per-unit identity in ROM (untracked `identities/unit-A`), open AP, OTA key + version stamp, re-arms after any reset |
+| `travelcat-25.12.6-unit-B-sysupgrade.bin` | 7930131 | `a93d7a6f6a90fbdb7424051a2524ce4317d3e22c360c02624dfc5485592ee650` | **Unit B** — configured per-unit identity in ROM (`identities/unit-B`), same |
+| `travelcat-25.12.6-unit-generic-sysupgrade.bin` | 7930131 | `a5386d6820066c99a550fe77c31c381e028975d25a7d5d4c568bf2dbc9db5656` | No identity (stock behaviour). Fallback only (still carries OTA key + version stamp + stock net config) |
 | `travelcat-identity-A.tar.gz` | 281 | `334338b43adb54673299dd83312908cb16a9b60d37c778532311f3bd246e7aa4` | Identity for `sysupgrade -f` onto the generic image (no PSK, no root_password) |
 | `travelcat-identity-B.tar.gz` | 278 | `3d1079003cc1da1fb558d9d7dfa65db64488aa7bd1cdcba2d52d67d3bb34208c` | same |
 | `travelcat-25.12.6-unit-{A,B,generic}-sysupgrade.manifest` | 5526 | `64763f590947923860fd3f0a806c692230452317add4018184d67d397b08a041` | Full package list, 171 packages, identical for all three |
 | `SHA256SUMS` | 851 | | machine-checkable copy of the above |
 
 Baked OTA stamp and key (unit A; B identical, generic carries the same key + stamp but no identity):
-`/etc/travelcat/version.json` = `{"product":"travel-cat","version":"1.0.0","build_id":202612181514,
-"commit":"4cb5656","openwrt":"25.12.6","target":"ramips/mt76x8","profile":"cudy_tr1200-v1",
-"date":"2026-12-18T15:14:44Z"}` (221 B); `/etc/travelcat/ota.pubkey` byte-identical to
+`/etc/travelcat/version.json` = `{"product":"travel-cat","version":"1.0.0","build_id":202612181656,
+"commit":"b0fbaf7","openwrt":"25.12.6","target":"ramips/mt76x8","profile":"cudy_tr1200-v1",
+"date":"2026-12-18T16:56:49Z"}` (221 B); `/etc/travelcat/ota.pubkey` byte-identical to
 `keys/ota.pubkey` (sha256 `777c144c35e119f95d23ad6e06c80dde848d94fb67fc80bc198291a568332eaa`,
 fingerprint `80c43204c820806d`); `/etc/config/travelcat` `ota_url` =
 `https://github.com/tjbtiller/travel-cat/releases/download` (matches `tc-ota` `DEFAULT_URL`).
@@ -53,9 +56,9 @@ There is **no factory image** for this device: the ImageBuilder emits only `squa
 (`make info`: profile `cudy_tr1200-v1`, SupportedDevices `cudy,tr1200-v1 R46`). Stock firmware accepts only
 Cudy-signed files, hence Cudy's own intermediate image for hop 1.
 
-Image layout (all three): kernel 2,124,003 bytes, squashfs 5,722,684 bytes at byte 2,124,003, padding to
-0x780000, then the JSON metadata (`"version":"25.12.6"`, `"revision":"r33311-981c978eff"`,
-`"board":"cudy_tr1200-v1"`). 7.5 MiB of a 15.5 MiB firmware partition — about 8.0 MiB left for settings and packages.
+Image layout (all three): kernel 2,124,003 bytes, squashfs 5,743,024 bytes at byte 2,124,003, padding to
+0x790000, then the JSON metadata (`"version":"25.12.6"`, `"revision":"r33311-981c978eff"`,
+`"board":"cudy_tr1200-v1"`). 7.6 MiB of a 15.5 MiB firmware partition — about 7.9 MiB left for settings and packages.
 
 ## 2. Recipe
 
@@ -90,8 +93,8 @@ Decisions against the brief, each read from the 25.12.6 package index or the off
 generic image has none):
 
 ```
-  -rwxr-xr-x  root/root    1656  /etc/board.d/90-travelcat-identity
-  -rwxr-xr-x  root/root    1120  /etc/hotplug.d/ieee80211/20-travelcat-identity
+  -rwxr-xr-x  root/root    1625  /etc/board.d/90-travelcat-identity
+  -rwxr-xr-x  root/root    1447  /etc/hotplug.d/ieee80211/20-travelcat-identity
   -rwxr-xr-x  root/root     732  /etc/init.d/travelcat-identity
   lrwxrwxrwx  root/root      28  /etc/rc.d/S10travelcat-identity -> ../init.d/travelcat-identity
   -rwxr-xr-x  root/root     895  /etc/init.d/tc-ota
@@ -101,13 +104,14 @@ generic image has none):
   lrwxrwxrwx  root/root      16  /etc/rc.d/S50uhttpd -> ../init.d/uhttpd
   -rw-r--r--  root/root      62  /etc/crontabs/root
   -rwxr-xr-x  root/root     592  /etc/hotplug.d/ntp/30-travelcat-ota
-  -rw-r--r--  root/root    1326  /etc/config/travelcat
-  -rwxr-xr-x  root/root    1284  /etc/uci-defaults/60-travelcat-identity
+  -rwxr-xr-x  root/root     615  /etc/rc.button/mode
+  -rw-r--r--  root/root    1317  /etc/config/travelcat
+  -rwxr-xr-x  root/root    1282  /etc/uci-defaults/60-travelcat-identity
   -rwxr-xr-x  root/root    5189  /etc/uci-defaults/61-travelcat-net
   -rwxr-xr-x  root/root    1167  /etc/uci-defaults/70-travelcat-migrate
   -rwxr-xr-x  root/root    5547  /usr/bin/tc-blocklist
-  -rwxr-xr-x  root/root   20924  /usr/bin/tc-ota
-  -rwxr-xr-x  root/root   42403  /usr/bin/tc-state
+  -rwxr-xr-x  root/root   20933  /usr/bin/tc-ota
+  -rwxr-xr-x  root/root   46294  /usr/bin/tc-state
   -rwxr-xr-x  root/root   27913  /usr/lib/travelcat/vpn.sh
   -rw-r--r--  root/root     594  /lib/upgrade/keep.d/travelcat
   -rw-r--r--  root/root   81533  /etc/travelcat/blocklist-fallback.domains.gz
@@ -118,22 +122,22 @@ generic image has none):
   -rw-r--r--  root/root     182  /www/index.html
   -rwxr-xr-x  root/root     732  /etc/init.d/tc-state
   lrwxrwxrwx root/root       18  /etc/rc.d/S97tc-state -> ../init.d/tc-state
-  -rwxr-xr-x  root/root    6581  /www/cgi-bin/tc-api
+  -rwxr-xr-x  root/root    7738  /www/cgi-bin/tc-api
   lrwxrwxrwx  root/root      12  /www/luci -> cgi-bin/luci
-  -rw-r--r--  root/root   23671  /www/travelcat/index.html
-  -rw-r--r--  root/root    1586  /www/travelcat/manifest.webmanifest
+  -rw-r--r--  root/root   24253  /www/travelcat/index.html
+  -rw-r--r--  root/root    1596  /www/travelcat/manifest.webmanifest
   -rw-r--r--  root/root    2106  /www/travelcat/sw.js
-  -rw-r--r--  root/root   28007  /www/travelcat/css/app.css
-  -rw-r--r--  root/root  100860  /www/travelcat/js/app.js
+  -rw-r--r--  root/root   28008  /www/travelcat/css/app.css
+  -rw-r--r--  root/root  115517  /www/travelcat/js/app.js
   -rw-r--r--  root/root   16650  /www/travelcat/icons/icon-512.png
   -rw-r--r--  root/root    6097  /www/travelcat/icons/icon-192.png
   -rw-r--r--  root/root    6057  /www/travelcat/icons/apple-touch-icon.png
-  -rw-r--r--  root/root    1602  /www/travelcat/icons/icon.svg
+  -rw-r--r--  root/root    1607  /www/travelcat/icons/icon.svg
   -rw-r--r--  root/root    5442  /www/travelcat/icons/maskable-192.png
   -rw-r--r--  root/root   14756  /www/travelcat/icons/maskable-512.png
-  -rw-r--r--  root/root  104863  /www/travelcat/screenshots/home-phone.png
-  -rw-r--r--  root/root   89653  /www/travelcat/screenshots/home-wide.png
-  -rw-r--r--  root/root  148915  /www/travelcat/screenshots/walkthrough-phone.png
+  -rw-r--r--  root/root  116644  /www/travelcat/screenshots/home-phone.png
+  -rw-r--r--  root/root   95777  /www/travelcat/screenshots/home-wide.png
+  -rw-r--r--  root/root  150619  /www/travelcat/screenshots/walkthrough-phone.png
 ```
 
 ## 4. How identity lands (per-unit = no injection step at flash)
@@ -164,13 +168,13 @@ the real `hotplug-call` chain, `uci_apply_defaults` lifted verbatim from the ima
 
 | Case | Result |
 |---|---|
-| unit-A first boot | 52/52 — hostname `unit-a`, LAN `192.168.77.1/24`, both APs `Cat-A express` / `none` / no key option / enabled / `ieee80211w=0` / country `US`, travel.cat record, dropbear on lan, uhttpd http only, applier consumed, firewall offload/DNS-lock/VPN-zone/61-net hardened, dnsmasq cache 4096, DTIM 3, 70 schema stamp `1` |
-| unit-B first boot | 52/52 — same with Cat-B |
+| unit-A first boot | 52/52 — configured Unit-A identity from untracked `identities/unit-A` applied (hostname + SSID as baked; not listed in public docs), LAN `192.168.77.1/24`, both APs `none` / no key option / enabled / `ieee80211w=0` / country `US`, travel.cat record, dropbear on lan, uhttpd http only, applier consumed, firewall offload/DNS-lock/VPN-zone/61-net hardened, dnsmasq cache 4096, DTIM 3, 70 schema stamp `1` |
+| unit-B first boot | 52/52 — same with configured Unit-B identity |
 | generic first boot | 43/43 — stays stock: board.json untouched, APs `OpenWrt`/`none`/**disabled**, `192.168.1.1/24`, no travel.cat, dropbear unbound, net hardening + 70 migrator consumed |
 | generic + identity-A tar (`sysupgrade -f`) | 52/52 — identity from the overlay, same result as unit-A |
 | unit-A second boot (fresh tmpfs) | 6/6 — durable `walkthrough_done` in `/etc/config/travelcat`, one engine boot pass publishes `state.json`, `tc-api` reads it true, appliers consumed/nothing left to do |
 | sysupgrade validator | 4/4 — the **official 25.12.6** `/usr/libexec/validate_firmware_image` (board `cudy,tr1200-v1`): `valid/forceable = true/true` for unit-A, unit-B, generic, and the official image as control. Hop 3 needs no force |
-| http, image's own uhttpd | `/` 200 → `/travelcat/`, `/travelcat/` 200 (23,671 B, iOS meta present), `js/app.js` 200, icon 200, `cgi-bin/tc-api?op=state` 200 `{"walkthrough_done":true,"cat":"Cat-A"}`, `/luci/` 200. Final PWA in the image: manifest pins `start_url`/`scope` `/travelcat/`, maskable 192/512 icons, 3 screenshots; `js/app.js` carries `visualViewport`, `tc-wt-pending`, `failed_id`/`request_id`/`vpn.import`/`network.trust.set`/`blocklist.update`; `tc-state` carries `joining`/`dns_worker`/`dnsmasq restart`/trust-blocklist-VPN/OTA hooks; `tc-api` is the one-jq cached-state reader |
+| http, image's own uhttpd | `/` 200 → `/travelcat/`, `/travelcat/` 200 (24,253 B, iOS meta present), `js/app.js` 200, icon 200, `cgi-bin/tc-api?op=state` 200 (complete state JSON whose `cat` is the baked Unit-A identity's cat name), `/luci/` 200. PWA in the image: manifest pins `start_url`/`scope` `/travelcat/` with generic "Travel Cat" labels, maskable 192/512 icons, 3 screenshots; `js/app.js` carries `visualViewport`, `tc-wt-pending`, `failed_id`/`request_id`/`vpn.import`/`network.trust.set`/`blocklist.update`, `wifi.password.set`/`clear`, `admin.request`; `tc-state` carries `joining`/`dns_worker`/`dnsmasq restart`/trust-blocklist-VPN/OTA hooks/Wi-Fi password + physical admin gate; `tc-api` is the one-jq cached-state reader |
 
 Also proven by the same run:
 
@@ -202,14 +206,20 @@ Also proven by the same run:
   1.5 s foreground poll, Online ~2.5 s, Protection/blocklist trust, VPN import/failed_id/mullvad
   sheets, Wi-Fi password set/clear/link-drop pending, admin grant/Advanced/update gating,
   a11y/overflow/320x300).
-- **Feature integration (final 2026-12-18 build, tree `4cb5656`):** net-protect (`tc-blocklist`,
-  `/usr/lib/travelcat/vpn.sh`, `61-travelcat-net` hardening, Hagezi fallback 81,533 B, saved-network
-  trust, Mullvad/WireGuard profiles + kill switch), net-contract status fields (`blocklist
-  updated/busy/error`, VPN `failed_id`/404 error, `vpn.import` request_id/action), Protection/VPN/
-  trust UI, and autonomous signed OTA (`/usr/bin/tc-ota`, `/etc/init.d/tc-ota` at `S11tc-ota`, NTP
-  hotplug, crontab line, `keys/ota.pubkey` fingerprint `80c43204c820806d`, schema-1 migrator,
-  `ota_url` = `tjbtiller/travel-cat` releases). `simulate-ota.sh` **125 pass, 0 fail** on a local
-  mock channel; the live GitHub channel must be public for devices (docs/OTA.md §6–8).
+- **Feature integration (final sanitized build tree `b0fbaf7`, build_id `202612181656`):**
+  net-protect (`tc-blocklist`, `/usr/lib/travelcat/vpn.sh`, `61-travelcat-net` hardening, Hagezi
+  fallback 81,533 B, saved-network trust, Mullvad/WireGuard profiles + kill switch), net-contract
+  status fields (`blocklist updated/busy/error`, VPN `failed_id`/404 error, `vpn.import`
+  request_id/action), Protection/VPN/trust UI, AP Wi-Fi password set/clear + physical admin gate
+  (`/etc/rc.button/mode`, `state.admin`), and autonomous signed OTA (`/usr/bin/tc-ota`,
+  `/etc/init.d/tc-ota` at `S11tc-ota`, NTP hotplug, crontab line, `keys/ota.pubkey` fingerprint
+  `80c43204c820806d`, schema-1 migrator, `ota_url` = `tjbtiller/travel-cat` releases).
+  `simulate-ota.sh` **125 pass, 0 fail** on a local mock channel; the live GitHub channel must be
+  public for devices (docs/OTA.md §6–8). Sanitized source means public code/docs hold no gift-unit
+  names; the PWA fallback is "Travel Cat" and the web manifest labels are generic, while the
+  built unit-A/unit-B images display their configured cat name from the untracked identity state.
+  `tools/simulate-tcstate.sh` and `tools/simulate-ota.sh` read the baked identity from the image,
+  so the same suites pass for any gitignored identity set.
 
 ## 6. Findings that changed the design
 
