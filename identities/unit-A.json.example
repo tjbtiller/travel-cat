@@ -1,9 +1,9 @@
 {
   "travelcat_unit_v1_marker": true,
   "unit": "A",
-  "cat_name": "PLACEHOLDER-MOCHI",
+  "cat_name": "PLACEHOLDER-UNIT-A",
   "ssid": "PLACEHOLDER-SSID-A",
-  "hostname": "mochi",
+  "hostname": "unit-a",
   "accent": "marmalade",
   "root_password": "PLACEHOLDER-GENERATED-AT-FLASH-TIME"
 }

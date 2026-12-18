@@ -83,7 +83,7 @@ Key documents:
 - [`docs/IMAGE-MANIFEST.md`](docs/IMAGE-MANIFEST.md) — how images are built and what was proven
 - [`docs/OTA.md`](docs/OTA.md) — signed update channel, gates, rollback, and host tooling
 - [`docs/FLASH-CHEAT.md`](docs/FLASH-CHEAT.md) — flash and first-boot checklist
-- [`docs/gift-card.md`](docs/gift-card.md) — printable setup-card layout contract
+- [`docs/setup-card.md`](docs/setup-card.md) — printable setup-card layout contract
 - [`docs/USB-MODES.md`](docs/USB-MODES.md) — USB port capabilities and package research
 
 ## Build and test

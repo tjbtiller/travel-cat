@@ -3,7 +3,7 @@
 The TR1200 has **one USB 2.0 port** (480 Mbit PHY, ~300 Mbit real bus), with VBUS on
 GPIO4 exposed to userspace as `usb`. Everything below is about that port: which
 OpenWrt 25.12.6 packages are actually needed, what throughput is realistic on a
-580 MHz single-core MIPS, and whether it belongs in the gift.
+580 MHz single-core MIPS, and whether it belongs in the shipped image.
 
 Verified 2026-12-14 against the real 25.12.6 indexes (`mipsel_24kc` + the `mt76x8`
 target's kmods for kernel `6.12.112`), not against wiki prose — see
@@ -45,11 +45,11 @@ CPU left over for a USB NIC, but not a lot.
 
 ## The modes
 
-Legend for the last three columns: **gift** = ship in the Dec 25 image as reserved by
-the current "Simple" posture; **owner variant** = a second image the owner can build;
+Legend for the last three columns: **shipped** = include in the default image;
+**optional build** = a separate image an operator can build;
 **tier** = when.
 
-| # | Mode | Packages (exact, verified for 25.12.6) | Realistic throughput | Gift | Owner variant | Tier |
+| # | Mode | Packages (exact, verified for 25.12.6) | Realistic throughput | Shipped | Optional build | Tier |
 |---|---|---|---|---|---|---|
 | 1 | **USB Ethernet** — wired uplink for a home extender | `kmod-usb-net-rtl8152` (RTL8152/8153; pulls `r8152-firmware`) **and/or** `kmod-usb-net-asix-ax88179` (AX88179) or `kmod-usb-net-asix` (AX8817x). ~80 KB for both families. | Built-in wire ceiling is **94 Mbit** (measured, above). USB-GbE should clear that: on a stronger dual-core A20 the same class of adapter did **326 Mbit** LAN / **157 Mbit** reverse ([measured](http://314256.blogspot.com/2014/11/banana-pi-usb-20-gigabit-ethernet.html)). **120–160 Mbit is the honest MT7628 estimate** — *[INFERENCE]*, no MT7628+USB-NIC measurement found. | no | yes | **v1.1** |
 | 2a | **iPhone USB tether → WAN** | `kmod-usb-net-ipheth`, `usbmuxd` (pulls `libimobiledevice`, `libusbmuxd`, `libusb-1.0-0`, `libopenssl3`, `usbutils`) — **~2.1 MB**, because `libopenssl3` (1.75 MB) is not in the image. | **40–45 Mbit** measured on *this exact SoC* (GL-MT300N-V2 Mango, MT7628NN, vanilla OpenWrt, LAN client), **matching the phone's own 60 Mbit** once flow offload is on ([thread, Nov 2026](https://forum.openwrt.org/t/cpu-requirements-for-iphone-tethering/255397)). | no | yes | **v1.1** |
@@ -62,17 +62,17 @@ the current "Simple" posture; **owner variant** = a second image the owner can b
 | 5b | **Webcam** | `kmod-video-uvc`, `kmod-video-core`, `ustreamer` (**`mjpg-streamer` does not exist in 25.12 repos** — removed upstream; `ustreamer` is the replacement) — ~300 KB | 640×480@15 MJPEG is the realistic target on 580 MHz; 1080p is out. *[INFERENCE]* | no | no | v2 |
 | 5c | **Serial console** | **none on the router.** 115200 8N1, 3.3 V pads; adapter-side (`kmod-usb-serial-ch341` etc.) lives on your laptop | n/a | — (bench tool, always available) | — | — |
 
-### Why nothing ships in the gift
+### Why nothing ships in the default image
 
-The gift image answers one question: "hotel Wi-Fi won't work, what do I do?" That is
+The default image answers one question: "hotel Wi-Fi won't work, what do I do?" That is
 `travelmate` + `https-dns-proxy` + the PWA, all shipped. USB modes each need a *dongle
-the giftee does not own* and an owner decision at the moment of use. Shipping the
-drivers costs <100 KB, but shipping them without any UI is dead weight, and the gifts
-must not grow a settings wall.
+the user does not own* and a deliberate decision at the moment of use. Shipping the
+drivers costs <100 KB, but shipping them without any UI is dead weight, and the
+image must not grow a settings wall.
 
 ### Why modes 2 and 4 are the v1.1 candidates
 
-They are the two that make the gift *better in a hotel*, using hardware people already
+They are the two that make the router *better in a hotel*, using hardware people already
 carry:
 
 ```text
@@ -84,7 +84,7 @@ Media variant      (+~2.1 MB)   kmod-usb-storage block-mount ksmbd-server \
 
 `kmod-usb-net-rndis` alone (22 KB) already covers most Android phones; the iPhone path
 is the expensive one because `usbmuxd` drags `libopenssl3` in. Both fit: the firmware
-partition is 15.5 MB and today's image is 7.2 MB. Neither should be baked into a gift
+partition is 15.5 MB and today's image is 7.2 MB. Neither should be baked into the default
 image without a UI path (an `auto` WAN candidate in `network` config plus one PWA card)
 and a real phone on the bench — the iPhone path in particular is unvalidated on this
 hardware (see `docs/DESIGN.md` §roadmap).
@@ -93,7 +93,7 @@ hardware (see `docs/DESIGN.md` §roadmap).
 
 The DTS exports GPIO4 as `gpio-export,name = "usb"` with **output 1**, so the port is
 powered from boot in the current image — no repo code touches it. With no USB class
-drivers in the image, a plugged device gets power and nothing else. If the owner wants
+drivers in the image, a plugged device gets power and nothing else. If operators want
 the port dark when unused, that is one `uci-defaults` line writing `0` to
 `/sys/class/gpio/usb/value`; doing nothing is also fine (a few mW, no driver binds).
 
@@ -112,7 +112,7 @@ Raw apk indexes for `25.12.6` were downloaded and decoded with the ImageBuilder'
 ```text
 https://downloads.openwrt.org/releases/25.12.6/packages/mipsel_24kc/{base,packages,luci,routing,telephony}/packages.adb
 https://downloads.openwrt.org/releases/25.12.6/targets/ramips/mt76x8/kmods/6.12.112-1-a846a534ded0ac8aee22713ce7931f3e/packages.adb
-~/Projects/travel-cat/imagebuilder/ib/staging_dir/host/bin/apk adbdump <index> | grep "^  - name: <pkg>$"
+imagebuilder/ib/staging_dir/host/bin/apk adbdump <index> | grep "^  - name: <pkg>$"
 ```
 
 Every name in the tables above was found this way, with version and size; nothing was
@@ -150,7 +150,7 @@ and the unit-A overlay (`7.9 MB free of 8.3 MB`, 128 MB RAM, ~58 MB available):
 | **WireGuard** `wireguard-tools` + `kmod-wireguard` | **~215 KB compressed** total with ip-tiny + chacha20poly1305/curve25519/udptunnel4/6 | **Yes — shipped** | Native netifd proto; home `.conf` import + Mullvad account setup (DESIGN §4) |
 | **Hagezi PRO + TIF Mini blocklist** | ~10 MB raw text in `/tmp` (RAM), **0 flash**; flash fallback 81 KB gz | **Yes — shipped** | `tc-blocklist` cron + tc-state link/restart (DESIGN §3.3); ~6 MB dnsmasq RSS measured |
 
-Extroot recipe (owner-only, not shipped): USB stick ≥1 GB (ext4; 64 MB is too small once
+Extroot recipe (manual/unsupported, not shipped): USB stick ≥1 GB (ext4; 64 MB is too small once
 Tailscale/AGH logs/cache grow) → install `kmod-usb-storage`, `kmod-fs-ext4`, `block-mount`,
 `e2fsprogs` → copy overlay to `/tmp/overlay` on the stick → `uci set fstab.@mount[0].enabled=1`
 with `option target '/overlay'` → reboot and verify `df -h /overlay`. With extroot,
@@ -159,7 +159,7 @@ unsupported/untested on this box; nothing in the shipped image depends on it.
 
 ## Rebuild note
 
-Owner variant image = `tools/build-image.sh all` after adding packages to the package
+Optional build image = `tools/build-image.sh all` after adding packages to the package
 list in the build script + `PACKAGES=` line; 75 s; re-run simulate-firstboot.
 Net-protect (2026-12-18) already adds `wireguard-tools kmod-wireguard` to the stock
 package list; the DNS blocklist needs no extra package (`tc-blocklist` in files/).

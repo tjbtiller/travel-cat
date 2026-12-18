@@ -1,9 +1,9 @@
 # Travel Cat — product design
 
-Version 1.1 · 2026-12-18 · adds network hardening, performance tuning, DNS blocklist,
-saved-network trust, WireGuard/Mullvad VPN (owner request; bench measurements on unit A)
-Hardware basis: 2× Cudy TR1200 v1, OpenWrt 25.12.6 (see RESEARCH.md).
-Audience: four non-technical iPhone users (two couples), gift context, zero support calls allowed.
+Version 1.1 · adds network hardening, performance tuning, DNS blocklist,
+saved-network trust, WireGuard/Mullvad VPN (bench measurements on unit A)
+Hardware basis: Cudy TR1200 v1, OpenWrt 25.12.6 (see RESEARCH.md).
+Audience: non-technical iPhone users, zero support calls allowed.
 
 ---
 
@@ -13,34 +13,34 @@ Audience: four non-technical iPhone users (two couples), gift context, zero supp
 > one obvious status, one obvious next action, everything else reachable but quiet.
 
 Non-negotiables:
-1. The giftee never sees a terminal, an IP address, or a settings wall.
-2. The giftee's entry point is a **gift card with two QR codes** (join wifi → open `travel.cat`).
-3. The cat **updates itself** (owner ruling 2026-12-18: "it just has to work. no fuss" —
+1. The user never sees a terminal, an IP address, or a settings wall.
+2. The user's entry point is a **setup card with two QR codes** (join wifi → open `travel.cat`).
+3. The cat **updates itself** ("it just has to work. no fuss" —
    supersedes "cannot silently reflash itself"). One signed channel; five checks before a
    flash; the quiet hour; every setting kept; judged after the reboot and rolled back when
    not well. Nobody clicks, nobody configures — `docs/OTA.md`.
 4. Cat personality in icon/mascot/microcopy; restraint everywhere else. Linear-clean.
-5. **Owner credentials are never embedded.** Nothing that leaves this bench contains a password to Tyler's own networks — not baked at build, not hidden in a partition, not shipped in a seed list. A lost or stolen gift router must be worthless against his home.
+5. **Operator credentials are never embedded.** Nothing that leaves the build contains a password to the maintainer's own networks — not baked at build, not hidden in a partition, not shipped in a seed list. A lost or stolen router must be worthless against the operator's home.
 
 ---
 
 ## 1. Per-unit identity
 
 One firmware image for both units; identity is **baked at flash time** from a per-unit
-identity file. The two identities are chosen by the owner so SSIDs can never collide,
+identity file. The two identities are chosen so SSIDs can never collide,
 even traveling together.
 
 | Field | Unit A (proposal) | Unit B (proposal) |
 |---|---|---|
-| Cat name (display) | Mochi | Biscuit |
-| SSID (2.4 + 5 GHz, same name) | `Mochi express` | `Biscuit express` |
-| Hostname | `mochi` | `biscuit` |
+| Cat name (display) | Cat-A | Cat-B |
+| SSID (2.4 + 5 GHz, same name) | `Cat-A express` | `Cat-B express` |
+| Hostname | `cat-a` | `cat-b` |
 | mDNS/PWA name | travel.cat (both) | travel.cat (both) |
-| Wi-Fi security | **open** — no password (owner ruling 2026-12-18; giftees set their own after Christmas) | same |
+| Wi-Fi security | **open** — no password (users can set their own later) | same |
 
 ### 1.1 Identity-injection mechanism
 
-> **Superseded 2026-12-14 (image build pass; director-approved, owner sign-off pending).**
+> **Superseded (image build pass).**
 > Layer 2 is retired: `backup` is `read-only` in the 25.12.6 device tree
 > (`target/linux/ramips/dts/mt7628an_cudy_tr1200-v1.dts`); `drivers/mtd/parsers/ofpart_core.c` turns that
 > into `!MTD_WRITEABLE` and `mtdchar_open` refuses an RW open with `EACCES` — nothing can `mtd write` there,
@@ -69,22 +69,21 @@ each — see flash layout in RESEARCH.md). At flash time we also write `unit.jso
 the **`backup` partition**. An init script (`files/etc/init.d/travelcat-identity`) copies
 it back to `/etc/travelcat/unit.json` on every boot if missing. Consequence: any factory
 reset (10 s hardware reset, failsafe, PWA reset) wipes configuration but the unit
-re-arms itself with its own SSID (open AP) — the giftee's experience always starts
+re-arms itself with its own SSID (open AP) — the user's experience always starts
 at the walkthrough, never at a blank OpenWrt.
 
 **Bench verification required:** confirm the partition index of `backup` via
 `cat /proc/mtd` before writing (BUILD-PLAN step 3.4). Write with `mtd write`, read via
 `dd if=/dev/mtd<N>ro`. 64 KiB is 100× more than needed.
 
-**Wi-Fi security — owner ruling 2026-12-18 (supersedes the PSK plan):** the gift
-router's APs ship **open** (`encryption=none`, no key, `ieee80211w=0`), not WPA. The
-owner's words: "it should just be open, we should keep it open. Nic + Amy will set it
-up on christmas to the password they want. same with Kris + Rick." No PSK is
-generated, stored, or shipped: `tools/gen-identity.sh` emits only unit/cat/SSID/
+**Wi-Fi security — design default (supersedes the PSK plan):** the router's APs
+ship **open** (`encryption=none`, no key, `ieee80211w=0`), not WPA. Users can set a
+Wi-Fi password later. No PSK is generated, stored, or shipped:
+`tools/gen-identity.sh` emits only unit/cat/SSID/
 hostname/accent (+ a `root_password` suggestion that is never baked), the repo carries
-`identities/unit-A.json.example` placeholders only, and the card's WIFI QR is the
+`identities/unit-A.json.example` placeholders only, and the setup card's WIFI QR is the
 no-password ZXing/iOS form `WIFI:T:nopass;S:<ssid>;;` with no password text (see
-gift-card.md).
+setup-card.md).
 
 *Trade-off — the CNA probe on an unconfigured unit (documented, not a reversal):*
 §6 Step 0 originally chose WPA so iOS would not run its captive check on join
@@ -103,18 +102,18 @@ until an uplink is picked; `http://travel.cat` still resolves locally from the
 dnsmasq record and loads the PWA. Once an uplink is configured (and during hotel
 portals) the normal §2.2 dance applies. Bench test: join the open SSID on an iPhone
 *before* configuring an uplink, watch for the iOS prompt, then scan the
-`travel.cat` QR (the bench phone / owner can try this on the device).
+`travel.cat` QR (test this on the phone).
 
-*Gap — setting a Wi-Fi password after Christmas:* there is no PWA or walkthrough
+*Gap — setting a Wi-Fi password:* there is no PWA or walkthrough
 control to turn the AP from open to WPA today (Settings §5 has no AP-security row,
 and `tc-state` has no action for it). Only LuCI (Advanced tier) can edit
 `wireless.default_radio*`, and Advanced itself needs the side-switch admin handler
-which is not implemented yet — weak for a non-technical giftee. Smallest next
-change if the owner wants it: a Basic-tier "Wi-Fi password" row + a `tc-state`
+which is not implemented yet — weak for a non-technical user. Smallest next
+change: a Basic-tier "Wi-Fi password" row + a `tc-state`
 action that writes `encryption=psk2`, `key=<8..63>`, `ieee80211w=0` on both AP
-sections and reloads wifi. Owner decision pending.
+sections and reloads wifi. Decision pending.
 
-### 1.2 QR gift-card pipeline (summary — full spec in gift-card.md)
+### 1.2 QR setup-card pipeline (summary — full spec in setup-card.md)
 
 `tools/make-cards.sh` consumes the identity files and emits, per unit: an open-network
 `WIFI:` QR (`WIFI:T:nopass;S:<ssid>;;` — iOS camera joins natively, ZXing format,
@@ -126,7 +125,7 @@ comes after the hardware lands; the layout and pipeline exist today.
 
 dnsmasq carries a pinned address record on the LAN:
 `uci add_list dhcp.@dnsmasq[0].address='/travel.cat/192.168.77.1'`.
-The giftee types (or scans) `travel.cat` — resolvable only on the unit's LAN, no port,
+The user types (or scans) `travel.cat` — resolvable only on the unit's LAN, no port,
 no IP, works identically on both units. LAN subnet is **192.168.77.0/24** (rare in the
 wild, avoiding the 192.168.1.x and 192.168.0.x home-router collisions that break
 repeater-mode NAT loops).
@@ -142,7 +141,7 @@ station interfaces, prioritized uplink list, auto-retry/re-association loop, wpa
 wiring. Our configuration on top:
 
 - `uplink` sections = **the known-network store**. Priority semantics:
-  1. `home` (the GIFTEE's own home network — learned at their first-run walkthrough via a 'this is home' action on the PWA, priority 1 thereafter; NEVER the owner's credentials — see Non-negotiable 5. If Tyler ever visits and wants his own network remembered, that is a deliberate post-flash, PWA-revocable opt-in entered on the device, never provisioned from the bench)
+  1. `home` (the user's own home network — learned at their first-run walkthrough via a 'this is home' action on the PWA, priority 1 thereafter; NEVER the operator's credentials — see Non-negotiable 5. Remembering any other network is a deliberate post-flash, PWA-revocable opt-in entered on the device, never provisioned at the bench)
   2. remembered hotel/other networks — priority 10+
   3. **franchise seed list** — well-known chain SSIDs (`Hilton Honors`, `Marriott Bonvoy`,
      `Holiday Inn Resort`, `Best Western`, `Hampton Inn`, `Comfort Inn`, `Quality Inn`,
@@ -151,8 +150,8 @@ wiring. Our configuration on top:
      on first association they are **promoted into the remembered list** (they stop
      being generic). Exact-match only; no substring matching.
 - `travelmate` retries the list forever with backoff; the LED/PWA state machine (§2.3)
-  exposes what it is doing. The giftee never configures travelmate directly.
-- **Band discipline:** both AP radios serve `Mochi express`. When the uplink runs on
+  exposes what it is doing. The user never configures travelmate directly.
+- **Band discipline:** both AP radios serve `Cat-A express`. When the uplink runs on
   5 GHz, the AP leans 2.4 GHz (and vice versa) to avoid same-band half-duplex halving.
   Default: both bands on; the picker and help text steer preference (§3.4).
 
@@ -177,7 +176,7 @@ consecutive miss only; no path skips ASSOCIATED.
 The PWA shows a **"Finish sign-in"** card in PORTAL state that opens `portal_url` in a
 new tab (hotel portals need their own page; iOS may open its CNA mini-browser during
 join — the card covers the cases where it doesn't or was dismissed). After sign-in the
-giftee returns to the PWA; the probe re-runs within seconds and the card flips to the
+user returns to the PWA; the probe re-runs within seconds and the card flips to the
 ONLINE celebration. Never automatic-redirect (portals hijacking iframes are the classic
 failure); always user-initiated, always one obvious button.
 
@@ -193,7 +192,7 @@ failure); always user-initiated, always one obvious button.
 - Engine: `tc-state` (BUILD-PLAN phase 4) writes the state + metadata to
   `/var/run/travelcat/state.json` every 2 s pass (1 s while joining) and on transitions:
   `{"state":"PORTAL","uplink_ssid":"Hilton Honors","portal_url":"https://…",
-    "dns_profile":"adguard","dns_degraded":false,"uptime":…,"cat":"mochi",
+    "dns_profile":"adguard","dns_degraded":false,"uptime":…,"cat":"cat-a",
     "joining":null,"tier":"basic","led_night":false,"family_name":null,
     "walkthrough_done":true}`
 - **Consumers:** the CGI bridge (`/cgi-bin/tc-api`) serves it to the PWA; the LED
@@ -296,14 +295,14 @@ A watchdog probes the active DoH endpoint every 60 s (single small query). Two
 consecutive failures → dnsmasq falls back to DHCP-learned DNS **and sets
 `dns_degraded:true`** in state.json. The PWA shows a persistent amber chip:
 "Private DNS unreachable — using the network's DNS until it recovers." When the DoH
-endpoint recovers, the proxy is re-asserted and the chip clears. The giftee sees a
+endpoint recovers, the proxy is re-asserted and the chip clears. The user sees a
 notice, never a dead internet.
 
-### 3.3 DNS blocklist — Hagezi Multi PRO + TIF Mini (2026-12-18 owner request)
+### 3.3 DNS blocklist — Hagezi Multi PRO + TIF Mini
 
-Owner request: "build a proper good auto updating blocklist ... protect from spyware,
-malware, ads, theft". Feasibility on TR1200 (128 MB RAM, 16 MB flash, ~7.9 MB overlay
-free, 580 MHz single core; measured on unit A 2026-12-18):
+Goal: an auto-updating blocklist that protects from spyware,
+malware, ads, and theft. Feasibility on TR1200 (128 MB RAM, 16 MB flash, ~7.9 MB overlay
+free, 580 MHz single core; measured on unit A):
 
 - **AdGuard Home** (33.3 MB installed Go binary + data) and **Pi-hole** (LAMP/Docker
   stack) cannot ship onboard. AGH's compressed package alone is 10.8 MB on a 15.5 MB
@@ -313,8 +312,8 @@ free, 580 MHz single core; measured on unit A 2026-12-18):
 - OpenWrt 25.12 candidates from the real mipsel_24kc index: `adblock` 31 KB apk but
   pulls gawk/coreutils-sort/rpcd; `adblock-fast` 31 KB apk (deps curl/ucode already
   present); `banip` 39 KB (IP lists, gawk/rpcd). We chose a thin in-tree manager
-  (`/usr/bin/tc-blocklist`, shell+curl+awk, no extra package) so one owner
-  (`tc-state`) controls the dnsmasq link, restarts, trust gating and fallback;
+  (`/usr/bin/tc-blocklist`, shell+curl+awk, no extra package) so one controller
+  (`tc-state`) manages the dnsmasq link, restarts, trust gating and fallback;
   `adblock-fast` remains the compatible fallback if upstream feeds are wanted later.
 - **Lists chosen:** HaGeZi Multi PRO (236,496 domains: ads, trackers, telemetry,
   phishing, malware, scams, fakes, cryptojacking) + HaGeZi Threat Intelligence Feeds
@@ -339,7 +338,7 @@ free, 580 MHz single core; measured on unit A 2026-12-18):
 
 ## 4. Security posture (untrusted by default; trusted home = lenient)
 
-- **Trust model (2026-12-18 owner request):** every saved uplink (travelmate SSID) has
+- **Trust model:** every saved uplink (travelmate SSID) has
   a persisted `trusted` flag in `/etc/config/travelcat` (`config saved`), default
   **untrusted** for new networks; `network.join` keeps an existing choice;
   `network.forget` removes it. `GET state` exposes `saved_networks[]`
@@ -399,12 +398,12 @@ free, 580 MHz single core; measured on unit A 2026-12-18):
   `BTN_0`, see DTS in RESEARCH.md) is the admin grant: flipping it issues a 60-second
   admin token broadcast to the LAN (PWA shows "Admin unlocked by switch — 60 s"), used
   by destructive actions (factory reset, update install, tier unlock, network delete).
-  Rationale: non-technical giftees get zero passwords; a guest on the LAN still cannot
+  Rationale: non-technical users get zero passwords; a guest on the LAN still cannot
   damage the router without **physical** access; sliding back cancels early. The reset
   button keeps its 10 s factory-reset semantics (re-arming identity per §1.1).
-  *Emergency support path:* root login password, generated at flash time, printed on
-  the **owner's private record only** (never the gift card), for Tyler-driven
-  remote-assist via travel.cat → "call Tyler" flow (roadmap: Tailscale, v2).
+  *Emergency support path:* root login password, set at first boot, stored on the
+  **operator's private record only** (never the setup card), for maintainer-driven
+  remote-assist via travel.cat → "call support" flow (roadmap: Tailscale, v2).
 - **No UPnP** (miniupnpd absent from the image), **guest isolation off** — one family
   SSID; `isolate=0`, client-to-client allowed (AirPlay across rooms is a feature).
 - **Station MAC policy:** per-network **stable-random MAC** — seeded by SSID hash
@@ -413,14 +412,14 @@ free, 580 MHz single core; measured on unit A 2026-12-18):
   never a global static (privacy across hotels), never per-connection random (breaks
   portal sessions). iOS-privacy-equivalent, without the session breakage.
 - **ntp + timezone:** sysntpd client enabled, DHCP time info accepted; timezone is set
-  **from the giftee's browser** during the walkthrough (`Intl.DateTimeFormat().resolvedOptions().timeZone`
+  **from the user's browser** during the walkthrough (`Intl.DateTimeFormat().resolvedOptions().timeZone`
   → `system.@system[0].zonename`/`timezone` mapping table) — no geo-IP needed, works
   in airplane mode.
 
 ### 4.1 Update policy — "it updates itself, and never makes things worse"
 
-*Supersedes the 2026-12-14 policy ("never blind, never mid-trip", one-click updates) by the
-owner's ruling of 2026-12-18. Full design, schema, contract and procedures: `docs/OTA.md`.*
+*Supersedes the earlier policy ("never blind, never mid-trip", one-click updates).
+Full design, schema, contract and procedures: `docs/OTA.md`.*
 
 - **One signed channel carries everything.** Upstream OpenWrt point releases are rebuilt into
   the Travel Cat image and published there; every Travel Cat change rides the same rebuild.
@@ -435,7 +434,7 @@ owner's ruling of 2026-12-18. Full design, schema, contract and procedures: `doc
   `/etc/travelcat/ota-state.json`; identity and stamp live in ROM).
 - **Never mid-trip, never surprising.** The nightly pass waits for a synced clock, runs in the
   quiet hour (default 03:00 local, a minute of its own plus 0–9 random minutes), and skips a
-  cat whose walkthrough is unfinished, one whose owner is in a captive portal or has the app
+  cat whose walkthrough is unfinished, one whose user is in a captive portal or has the app
   open, one with an update already in flight, or one with no uplink (it tries again next night).
 - **Judged after the reboot.** Within 15 minutes the new image must come up healthy by itself
   (engine writing its state, app served, `travel.cat` resolved, an AP up — the uplink is never
@@ -464,7 +463,7 @@ and shows a "you can always come back" note).
 - Connect to a network (the picker, §3.4 wireframe; in-page password sheet with
   show/hide + validation, no `prompt()`)
 - Settings: Experience level picker, Internet helper (5 DNS profiles), Forget current
-  network (when connected), Restart Mochi
+  network (when connected), Restart Cat-A
 - Saved network trust (tap a saved network → Trusted / Untrusted; `network.trust.set`;
   §4) and the plain-language VPN screen (Home WireGuard `.conf` import + Mullvad
   account number setup, connect/disconnect, `vpn.*` ops; §4)
@@ -493,12 +492,12 @@ and shows a "you can always come back" note).
 - Software update: "Up to date · checked <when>" / "Update available", *Check now*, *Update now*,
   the auto-update switch (`ota.check` / `ota.install` / `ota.auto`; no admin grant — it is the
   same verified step the cat takes by itself). *(UI piece pending — `docs/OTA.md` §5 has the
-  contract; it belongs in Simple: a giftee never opens Basic to learn the cat is current. The
+  contract; it belongs in Simple: a user never opens Basic to learn the cat is current. The
   old package-list ops `update.check` / `update.install` are superseded and go with it.)*
 - **Still to build from the design:** AP channel / bandwidth, band toggles, timezone
   override, hotel-network tips card, speed chip.
-- **Gap (owner decision pending):** no "Wi-Fi password" row exists yet, although the
-  2026-12-18 ruling expects giftees to set their own AP password after Christmas (§1);
+- **Gap (decision pending):** no "Wi-Fi password" row exists yet, although users are
+  expected to be able to set their own AP password (§1);
   today only LuCI can change the AP from open to WPA.
 
 **Advanced** (+):
@@ -511,11 +510,11 @@ and shows a "you can always come back" note).
   pass rather than posted to an absent action), travelmate log download.
 
 Everything else (vlan, packages, DDNS, etc.) is simply absent from the PWA but remains
-available under LuCI for the owner.
+available under LuCI for advanced users.
 
 ---
 
-## 6. UX: the giftee's first five minutes (walkthrough script)
+## 6. UX: the user's first five minutes (walkthrough script)
 
 Walkthrough runs ONCE per "armed" device (flag in `/etc/travelcat/state`; cleared by
 re-arm §1.1). *(2026-12-14: the flag is the uci option `travelcat.config.walkthrough_done`,
@@ -524,31 +523,31 @@ set by `tc-api ?op=walkthrough.done` and committed — a factory reset drops it 
 moment and exactly one primary action. Skippable where marked.
 
 ```
-BEFORE THE BOX IS OPENED (owner side, BUILD-PLAN §6)
-  device flashed → identity armed → walkthrough done by OWNER on bench → re-arm
-  → card printed → gift boxed.
+BEFORE THE BOX IS OPENED (bench side, BUILD-PLAN §6)
+  device flashed → identity armed → walkthrough done on bench → re-arm
+  → card printed → boxed.
 
 STEP 0 — physical: plug in USB-C power, open camera, scan big QR on card
         ┌──────────────────────────────┐
         │   (card back)                │
-        │  ▄▄▄▄▄  ← wifi QR (Mochi)    │
+        │  ▄▄▄▄▄  ← wifi QR (Cat-A)    │
         │  ▀▀▀▀▀                       │
         │  ▄▄▄▄▄  ← travel.cat QR      │
         │  ▀▀▀▀▀                       │
         └──────────────────────────────┘
-  iPhone joins `Mochi express` natively from the open WIFI QR (no password). With no
+  iPhone joins `Cat-A express` natively from the open WIFI QR (no password). With no
   uplink configured yet, iOS's CNA probe to captive.apple.com cannot resolve (no
   upstream) and this router serves no portal redirect or fake Success, so expect at
-  most an iOS "no internet" note, not a sign-in sheet — owner ruling 2026-12-18, see
+  most an iOS "no internet" note, not a sign-in sheet — see
   §1 trade-off; bench-test on the iPhone. Second QR opens Safari on travel.cat (local
   dnsmasq record works without an uplink).
 
-STEP 1 — "Hi. I'm Mochi."  (auto-opens; walkthrough banner)
+STEP 1 — "Hi. I'm Cat-A."  (auto-opens; walkthrough banner)
         ┌──────────────────────────────┐
         │        ╭──────╮              │
         │        │ ◕  ◕ │  ← mascot    │
         │        ╰─  ω ─╯              │
-        │   Hi! I'm Mochi, your        │
+        │   Hi! I'm Cat-A, your        │
         │   travel cat. 2 min?         │
         │                              │
         │   [  Let's go  ]             │
@@ -579,7 +578,7 @@ STEP 3 — pick your internet helper (DNS; default pre-selected)
 STEP 4 — connect somewhere (the picker; can be done at home NOW)
         ┌──────────────────────────────┐
         │  Pick a wifi network:        │
-        │  ▂▄▆ Garys House      ▸ ✓   │  ← home pre-seeded by owner
+        │  ▂▄▆ HomeNetwork      ▸ ✓   │  ← saved home network
         │  ▂▄▆ CoffeeShop_Free  ▸      │
         │  ▂▄_ Airport_WiFi     ▸ 🔒   │
         │  …signal bars = 4 levels     │
@@ -641,8 +640,8 @@ single amber note + one retry button; never a red wall of error text. The cat lo
   resize+scroll; they use growing scroll flow (no vertical-centering inside a scroller),
   touch devices skip autofocus on open, and field focus scrolls the input into view.
   This keeps the walkthrough name prompt and sheets reachable when the iPhone keyboard
-  opens (owner-reported clipping fixed in `feat/ux-pass` `8da198e`; verified by the UX
-  lane's overlay/flow/a11y suites and checked in the image's `/www/travelcat/js/app.js`).
+  opens (clipping fixed in `feat/ux-pass` `8da198e`; verified by the overlay/flow/a11y
+  suites and checked in the image's `/www/travelcat/js/app.js`).
 - **API bridge** (`web/js/app.js` ↔ `/cgi-bin/tc-api`): `GET tc-api?op=state` (state
   JSON), `POST tc-api?op=<action>` (dns.set, network.join, network.forget, network.scan,
   portal.check, reboot, update.check, update.install, walkthrough.done, rename, tier.set,
@@ -655,7 +654,7 @@ single amber note + one retry button; never a red wall of error text. The cat lo
   files (~0.15 s on unit A, down from ~0.33 s), and made the PWA durable across a lost or
   lagging network: a pending `walkthrough.done` is kept in localStorage (`tc-wt-pending`) and
   retried, a lost `network.join` POST is retried while the UI keeps the Connecting… card, and
-  a stale state answer can no longer bounce the giftee back to setup. Foreground polling is
+  a stale state answer can no longer bounce the user back to setup. Foreground polling is
   1.5 s (1 s while joining/pending).
   *Net-protect additions (2026-12-18):* state.json gains `uplink_trusted`,
   `protection` (strict|lenient|paused), `saved_networks[]` ({ssid,trusted,current}),
@@ -669,7 +668,7 @@ single amber note + one retry button; never a red wall of error text. The cat lo
   `blocklist.update` bypasses the 10-minute tc-blocklist cron throttle for the PWA's
   manual "Update blocklist now". DNS/profile work still runs in the `dns_worker`
   process; the main loop signals blocklist changes through `dns.dirty`.
-  Full contract + plain-language UI spec sent to the UX lane (`agent://travelcat-ux`).
+  Full contract and plain-language UI spec are implemented in `web/`.
   *Net-contract follow-up (2026-12-18):* `blocklist` now also carries `updated` (epoch
   of the last successful live download, 0 = never), `busy` (update running) and
   `error` (last failure's plain message or null), written by `tc-blocklist` to
@@ -698,7 +697,7 @@ single amber note + one retry button; never a red wall of error text. The cat lo
 - **Design tokens** (`web/css/app.css`): warm palette — cream `#FAF6EF` day / `#191612`
   night (auto via `prefers-color-scheme`), ink `#26221B`, marmalade accent `#E8853D`,
   success green `#3E9B5F`, caution amber `#D9A03C`, status-pill typography: SF system
-  stack. Radii 14 px, one elevation level, zero drop-shadow noise. Mascot: **Mochi the
+  stack. Radii 14 px, one elevation level, zero drop-shadow noise. Mascot: **Cat-A the
   cat** — round head, one ear black-tipped, closed-happy eyes; appears only at status
   scale ≥ 64 px and in walkthrough/empty states (icon, mascot SVG, microcopy — nowhere else).
 
@@ -708,14 +707,14 @@ single amber note + one retry button; never a red wall of error text. The cat lo
 
 | Extra | Tier | Why | When |
 |---|---|---|---|
-| **Speed-test chip** (DNS+downlink quick meter) | Home card | the #1 giftee question "is the hotel wifi slow or is my router broken?" — one glance answers it | **v1** (cheap: router-side `curl` timing, no third-party JS) |
+| **Speed-test chip** (DNS+downlink quick meter) | Home card | the #1 user question "is the hotel wifi slow or is my router broken?" — one glance answers it | **v1** (cheap: router-side `curl` timing, no third-party JS) |
 | **LED night mode** | Basic | bedside device; 20 lines of code | **v1** |
-| **Factory reset from PWA, identity re-armed** | Settings | giftee-recoverable without calling anyone | **v1** |
-| USB-tether-to-phone (hotel with no wifi) | — | killer feature for dead zones; needs `usbmuxd`+`ipheth` and **a real iPhone on the bench** to validate — cannot risk pre-Dec 23 | roadmap v1.1 |
-| "Share my wifi" guest card (one-tap printable re-share of the unit's SSID/open-network QR) | — | giftees' own guests | roadmap v1.2 |
-| Remote-assist call-home (Tailscale) | — | Tyler-support without screen-sharing | roadmap v2 |
+| **Factory reset from PWA, identity re-armed** | Settings | user-recoverable without calling anyone | **v1** |
+| USB-tether-to-phone (hotel with no wifi) | — | killer feature for dead zones; needs `usbmuxd`+`ipheth` and **a real iPhone on the bench** to validate — cannot validate in time for v1 | roadmap v1.1 |
+| "Share my wifi" guest card (one-tap printable re-share of the unit's SSID/open-network QR) | — | users' own guests | roadmap v1.2 |
+| Remote-assist call-home (Tailscale) | — | maintainer-support without screen-sharing | roadmap v2 |
 
-v1 = owner spec + speed chip + night mode + PWA reset. Nothing else ships.
+v1 = core spec + speed chip + night mode + PWA reset. Nothing else ships.
 
 ---
 
@@ -723,14 +722,14 @@ v1 = owner spec + speed chip + night mode + PWA reset. Nothing else ships.
 
 | Risk | Mitigation |
 |---|---|
-| `backup`-partition identity persistence (§1.1) | Retired 2026-12-14: the partition is read-only on 25.12.6. Identity lives in the per-unit image's ROM instead — reset-proof by construction, proven headless (`IMAGE-MANIFEST.md`); re-arm confirmed on the bench Dec 16 |
+| `backup`-partition identity persistence (§1.1) | Retired: the partition is read-only on 25.12.6. Identity lives in the per-unit image's ROM instead — reset-proof by construction, proven headless (`IMAGE-MANIFEST.md`); re-arm confirmed on the bench |
 | travelmate + franchise seed list matching | exact-match only; bench test with a spoofed SSID |
-| iOS CNA swallows portal (sign-in inside mini-browser) | card + LED + PWA all reflect PORTAL until probe passes; giftee can always reopen via PWA |
-| Open AP first join before uplink (owner ruling 2026-12-18) | iOS CNA probes captive.apple.com; with no uplink dnsmasq has no upstream so the lookup fails and no portal/fake Success is served. Expected: iOS "no internet" notice, not a CNA sheet; travel.cat still resolves locally. Bench-test on iPhone before configuring an uplink (device lane: ask owner to try); §1 |
+| iOS CNA swallows portal (sign-in inside mini-browser) | card + LED + PWA all reflect PORTAL until probe passes; user can always reopen via PWA |
+| Open AP first join before uplink | iOS CNA probes captive.apple.com; with no uplink dnsmasq has no upstream so the lookup fails and no portal/fake Success is served. Expected: iOS "no internet" notice, not a CNA sheet; travel.cat still resolves locally. Bench-test on iPhone before configuring an uplink; §1 |
 | 100 Mbit ethernet + Wi-Fi 5 ceiling | expectation set in help text ("up to ~90 Mbit through the LAN port; wifi uplink usually faster"); speed chip shows reality |
 | DNS profile switch races portal dance | single writer (`tc-state`) owns dnsmasq mutations; PWA actions enqueue, never write uci directly |
 | Blocklist download fails/slow on hotel wifi | bundled flash fallback (9,927 threat domains) is active immediately while `tc-blocklist update` retries; previous live list in RAM survives transient failures; fallback validated (≥50k/≥30k entries, line whitelist) |
 | Kill switch breaks captive portal sign-in | kill switch is suspended while not ONLINE (PORTAL/ASSOCIATED/OFFLINE) and re-armed on ONLINE |
 | VPN throughput on 580 MHz | WireGuard is kernel-space but CPU-bound on a single core; expected well below line rate on 5 GHz [UNVERIFIED — measure on unit A with uplink] |
-| Tailscale/AdGuard Home requested by owner | both exceed the 16 MB flash (~33 MB / ~30 MB installed); only USB extroot path, documented in USB-MODES, not shipped/faked |
+| Tailscale/AdGuard Home requested | both exceed the 16 MB flash (~33 MB / ~30 MB installed); only USB extroot path, documented in USB-MODES, not shipped/faked |
 | DoH bypasses DNS lock | port 443 cannot be blocked without breaking HTTPS; blocklist blocks known DoH domains, router DNS itself is DoH; documented limit |

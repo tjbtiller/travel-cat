@@ -1,9 +1,9 @@
 {
   "travelcat_unit_v1_marker": true,
   "unit": "B",
-  "cat_name": "PLACEHOLDER-BISCUIT",
+  "cat_name": "PLACEHOLDER-UNIT-B",
   "ssid": "PLACEHOLDER-SSID-B",
-  "hostname": "biscuit",
+  "hostname": "unit-b",
   "accent": "honey",
   "root_password": "PLACEHOLDER-GENERATED-AT-FLASH-TIME"
 }

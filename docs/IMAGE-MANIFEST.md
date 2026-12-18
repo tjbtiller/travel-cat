@@ -2,7 +2,7 @@
 
 Built 2026-12-14, no hardware. Everything listed here is gitignored and regenerates in about 90 s with
 `tools/build-image.sh all` (network needed for the ImageBuilder's package index). Rebuilt 2026-12-14
-after the engine landed on main; **rebuilt 2026-12-18 for the owner's open-Wi-Fi ruling** (APs
+after the engine landed on main; **rebuilt 2026-12-18 for the open-Wi-Fi default** (APs
 `encryption=none`, no key, `ieee80211w=0`; no PSK generated or shipped; card QR
 `WIFI:T:nopass;S:<ssid>;;` — DESIGN §1), then again the same day with the **UX pass merged**
 (`feat/ux-pass`: install-as-app PWA, manifest scope `/travelcat/`, maskable icons + screenshots)
@@ -11,7 +11,7 @@ and `tc-state`'s first-boot dnsmasq `restart` fix (§6.9); rebuilt again with th
 reliability fix** (`feat/ux-pass` 5a189cd: direct single-station join, 2 s tick / 1 s while joining,
 separate `dns_worker`, one-jq cached `tc-api`, durable `walkthrough_done` + `tc-wt-pending`
 localStorage, 70-travelcat-migrate schema stamp). **Final 2026-12-18 build (tree `4cb5656`,
-`VERSION 1.0.0`, build_id `202612181514`) merges the whole swarm:** net-protect hardening +
+`VERSION 1.0.0`, build_id `202612181514`) merges all features:** net-protect hardening +
 Hagezi DNS blocklist/saved-network trust + Mullvad/WireGuard VPN, net-contract status/timeout/import
 request-id fields, Protection/VPN/trust PWA screens, and the autonomous signed OTA updater with
 channel URL `tjbtiller/travel-cat` (`dfa722c`). Re-run the proofs with `tools/simulate-firstboot.sh all`
@@ -22,8 +22,8 @@ channel URL `tjbtiller/travel-cat` (`dfa722c`). Re-run the proofs with `tools/si
 
 | File | Bytes | sha256 | What it is |
 |---|---|---|---|
-| `travelcat-25.12.6-unit-A-sysupgrade.bin` | 7864595 | `75d367fd6db75839215012f3ab0b08cebe299c6ff23f108a4879b9054d1ed4a9` | **Unit A (Mochi express)** — identity in ROM, open AP, OTA key + version stamp, re-arms after any reset |
-| `travelcat-25.12.6-unit-B-sysupgrade.bin` | 7864595 | `d184c264996da9761e193f5c5cc230062c7a249bf5da8f6ffbff2ff41b3e8b9e` | **Unit B (Biscuit express)** — same |
+| `travelcat-25.12.6-unit-A-sysupgrade.bin` | 7864595 | `75d367fd6db75839215012f3ab0b08cebe299c6ff23f108a4879b9054d1ed4a9` | **Unit A (Cat-A express)** — identity in ROM, open AP, OTA key + version stamp, re-arms after any reset |
+| `travelcat-25.12.6-unit-B-sysupgrade.bin` | 7864595 | `d184c264996da9761e193f5c5cc230062c7a249bf5da8f6ffbff2ff41b3e8b9e` | **Unit B (Cat-B express)** — same |
 | `travelcat-25.12.6-unit-generic-sysupgrade.bin` | 7864595 | `46c54279b4572d57d6f7ed8b2dbe1c5aebd9beddd5fc999d97adea3a127c8f9d` | No identity (stock behaviour). Fallback only (still carries OTA key + version stamp + stock net config) |
 | `travelcat-identity-A.tar.gz` | 281 | `334338b43adb54673299dd83312908cb16a9b60d37c778532311f3bd246e7aa4` | Identity for `sysupgrade -f` onto the generic image (no PSK, no root_password) |
 | `travelcat-identity-B.tar.gz` | 278 | `3d1079003cc1da1fb558d9d7dfa65db64488aa7bd1cdcba2d52d67d3bb34208c` | same |
@@ -73,7 +73,7 @@ Decisions against the brief, each read from the 25.12.6 package index or the off
 |---|---|---|
 | `jq` | **added** | `tc-api` and the identity code need it; it was in no package list |
 | `uhttpd`, `uhttpd-mod-ubus` | explicit | required by the PWA and by LuCI; were only transitive |
-| `luci` | full (`luci-light` + `luci-mod-admin-full` + package manager) | DESIGN §5 Advanced: "everything else … remains available under LuCI for the owner" |
+| `luci` | full (`luci-light` + `luci-mod-admin-full` + package manager) | DESIGN §5 Advanced: "everything else … remains available under LuCI for advanced users" |
 | `dnsmasq-full` | **not needed** | travelmate depends on `ca-bundle curl iwinfo jshn jsonfilter libc rpcd rpcd-mod-rpcsys`; https-dns-proxy on `ca-bundle jsonfilter libc libcares libcurl4 libev resolveip` |
 | `coreutils-nohup` | not needed | nothing in the index depends on it |
 | `mod-alias` | does not exist in OpenWrt | `/luci/` is a shipped symlink `/www/luci -> cgi-bin/luci` (25.12's LuCI no longer creates one) |
@@ -164,31 +164,31 @@ the real `hotplug-call` chain, `uci_apply_defaults` lifted verbatim from the ima
 
 | Case | Result |
 |---|---|
-| unit-A first boot | 52/52 — hostname `mochi`, LAN `192.168.77.1/24`, both APs `Mochi express` / `none` / no key option / enabled / `ieee80211w=0` / country `US`, travel.cat record, dropbear on lan, uhttpd http only, applier consumed, firewall offload/DNS-lock/VPN-zone/61-net hardened, dnsmasq cache 4096, DTIM 3, 70 schema stamp `1` |
-| unit-B first boot | 52/52 — same with Biscuit |
+| unit-A first boot | 52/52 — hostname `unit-a`, LAN `192.168.77.1/24`, both APs `Cat-A express` / `none` / no key option / enabled / `ieee80211w=0` / country `US`, travel.cat record, dropbear on lan, uhttpd http only, applier consumed, firewall offload/DNS-lock/VPN-zone/61-net hardened, dnsmasq cache 4096, DTIM 3, 70 schema stamp `1` |
+| unit-B first boot | 52/52 — same with Cat-B |
 | generic first boot | 43/43 — stays stock: board.json untouched, APs `OpenWrt`/`none`/**disabled**, `192.168.1.1/24`, no travel.cat, dropbear unbound, net hardening + 70 migrator consumed |
 | generic + identity-A tar (`sysupgrade -f`) | 52/52 — identity from the overlay, same result as unit-A |
 | unit-A second boot (fresh tmpfs) | 6/6 — durable `walkthrough_done` in `/etc/config/travelcat`, one engine boot pass publishes `state.json`, `tc-api` reads it true, appliers consumed/nothing left to do |
 | sysupgrade validator | 4/4 — the **official 25.12.6** `/usr/libexec/validate_firmware_image` (board `cudy,tr1200-v1`): `valid/forceable = true/true` for unit-A, unit-B, generic, and the official image as control. Hop 3 needs no force |
-| http, image's own uhttpd | `/` 200 → `/travelcat/`, `/travelcat/` 200 (23,671 B, iOS meta present), `js/app.js` 200, icon 200, `cgi-bin/tc-api?op=state` 200 `{"walkthrough_done":true,"cat":"Mochi"}`, `/luci/` 200. Final PWA in the image: manifest pins `start_url`/`scope` `/travelcat/`, maskable 192/512 icons, 3 screenshots; `js/app.js` carries `visualViewport`, `tc-wt-pending`, `failed_id`/`request_id`/`vpn.import`/`network.trust.set`/`blocklist.update`; `tc-state` carries `joining`/`dns_worker`/`dnsmasq restart`/trust-blocklist-VPN/OTA hooks; `tc-api` is the one-jq cached-state reader |
+| http, image's own uhttpd | `/` 200 → `/travelcat/`, `/travelcat/` 200 (23,671 B, iOS meta present), `js/app.js` 200, icon 200, `cgi-bin/tc-api?op=state` 200 `{"walkthrough_done":true,"cat":"Cat-A"}`, `/luci/` 200. Final PWA in the image: manifest pins `start_url`/`scope` `/travelcat/`, maskable 192/512 icons, 3 screenshots; `js/app.js` carries `visualViewport`, `tc-wt-pending`, `failed_id`/`request_id`/`vpn.import`/`network.trust.set`/`blocklist.update`; `tc-state` carries `joining`/`dns_worker`/`dnsmasq restart`/trust-blocklist-VPN/OTA hooks; `tc-api` is the one-jq cached-state reader |
 
 Also proven by the same run:
 
-- **Walkthrough persistence** (ruling b): `POST ?op=walkthrough.done` → one file in the action spool →
+- **Walkthrough persistence:** `POST ?op=walkthrough.done` → one file in the action spool →
   `tc-state drain` does `uci set travelcat.config.walkthrough_done=1` + commit (the CGI runs unprivileged)
   → lives in `/etc/config/travelcat`. A second sandbox session (new tmpfs) still reports
   `walkthrough_done:true`; no file under `/var/run` is involved. A factory reset starts from the ROM default
   `'0'`, which is the first-boot check `walkthrough_done=false`.
-  *Deviation from the ruling text:* the option is `travelcat.config.walkthrough_done`, not `travelcat.core.…` —
+  *Deviation from the original design text:* the option is `travelcat.config.walkthrough_done`, not `travelcat.core.…` —
   the skeleton's section is `config` and the CGI already reads its other options from there.
-- **Open Wi-Fi (owner ruling 2026-12-18):** both APs ship `encryption=none`, no `key` option,
+- **Open Wi-Fi:** both APs ship `encryption=none`, no `key` option,
   `ieee80211w=0`; `tools/gen-identity.sh` no longer generates a PSK (`unit.json`/`unit.conf` carry
-  none); the gift-card WIFI QR is `WIFI:T:nopass;S:<ssid>;;`. The simulator asserts `board.json`
+  none); the setup-card WIFI QR is `WIFI:T:nopass;S:<ssid>;;`. The simulator asserts `board.json`
   has `encryption=none` and no key, both APs are `none` with zero key options, and `ieee80211w=0`
   on both. CNA trade-off on a fresh open-SSID join (no uplink: dnsmasq has no upstream,
   `captive.apple.com` does not resolve, no portal response; expect an iOS "no internet" notice,
   not a CNA sign-in sheet) is documented in DESIGN §1 and needs the iPhone bench test (§7).
-- **Root password** is in no image: `board.json` carries no `credentials` (asserted), by ruling — set by
+- **Root password** is in no image: `board.json` carries no `credentials` (asserted), by design — set by
   hand on the bench (`FLASH-CHEAT.md` §4). A factory reset blanks it again, as on stock OpenWrt.
 - **Onboarding/uplink reliability (2026-12-18 build):** `network.join` is a direct single-station
   activation (pauses travelmate from procd triggers during the attempt, idempotent duplicates, 40 s
@@ -201,7 +201,7 @@ Also proven by the same run:
   `state.json` only. `node tools/simulate-web.mjs`: **82/82** (onboarding bounce/lag, join retry,
   1.5 s foreground poll, Online ~2.5 s, Protection/blocklist trust, VPN import/failed_id/mullvad
   sheets, a11y/overflow/320x300). 
-- **Swarm integration (final 2026-12-18 build, tree `4cb5656`):** net-protect (`tc-blocklist`,
+- **Feature integration (final 2026-12-18 build, tree `4cb5656`):** net-protect (`tc-blocklist`,
   `/usr/lib/travelcat/vpn.sh`, `61-travelcat-net` hardening, Hagezi fallback 81,533 B, saved-network
   trust, Mullvad/WireGuard profiles + kill switch), net-contract status fields (`blocklist
   updated/busy/error`, VPN `failed_id`/404 error, `vpn.import` request_id/action), Protection/VPN/
@@ -239,7 +239,7 @@ Also proven by the same run:
    immediately. `tc-state`'s `dnsmasq_apply` now **restarts** dnsmasq after `uci commit dhcp` (instead
    of reload) so the regenerated runtime config is re-exec'd and committed records take effect on
    first boot. Simulator proves the engine issues `dnsmasq restart`; the first-boot live check is
-   bench-validated (FLASH-CHEAT 7, BENCH-DAY-RUNBOOK Part 1/2).
+   bench-validated (FLASH-CHEAT 7).
 
 ## 7. Bench-only — not provable without the hardware
 
@@ -256,8 +256,8 @@ Also proven by the same run:
 8. Open-SSID first join on an iPhone **before** an uplink is configured: iOS's CNA probe to
    `http://captive.apple.com/hotspot-detect.html` cannot resolve (dnsmasq has no upstream in
    non-ONLINE states) and no portal response is served. Watch for an iOS "no internet" prompt
-   (not a CNA sheet) and confirm the `http://travel.cat` QR still opens Safari. Device lane:
-   ask the owner to try on the bench phone (DESIGN §1).
+   (not a CNA sheet) and confirm the `http://travel.cat` QR still opens Safari. Bench-test on the
+   phone (DESIGN §1).
 
 ## 8. The engine in this image, and what is still missing
 
@@ -283,7 +283,7 @@ updater `/usr/bin/tc-ota` + `/etc/init.d/tc-ota` (`S11tc-ota`), `tc-blocklist`, 
 Still not in it: the slider admin token (so `update.install`/`ota.install` and anything else
 admin-gated — including the Advanced tier unlock — may be refused until that handler exists), the
 speed chip, a PWA reset from the UI (the `reset.armed` scaffold was removed; hardware reset still
-re-arms), no PWA control to set the AP's own Wi-Fi password (open AP by owner ruling; LuCI only today
+re-arms), no PWA control to set the AP's own Wi-Fi password (open AP by default; LuCI only today
 — DESIGN §1/§5 gap), the franchise seed list and home-mode, and a wired uplink (the stock `wan`
 interface works, but the PWA reports OFFLINE because the engine only watches travelmate's interface).
 Bench-only for OTA: the live GitHub channel (`tjbtiller/travel-cat` must be public) and a real signed

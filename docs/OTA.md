@@ -1,6 +1,6 @@
 # Travel Cat OTA — how every cat keeps itself up to date
 
-Version 1.0 · 2026-12-18 · implements the owner ruling of 2026-12-18:
+Version 1.0 · implements the autonomous-update policy:
 
 > "travel cat needs to automatically update itself … openwrt and if we make any changes to travel
 > cat … autonomous as well so user can forget about it and it stays up to date properly. really
@@ -9,7 +9,7 @@ Version 1.0 · 2026-12-18 · implements the owner ruling of 2026-12-18:
 This supersedes DESIGN §0.3 ("cannot silently reflash itself") and the old §4.1 ("no automatic
 flashing, ever"). Nobody configures anything: auto-update is on from the first boot, the channel
 address and the release key's public half are in the image, and the cat looks for a newer
-Travel Cat at a quiet hour, checks it five ways, installs it keeping everything the giftee set
+Travel Cat at a quiet hour, checks it five ways, installs it keeping everything the user set
 up, judges the result after the reboot, and goes back by itself if the new version is not well.
 
 ## 0. The one paragraph
@@ -76,7 +76,7 @@ each release is a tag `v<build_id>`, each channel a tag (`stable`, `beta`) whose
 image's `ca-bundle` knows, immutable per-release URLs for rollback, `gh release` to publish.
 The images contain nothing secret (the SSID is broadcast anyway; no PSK, no root password —
 §4), so a public repository is fine. **Alternative:** any static webroot behind an HTTPS name —
-set `TC_OTA_UPLOAD=rsync` and `TC_OTA_RSYNC_DEST` in `~/.config/travel-cat/ota.conf`; the
+set `TC_OTA_UPLOAD=rsync` and `TC_OTA_RSYNC_DEST` in `$HOME/.config/travel-cat/ota.conf`; the
 device side is identical.
 
 ### Manifest
@@ -96,7 +96,7 @@ device side is identical.
 | `build_id` | **The order of releases.** UTC to the minute of the build (`date -u +%Y%m%d%H%M`), one number for every image a `build-image.sh` run produces. Newer = install, same/older = nothing to do. Downgrades and replays of old signed manifests are impossible by construction. |
 | `version` | The name people see (`VERSION` in the repo; `tools/bump-version.sh`). Not used for ordering. |
 | `units` | One image per identity — the SSID and cat name are in ROM, so a cat only ever takes *its own* image. A unit without a ROM identity (the generic image) never updates itself. |
-| `min_build` | The oldest device `build_id` that may take this release in one step. For a release that needs a migration the updater cannot do, so the cat says "Tyler will update it by cable" instead of failing nightly. |
+| `min_build` | The oldest device `build_id` that may take this release in one step. For a release that needs a migration the updater cannot do, so the cat says a manual update by cable is needed instead of failing nightly. |
 | `url` | Optional. A signed manifest is the **only** thing allowed to move the channel: if it differs from `ota_url`, the updater adopts it and commits. Hosting can change without touching a cat. |
 | `notes` | One line, shown in the PWA. |
 
@@ -108,7 +108,7 @@ usign under qemu-user when no native one is installed).
 
 - public: `keys/ota.pubkey` + `keys/ota.fingerprint` — in the repo, baked into every image as
   `/etc/travelcat/ota.pubkey`
-- secret: `~/.config/travel-cat/ota/release.sec` (0600; `TC_OTA_KEY` overrides) — this host
+- secret: `$HOME/.config/travel-cat/ota/release.sec` (0600; `TC_OTA_KEY` overrides) — this host
   only, never in git, never on a device
 
 Generated once by `tools/ota-keygen.sh` (fingerprint `80c43204c820806d`). Back the secret key
@@ -173,16 +173,16 @@ runs 1–5 with only the waiting skipped.
 | running = `target`, healthy twice in a row (a poll 30 s apart) within 15 min | **confirmed**: `last_applied`, `outcome = updated`, pending cleared |
 | running = `target`, unhealthy for 15 min — or three boots on it without settling | **rollback**: fetch `v<from>/manifest.json` (signed), same gates 4–5, flash the previous release with `pending = {target: from, rollback: true}`; the bad build goes into `blocked` first, whatever happens next |
 | running = `from` (still the old image) once | might be a power cut before the write: wait one more boot |
-| running = `from` twice | the upgrade never started: give up, "did not finish — needs Tyler" |
+| running = `from` twice | the upgrade never started: give up, "did not finish — needs manual update" |
 | neither | something else was flashed by hand: nothing of ours to settle |
-| the rollback image is unhealthy too, or the previous release is not on the channel | stop: `outcome = failed`, "needs Tyler" — a human is needed, and the status says so |
+| the rollback image is unhealthy too, or the previous release is not on the channel | stop: `outcome = failed`, "needs manual support" — a human is needed, and the status says so |
 
 **Health** (`tc-ota health`) is what the image must do by itself, with no uplink: `tc-state`
 writing its state file, `/travelcat/` served, `tc-api?op=state` answering JSON, `travel.cat`
 resolving on the LAN address, at least one AP interface up. **The uplink is never judged** —
 hotel wifi being down at 3 am says nothing about the image.
 
-`blocked` builds are never offered again to that cat (manual install included) until the owner
+`blocked` builds are never offered again to that cat (manual install included) until the operator
 runs `tc-ota unblock <build_id>`.
 
 ### 3.4 State and logs
@@ -204,7 +204,7 @@ runs `tc-ota unblock <build_id>`.
 | `unreachable` | — | nothing (a hotel without internet is normal; tried tonight) |
 | `updated` | — | Updated to <version> |
 | `rolled-back` | "The new version did not settle, so this cat went back to the previous one." | as is |
-| `failed` | a calm sentence or null | as is; "needs Tyler" ones deserve a call |
+| `failed` | a calm sentence or null | as is; "needs manual support" ones deserve a call |
 
 ## 4. What an upgrade keeps — and the two traps it set
 
@@ -219,7 +219,7 @@ package config file the device changed, and unpacks that archive on the new ROM.
 | DNS profile, tier, family name, night mode, walkthrough flag, auto-update switch | `/etc/config/travelcat` |
 | the root password, dropbear keys, authorized keys | `/etc/shadow`, `/etc/dropbear/` (base-files / dropbear keep lists) |
 | an update in flight, withdrawn builds | `/etc/travelcat/ota-state.json` (ours: `files/lib/upgrade/keep.d/travelcat`) |
-| services the owner switched off | `sysupgrade` writes `10_disable_services` into the archive |
+| services the user switched off | `sysupgrade` writes `10_disable_services` into the archive |
 | **Replaced by the new image:** `version.json`, `unit.json`, `unit.conf`, `ota.pubkey`, the blocklist fallback, the PWA, every script | they live in ROM only |
 
 **Trap 1 — a keep list that is too wide.** The list used to be the whole of `/etc/travelcat`.
@@ -244,7 +244,7 @@ a new ROM's `/etc/config/firewall` never reaches an upgraded unit. So:
 doubled on every upgrade; `60-travelcat-identity` now takes it out first.)
 
 **Also closed:** the staged `unit.json` no longer carries `root_password`. That field is the
-owner's private record from `gen-identity.sh`; it used to be baked into the image (0600, but in
+operator's private record from `gen-identity.sh`; it used to be baked into the image (0600, but in
 ROM, and so in anything published). Publishing a release refuses an image without a version
 stamp, and no image carries a password any more.
 
@@ -281,7 +281,7 @@ No admin grant: a manual install is the same verified, keep-config step the cat 
 **Settings row (Simple tier):** status line from `available`/`outcome`/`last_check` — "Up to
 date · checked yesterday 03:14", "Update available", "Updated to 1.0.1", or the `problem`
 sentence; a "Check now" link; an "Auto-update" toggle bound to `ota.auto`; `busy` while a
-check or install runs. `problem` sentences that end in "needs Tyler" deserve the "call Tyler"
+check or install runs. `problem` sentences that end in "needs support" deserve the "call support"
 hint. Never a modal: an update available is a row, not an interruption. The legacy
 `update.check` / `update.install` ops (package list via `apk`) are superseded — nothing to
 upgrade on a frozen release feed — and should go when this row lands.
@@ -298,13 +298,13 @@ upgrade on a frozen release feed — and should go when this row lands.
 | `tools/promote-ota.sh <build_id> <channel>` | move a channel pointer to a release already on the channel. |
 | `tools/watch-upstream.sh` (+ `tools/systemd/travelcat-ota.{service,timer}`, hourly) | the part nobody operates: see below. |
 
-`~/.config/travel-cat/ota.conf` — the only place settings live (never the repo):
+`$HOME/.config/travel-cat/ota.conf` — the only place settings live (never the repo):
 
 ```sh
 TC_OTA_KEY="$HOME/.config/travel-cat/ota/release.sec"   # default
 TC_OTA_UPLOAD=github                                     # none (stage only, default) | github | rsync
 TC_OTA_GITHUB_REPO=tjbtiller/travel-cat
-# TC_OTA_RSYNC_DEST=tyler@host:/srv/www/ota/tc           # for rsync; served at TC_OTA_URL
+# TC_OTA_RSYNC_DEST=user@host:/srv/www/ota/tc            # for rsync; served at TC_OTA_URL
 TC_OTA_SOAK_HOURS=72
 TC_OTA_AUTO_PROMOTE=1
 TC_UPSTREAM_AUTO=1          # 0 = only report a newer OpenWrt
@@ -317,18 +317,18 @@ TC_OTA_AUTO_PUBLISH=0       # 1 = also publish merged image changes (files/, web
 
 1. **Upstream.** `https://downloads.openwrt.org/.versions.json` names the releases; if a
    `25.12.x` newer than the pin in `tools/build-image.sh` exists, the watcher — in a worktree of
-   its own (`<repo>.upstream-watch`, branch `chore/upstream-25.12`, never the owner's checkout) —
+   its own (`<repo>.upstream-watch`, branch `chore/upstream-25.12`, never the main checkout) —
    bumps the pin and `VERSION` (a patch), commits, and runs `publish-ota.sh --channel beta`:
    build, all three simulators, sign, upload. Red anywhere = nothing published.
    Only point releases of the pinned series are taken unwatched; a new series (26.x) is a
    bench decision.
 2. **Promotion.** A build that has sat on `beta` for `TC_OTA_SOAK_HOURS` is promoted to
-   `stable` automatically. `touch ~/.local/state/travel-cat-ota/hold` stops promotion while
+   `stable` automatically. `touch $HOME/.local/state/travel-cat-ota/hold` stops promotion while
    the file exists (and is the way to keep a bad beta from shipping).
 3. **App changes** (opt-in, `TC_OTA_AUTO_PUBLISH=1`): the same, for merges into the base
    branch that touch the image.
 
-State: `~/.local/state/travel-cat-ota/` (`beta.json`, `published.json`). Logs: `journalctl
+State: `$HOME/.local/state/travel-cat-ota/` (`beta.json`, `published.json`). Logs: `journalctl
 --user -u travelcat-ota.service`.
 
 **Honest limits of the soak:** without a beta device nothing *runs* the beta. The soak is a
@@ -337,16 +337,16 @@ to make it one. What protects the shipped cats is the simulator gate plus the po
 rollback; what the sims cannot see (real radios, procd, the flash itself) is what the unit-A
 end-to-end test (§9) is for, and why the first upstream bump is worth watching on the bench.
 
-### One-time set-up (what the owner provides)
+### One-time set-up (host requirements)
 
 1. **Channel.** The repository itself: `tjbtiller/travel-cat` (created 2026-12-18) — the source on
    its branches, the firmware in its releases. It must stay **public**: devices fetch anonymously,
    and the content is what the images hold — no secrets, §4. Or a
    private static host: `TC_OTA_UPLOAD=rsync` + `TC_OTA_RSYNC_DEST`, and `TC_OTA_URL` in the
    images' `ota_url`.
-2. **`~/.config/travel-cat/ota.conf`** with `TC_OTA_UPLOAD=github`.
+2. **`$HOME/.config/travel-cat/ota.conf`** with `TC_OTA_UPLOAD=github`.
 3. **Key:** already generated on this host (`keys/ota.pubkey`, fingerprint `80c43204c820806d`;
-   secret at `~/.config/travel-cat/ota/release.sec`). Back the secret up. To start over:
+   secret at `$HOME/.config/travel-cat/ota/release.sec`). Back the secret up. To start over:
    `tools/ota-keygen.sh --force`, then rebuild — and every cat already flashed would need the
    new image by cable, so do it before the first OTA-capable image leaves the bench.
 4. **First OTA-capable image by cable, once per cat** (the image on the units today has no
@@ -355,9 +355,9 @@ end-to-end test (§9) is for, and why the first upstream bump is worth watching 
    identity (§4). From then on, never a cable for an update.
 5. **`tools/watch-upstream.sh --check-only`** once by hand (prints the pin and the newest
    release), then the timer:
-   `install -Dm644 tools/systemd/travelcat-ota.{service,timer} ~/.config/systemd/user/ && systemctl --user daemon-reload && systemctl --user enable --now travelcat-ota.timer`
+   `install -Dm644 tools/systemd/travelcat-ota.{service,timer} $HOME/.config/systemd/user/ && systemctl --user daemon-reload && systemctl --user enable --now travelcat-ota.timer`
 6. **Recovery stock firmware** for TFTP in `images/upstream/cudy/` before the cats leave
-   (FLASH-CHEAT §9, BENCH-DAY-RUNBOOK: still missing as of 2026-12-18).
+   (FLASH-CHEAT §9; check before deployment).
 
 ## 7. Release rules
 
@@ -389,7 +389,7 @@ shim that records every invocation.
 | `check` | offer on show (build/version/size/notes); signature: tampered bytes, another key, another board, too far behind; unreachable is not an error; plain http off loopback refused; same/older = up to date; offer outlives a reboot; a check never downloads or flashes |
 | `install` | `sysupgrade -T` then `sysupgrade -v`, never `-n`/`-F`; pending marker on flash before the flash; `update.running` flag; sha256 and size mismatches, a refusing validator, an upgrade procd does not take, no RAM, a blocked build, a cat without identity — each stops before the flash and says so; `unblock` |
 | `gates` | each nightly gate skips (auto off, walkthrough unfinished, clock unset, wrong hour, portal sign-in, app in use, still settling) and writes nothing; all open = it installs; no uplink = try tomorrow |
-| `postboot` | healthy = confirmed; unhealthy or three boots = rollback to the previous release (signed, verified) with the bad build withdrawn; no way back = "needs Tyler"; still the old image once/twice; foreign build; nothing pending |
+| `postboot` | healthy = confirmed; unhealthy or three boots = rollback to the previous release (signed, verified) with the bad build withdrawn; no way back = "needs manual support"; still the old image once/twice; foreign build; nothing pending |
 | `health` | each health component fails on its own; no uplink is not a failure |
 | `keep` | the image's own `sysupgrade -b` on a configured cat → unpacked on a new ROM → booted with every uci-defaults script again: identity, settings, the joined network with its key, the root password and the pending marker survive; stamp/key/pending are the new image's; one `travel.cat` record; a switched-off service stays off. And the counter-proof: the old wide keep list makes the old stamp and key shadow the new image |
 | `api` | the PWA's path end to end: `POST ota.auto` → uci + status at once; `POST ota.check` → engine → offer; `GET state` carries `ota`; `POST ota.install` → engine → `tc-ota` → `sysupgrade` with settings kept; bad values and unknown ops refused |
@@ -400,14 +400,14 @@ Run all three after any change: `tools/simulate-firstboot.sh all`, `tools/simula
 
 ## 9. Unit A, end to end — the test that is still owed
 
-Not run on 2026-12-18 (unit A is on the bench in other lanes' hands; it runs once the UX and
+Not run on 2026-12-18 (unit A is reserved for other bench work; it runs once the UX and
 network fixes are flashed). The cat needs a reachable channel, so this is also the first real
 release: the channel must exist (§6, set-up 1–2) and the unit must already run an OTA-capable
 image (set-up 4). Record every answer; nothing here prints a password into chat.
 
 **0 · Before.** On unit A: `cat /etc/travelcat/version.json`, `uci show travelmate`,
 `uci get travelcat.config.{dns_profile,tier,family_name,walkthrough_done}`, both AP SSIDs, and
-confirm ssh as root with the owner's password and the joined uplink coming back after a
+confirm ssh as root with the operator's password and the joined uplink coming back after a
 reboot. Keep a cable on the LAN port for the whole test.
 
 **1 · Manual install (the PWA's path).** Publish a build one step newer than the unit's:
@@ -470,12 +470,12 @@ powered side by side: two different minutes in the quiet hour, no interaction.
 
 | Symptom | What it is | Do |
 |---|---|---|
-| `jq .ota` → `problem` ending in "needs Tyler" | an update did not settle and there was no way back, or the upgrade never started | read `logread \| grep -E 'tc-ota\|upgrade'` and `/var/run/travelcat/ota.log`; fix by cable (`sysupgrade -n -v` the current release, FLASH-CHEAT §3) |
-| `outcome: "rolled-back"` | the new version was not well on this cat; it is back on the previous one and the bad build is withdrawn here | nothing for the giftee; for the owner: find out what was unhealthy (`logread`), and do not expect that build on this cat again |
+| `jq .ota` → `problem` ending in "needs support" | an update did not settle and there was no way back, or the upgrade never started | read `logread \| grep -E 'tc-ota\|upgrade'` and `/var/run/travelcat/ota.log`; fix by cable (`sysupgrade -n -v` the current release, FLASH-CHEAT §3) |
+| `outcome: "rolled-back"` | the new version was not well on this cat; it is back on the previous one and the bad build is withdrawn here | nothing for the user; for the operator: find out what was unhealthy (`logread`), and do not expect that build on this cat again |
 | `outcome: "unreachable"` for days | no internet at night (normal on trip), or the channel moved/GitHub is down | nothing; if it persists at home, `tc-ota check` by ssh shows curl's error |
 | `outcome: "failed"`, "too far behind" | the release needs a migration the updater cannot do | update that cat by cable |
 | no answer at all after an update, no AP | the image does not boot: the one case software cannot undo | Cudy u-boot TFTP recovery with the stock firmware (reset button at boot, RESEARCH §4, FLASH-CHEAT §9), then hops 2–3 again. Have the stock firmware in `images/upstream/cudy/` before the cats leave |
 | the app shows nothing / stale after a toggle | `ota` is `null` early in boot | wait a minute; `tc-ota status` by ssh rebuilds it |
 
-Owner commands on a cat: `tc-ota status` · `tc-ota health` · `tc-ota check` · `tc-ota install`
+Operator commands on a cat: `tc-ota status` · `tc-ota health` · `tc-ota check` · `tc-ota install`
 · `tc-ota unblock <build_id>` · `uci set travelcat.config.ota_{auto,channel,hour,url}`.
