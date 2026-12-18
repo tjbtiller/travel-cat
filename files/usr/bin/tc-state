@@ -872,7 +872,7 @@ enter_state() {   # $1 = the new state
 }
 
 tick() {   # one pass: consume actions, look at the world, decide, publish (DNS is enforced by dns_worker)
-	local new interval probe_now=0 d
+	local new interval probe_now=0 d dirty_after=0
 	command -v vpn_process_pending >/dev/null 2>&1 && vpn_process_pending   # finish previous tick's import
 	drain_actions
 	command -v vpn_mullvad_result >/dev/null 2>&1 && vpn_mullvad_result
@@ -934,9 +934,10 @@ tick() {   # one pass: consume actions, look at the world, decide, publish (DNS 
 	fi
 	trust_eval
 	block_apply
-	# DNS work stays in dns_worker; tell it to re-assert dnsmasq when the blocklist link changed
+	# DNS work stays in dns_worker; signal after state publication so the worker never re-asserts
+	# the previous state's DNS (e.g. DHCP during a PORTAL→ONLINE transition).
 	if [ "$dns_dirty" = 1 ]; then
-		: > "$RUN/dns.dirty"
+		dirty_after=1
 		dns_dirty=0
 	fi
 	command -v vpn_enforce >/dev/null 2>&1 && vpn_enforce
@@ -953,6 +954,7 @@ tick() {   # one pass: consume actions, look at the world, decide, publish (DNS 
 	fi
 	led_render
 	publish
+	[ "$dirty_after" = 1 ] && : > "$RUN/dns.dirty"
 }
 
 # DNS enforcement runs in its own worker: https-dns-proxy/dnsmasq init scripts can take ~15-20 s,
