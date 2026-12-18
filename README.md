@@ -167,5 +167,14 @@ tarballs are also built as a fallback path.
 
 ## License
 
-No license file is currently included in this repository. Ownership and reuse terms are not yet
-declared; add a `LICENSE` file before distributing or promoting the project.
+Travel Cat is licensed under the GNU General Public License, version 2 only
+(`GPL-2.0-only`), the same license as OpenWrt. See [`LICENSE`](LICENSE) for the full license
+text.
+
+Travel Cat builds on and distributes OpenWrt, whose code is licensed under `GPL-2.0-only`.
+OpenWrt and other third-party packages included in the firmware retain their own licenses and
+copyright notices.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY;
+without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+See the GNU General Public License for more details.
