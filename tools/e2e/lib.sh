@@ -79,7 +79,7 @@ reachable() {   # the cat is up: its ssh port answers (nc, or its HTTP port), ne
   local rport=${TC_E2E_SSH_PORT:-22} hport=${TC_E2E_HTTP_PORT:-80}
   if command -v nc >/dev/null 2>&1 && nc -z -w 2 "$HOST" "$rport" >/dev/null 2>&1; then return 0; fi
   curl -s -o /dev/null --max-time 3 "http://$HOST:$hport/" >/dev/null 2>&1 && return 0
-  (exec 3<>"/dev/tcp/$HOST/$rport") 2>/dev/null
+  timeout 3 bash -c "exec 3<>/dev/tcp/$HOST/$rport" 2>/dev/null   # bounded: a down-cat must not hang the wait
 }
 cat_uptime() {   # the cat's own uptime in seconds over ssh (empty when unreachable)
   dssh 'cut -d. -f1 /proc/uptime 2>/dev/null' 2>/dev/null | tr -d ' \n' || true
