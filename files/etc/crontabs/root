@@ -1,0 +1,2 @@
+17 4 * * * apk update
+37 4 * * * /usr/bin/tc-blocklist update

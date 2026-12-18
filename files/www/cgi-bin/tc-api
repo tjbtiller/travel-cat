@@ -29,7 +29,7 @@ fi
 
 if [ "$op" = "state" ]; then
   # base object so the PWA always has a complete shape, even before tc-state has written anything
-  base='{"state":"OFFLINE","uplink_ssid":null,"portal_url":null,"dns_profile":"adguard","dns_degraded":false,"uptime":0,"cat":null,"update":{"available":false,"count":0,"running":false}}'
+  base='{"state":"OFFLINE","uplink_ssid":null,"portal_url":null,"dns_profile":"adguard","dns_degraded":false,"uptime":0,"cat":null,"uplink_trusted":null,"protection":"paused","saved_networks":[],"blocklist":{"active":false,"source":"off","entries":0},"vpn":{"connected":false,"busy":false,"error":null,"active":null,"profiles":[]},"update":{"available":false,"count":0,"running":false}}'
   [ -s "$STATE" ] && base=$(cat "$STATE")
   unit='{}'
   if [ -f /etc/travelcat/unit.json ]; then unit=$(jq -c '{cat:.cat_name, display_name:.cat_name, hostname:.hostname}' /etc/travelcat/unit.json); fi
@@ -41,11 +41,16 @@ if [ "$op" = "state" ]; then
   # persisted in uci by tc-state so the walkthrough stays done across reboots (DESIGN §6);
   # a factory reset drops the option with the rest of /etc/config (that IS re-arm)
   wt=$( [ "$(uci -q get travelcat.config.walkthrough_done)" = 1 ] && echo true || echo false )
-  # the picker list is the engine's last scan (strongest hit per SSID, four bars); "current" marks the uplink
+  # the picker list is the engine's last scan (strongest hit per SSID, four bars); "current" marks the uplink.
+  # saved/trusted annotate each scan row from the engine's saved-network store (state.json).
   if [ -s "$NETWORKS" ]; then set -- --slurpfile n "$NETWORKS"; else set -- --argjson n '[]'; fi
   emit "$(jq -cn "$@" --argjson b "$base" --argjson u "$unit" --argjson c "$cfg" --arg w "$wt" \
           '$b + $u + $c + {walkthrough_done:($w == "true"),
-                           networks:($n[0] // [] | map(. + {current:(.ssid == ($b.uplink_ssid // ""))}))}')"
+                           networks:(($n[0] // []) | map(. as $x | $x + {
+                             current:($x.ssid == ($b.uplink_ssid // "")),
+                             saved:(($b.saved_networks // []) | any(.ssid == $x.ssid)),
+                             trusted:(($b.saved_networks // []) | any(.ssid == $x.ssid and .trusted))
+                           }))}')"
   exit 0
 fi
 
@@ -71,7 +76,7 @@ case "$op" in
   update.install)
     if admin_granted; then enqueue "$op" && emit '{"ok":true,"queued":true}'
     else emit '{"error":"admin","hint":"flip the side switch (60s)"}'; fi ;;
-  dns.set|network.join|network.forget|network.scan|portal.check|update.check|walkthrough.done|rename|tier.set|led.set|reboot)
+  dns.set|network.join|network.forget|network.trust.set|network.scan|portal.check|update.check|walkthrough.done|rename|tier.set|led.set|reboot|vpn.import|vpn.mullvad.setup|vpn.connect|vpn.disconnect|vpn.forget)
     enqueue "$op" && emit '{"ok":true,"queued":true}' ;;
   *)
     emit '{"error":"unknown op"}' ;;

@@ -17,8 +17,10 @@ OPENWRT=25.12.6
 TARGET=ramips/mt76x8
 PROFILE=cudy_tr1200-v1
 # DESIGN-named components + what the overlay itself needs (jq for tc-api, curl for the
-# probe/speed chip). travelmate pulls neither dnsmasq-full nor coreutils-nohup.
-PACKAGES="travelmate https-dns-proxy jq curl uhttpd uhttpd-mod-ubus luci luci-app-travelmate luci-app-https-dns-proxy"
+# probe/speed chip and the blocklist/VPN fetchers). travelmate pulls neither dnsmasq-full
+# nor coreutils-nohup. wireguard-tools + kmod-wireguard give the VPN profiles their netifd
+# wireguard proto (pulls ip-tiny + crypto/udptunnel kmods: ~215 KB compressed total).
+PACKAGES="travelmate https-dns-proxy jq curl uhttpd uhttpd-mod-ubus luci luci-app-travelmate luci-app-https-dns-proxy wireguard-tools kmod-wireguard"
 
 BASE="https://downloads.openwrt.org/releases/$OPENWRT/targets/$TARGET"
 IB_FILE="openwrt-imagebuilder-$OPENWRT-ramips-mt76x8.Linux-x86_64.tar.zst"

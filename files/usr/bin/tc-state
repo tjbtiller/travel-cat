@@ -54,9 +54,15 @@ state=OFFLINE uplink_ssid="" portal_url="" profile=adguard degraded=0 led_night=
 UP=0 probe_at=0 force_probe=1 miss=0 portal_seen="" doh_at=0 doh_fail=0 doh_ok=0 doh_on=0 dns_cur=""
 scan_at=0 obs_last="" obs_assoc=0 obs_ipv4=0 obs_ssid="" upd_count=0 upd_running=0
 LED="" LED_ON=255 led_cur="" blink_pid=""
+# trust + DNS blocklist (DESIGN §4): protection = strict | lenient | paused
+uplink_trusted="" protection=paused block_source=off block_entries=0 dns_dirty=0
+# VPN (vpn.sh): active profile id, connection flags, bring-up throttle
+vpn_active_id_cur="" vpn_connected=0 vpn_up=0 vpn_bring_at=0 vpn_bring_id=""
 
 # shellcheck source=/dev/null
 . /usr/share/libubox/jshn.sh
+# shellcheck source=/dev/null
+[ -r /usr/lib/travelcat/vpn.sh ] && . /usr/lib/travelcat/vpn.sh
 
 log() { logger -t tc-state "$*"; }
 now() { read -r UP _ < /proc/uptime; UP=${UP%%.*}; }
@@ -143,27 +149,134 @@ doh_stop() {
 dns_assert() {   # the portal-vs-privacy dance (DESIGN §3.1) and the degraded fallback (§3.2),
 	local want=dhcp   # re-asserted whenever the answer changes
 	[ "$state" = ONLINE ] && [ "$profile" != router ] && [ "$degraded" = 0 ] && want="doh:$profile"
-	[ "$want" = "$dns_cur" ] && return 0
-	case $want in
-	dhcp)
-		dnsmasq_apply '' ''   # DHCP DNS first, then the proxy goes: dnsmasq never points at a dead listener
-		doh_stop
-	;;
-	doh:*)
-		# An encrypted profile is only switched in once its endpoint has answered; otherwise the
-		# network's DNS carries on and the chip says so.
-		if doh_ok "$profile"; then
-			doh_start "$profile"
-			dnsmasq_apply 1 "127.0.0.1#$DOH_PORT"
+	if [ "$want" = "$dns_cur" ] && [ "$dns_dirty" = 0 ]; then return 0; fi
+	if [ "$want" != "$dns_cur" ]; then
+		case $want in
+		dhcp)
+			dnsmasq_apply '' ''   # DHCP DNS first, then the proxy goes: dnsmasq never points at a dead listener
+			doh_stop
+		;;
+		doh:*)
+			# An encrypted profile is only switched in once its endpoint has answered; otherwise the
+			# network's DNS carries on and the chip says so.
+			if doh_ok "$profile"; then
+				doh_start "$profile"
+				dnsmasq_apply 1 "127.0.0.1#$DOH_PORT"
+			else
+				degraded=1 doh_fail=0 doh_ok=0
+				log "private DNS unreachable: using the network's DNS"
+				want=dhcp
+				dnsmasq_apply '' ''
+				doh_stop
+			fi
+			doh_at=$UP
+		;;
+		esac
+		dns_cur=$want
+	else
+		# forwarders unchanged; only the blocklist link changed — restart dnsmasq once
+		case $want in
+		dhcp) dnsmasq_apply '' '' ;;
+		doh:*) dnsmasq_apply 1 "127.0.0.1#$DOH_PORT" ;;
+		esac
+	fi
+	dns_dirty=0
+}
+
+# ---- saved-network trust + DNS blocklist (DESIGN §4) -------------------------------------------------
+# Trusted = home network: lenient (blocklist paused, max speed). Untrusted (default) =
+# strict (full Hagezi Pro blocklist from RAM, bundled fallback while downloading).
+# Only ONLINE applies a profile; portals/offline/associated pause the blocklist so a
+# captive portal's own domains can never be blocked.
+net_saved_section() {   # $1 = ssid -> section name in travelcat (config saved)
+	local s
+	for s in $(uci -q show travelcat 2>/dev/null | sed -n 's/^travelcat\.\([^.]*\)=saved$/\1/p'); do
+		[ "$(uci -q get "travelcat.$s.ssid")" = "$1" ] && { echo "$s"; return 0; }
+	done
+	return 1
+}
+net_trusted() {   # $1 = ssid: 0 unless a saved record says trusted=1
+	local s
+	s=$(net_saved_section "$1") || return 1
+	[ "$(uci -q get "travelcat.$s.trusted")" = 1 ]
+}
+net_save_ensure() {   # $1 = ssid; create the record untrusted if absent
+	local s
+	s=$(net_saved_section "$1") && return 0
+	s=$(uci add travelcat saved)
+	uci set "travelcat.$s.ssid=$1"
+	uci set "travelcat.$s.trusted=0"
+	cfg_commit
+}
+net_save_remove() {   # $1 = ssid
+	local s
+	s=$(net_saved_section "$1") || return 0
+	uci -q delete "travelcat.$s"
+	cfg_commit
+}
+
+trust_eval() {
+	if [ -n "$uplink_ssid" ] && net_trusted "$uplink_ssid"; then uplink_trusted=1; else uplink_trusted=0; fi
+	[ -n "$uplink_ssid" ] || uplink_trusted=""
+	if [ "$state" = ONLINE ]; then
+		if [ "$uplink_trusted" = 1 ]; then protection=lenient; else protection=strict; fi
+	else
+		protection=paused
+	fi
+}
+
+block_live_valid() { [ -s "$RUN/blocklist.entries" ] && [ -s "$RUN/blocklist.live" ]; }
+block_kick_update() {
+	[ -x /usr/bin/tc-blocklist ] || return 0
+	local now_s last=0
+	now_s=$(date +%s)
+	[ -f "$RUN/blocklist.try" ] && read -r last _ < "$RUN/blocklist.try"
+	case $last in ''|*[!0-9]*) last=0 ;; esac
+	[ $((now_s - last)) -ge 600 ] || return 0
+	echo "$now_s" > "$RUN/blocklist.try"
+	( /usr/bin/tc-blocklist update ) >/dev/null 2>&1 &
+}
+block_apply() {
+	local want=off cur=off flag=0 src=""
+	case $protection in
+	strict)
+		if block_live_valid; then
+			want=live
 		else
-			degraded=1 doh_fail=0 doh_ok=0
-			log "private DNS unreachable: using the network's DNS"
-			want=dhcp
+			[ -s "$RUN/blocklist.fallback" ] || /usr/bin/tc-blocklist fallback >/dev/null 2>&1
+			[ -s "$RUN/blocklist.fallback" ] && want=fallback
+			block_kick_update
 		fi
-		doh_at=$UP
 	;;
 	esac
-	dns_cur=$want
+	[ -f "$RUN/block.mode" ] && read -r cur _ < "$RUN/block.mode"
+	[ -f "$RUN/blocklist.new" ] && { flag=1; rm -f "$RUN/blocklist.new"; }
+	if [ "$want" != "$cur" ] || { [ "$want" = live ] && [ "$flag" = 1 ]; }; then
+		mkdir -p /tmp/dnsmasq.d
+		if [ "$want" = off ]; then
+			rm -f /tmp/dnsmasq.d/travelcat-block
+		else
+			if [ "$want" = live ]; then src="$RUN/blocklist.live"; else src="$RUN/blocklist.fallback"; fi
+			rm -f "/tmp/.tc-block.$$"
+			if ln "$src" "/tmp/.tc-block.$$" 2>/dev/null; then
+				mv -f "/tmp/.tc-block.$$" /tmp/dnsmasq.d/travelcat-block
+			else
+				rm -f "/tmp/.tc-block.$$"
+				cp "$src" /tmp/dnsmasq.d/travelcat-block || want=off
+			fi
+			[ "$want" = off ] || chmod 644 /tmp/dnsmasq.d/travelcat-block 2>/dev/null
+		fi
+		echo "$want" > "$RUN/block.mode"
+		dns_dirty=1
+		log "blocklist: $want"
+	fi
+	block_source=$want
+	case $want in
+	live) block_entries=$(cat "$RUN/blocklist.entries" 2>/dev/null) ;;
+	fallback) block_entries=$(cat "$RUN/blocklist.fallback.entries" 2>/dev/null) ;;
+	*) block_entries=0 ;;
+	esac
+	case $block_entries in ''|*[!0-9]*) block_entries=0 ;; esac
 }
 
 doh_watch() {   # DESIGN §3.2 — two consecutive failures fall back, two recoveries come back
@@ -302,6 +415,44 @@ publish() {   # written whole or not at all (rename): no reader ever sees half a
 	json_add_boolean dns_degraded "$degraded"
 	json_add_int uptime "$UP"
 	if [ -n "$cat_name" ]; then json_add_string cat "$cat_name"; else json_add_null cat; fi
+	if [ -n "$uplink_ssid" ]; then json_add_boolean uplink_trusted "$uplink_trusted"; else json_add_null uplink_trusted; fi
+	json_add_string protection "$protection"
+	json_add_array saved_networks
+	saved_seen="$NL"
+	saved_current=0
+	for saved_s in $(uci -q show travelmate 2>/dev/null | sed -n 's/^travelmate\.\([^.]*\)=uplink$/\1/p'); do
+		saved_ssid=$(uci -q get "travelmate.$saved_s.ssid")
+		[ -n "$saved_ssid" ] || continue
+		case "$saved_seen" in *"$NL$saved_ssid$NL"*) continue ;; esac
+		saved_seen="$saved_seen$saved_ssid$NL"
+		saved_tr=0
+		net_trusted "$saved_ssid" && saved_tr=1
+		saved_current=0
+		[ "$saved_ssid" = "$uplink_ssid" ] && saved_current=1
+		json_add_object ''
+		json_add_string ssid "$saved_ssid"
+		json_add_boolean trusted "$saved_tr"
+		json_add_boolean current "$saved_current"
+		json_close_object
+	done
+	json_close_array
+	json_add_object blocklist
+	json_add_boolean active "$([ "$block_source" = off ] && echo 0 || echo 1)"
+	json_add_string source "$block_source"
+	json_add_int entries "$block_entries"
+	json_close_object
+	if command -v vpn_publish_into >/dev/null 2>&1; then
+		vpn_publish_into
+	else
+		json_add_object vpn
+		json_add_boolean connected 0
+		json_add_boolean busy 0
+		json_add_null error
+		json_add_null active
+		json_add_array profiles
+		json_close_array
+		json_close_object
+	fi
 	json_add_object update
 	json_add_boolean available "$([ "$upd_count" -gt 0 ] && echo 1 || echo 0)"   # jshn booleans are 0/1
 	json_add_int count "$upd_count"
@@ -418,25 +569,61 @@ act_network_join() {
 	for r in $radios; do uplink_add "$r" "$ssid" "$enc" "$psk"; done
 	uci commit travelmate
 	uci commit wireless
+	net_save_ensure "$ssid"   # saved networks default untrusted; an existing trust choice is kept
 	/etc/init.d/travelmate restart >/dev/null 2>&1   # commits already restart it; this makes it certain
 	log "uplink added: '$ssid' on $radios"
 }
 
+act_network_trust() {
+	local f=$1 ssid trusted tv s found=0
+	ssid=$(body "$f" ssid)
+	trusted=$(body "$f" trusted)
+	if ! text_ok "$ssid" 32 || [ -z "$ssid" ]; then log "action refused: network.trust.set needs an ssid"; return; fi
+	case $trusted in
+	true|1|yes) tv=1 ;;
+	false|0|no) tv=0 ;;
+	*) log "action refused: network.trust.set trusted must be true or false"; return ;;
+	esac
+	for s in $(uci -q show travelmate 2>/dev/null | sed -n 's/^travelmate\.\([^.]*\)=uplink$/\1/p'); do
+		[ "$(uci -q get "travelmate.$s.ssid")" = "$ssid" ] && found=1
+	done
+	[ "$found" = 1 ] || net_saved_section "$ssid" >/dev/null || {
+		log "action refused: network.trust.set for an unknown network"
+		return
+	}
+	net_save_ensure "$ssid"
+	s=$(net_saved_section "$ssid")
+	uci set "travelcat.$s.trusted=$tv"
+	cfg_commit
+	log "trust set: '$ssid' trusted=$tv"
+}
+
 act_network_forget() {
-	local f=$1 ssid s found=0
+	local f=$1 ssid s found=0 again=1
 	ssid=$(body "$f" ssid)
 	if ! text_ok "$ssid" 32 || [ -z "$ssid" ]; then log "action refused: network.forget needs an ssid"; return; fi
-	for s in $(uci -q show travelmate | sed -n 's/^travelmate\.\([^.]*\)=uplink$/\1/p'); do
-		if [ "$(uci -q get "travelmate.$s.ssid")" = "$ssid" ]; then uci -q delete "travelmate.$s"; found=1; fi
+	# one uplink/station exists per radio; deleting the first shifts anonymous indices, so restart the scan each time
+	while [ "$again" = 1 ]; do
+		again=0
+		for s in $(uci -q show travelmate | sed -n 's/^travelmate\.\([^.]*\)=uplink$/\1/p'); do
+			if [ "$(uci -q get "travelmate.$s.ssid")" = "$ssid" ]; then
+				uci -q delete "travelmate.$s"; found=1; again=1; break
+			fi
+		done
 	done
-	for s in $(uci -q show wireless | sed -n 's/^wireless\.\([^.]*\)=wifi-iface$/\1/p'); do
-		if [ "$(uci -q get "wireless.$s.mode")" = sta ] && [ "$(uci -q get "wireless.$s.ssid")" = "$ssid" ]; then
-			uci -q delete "wireless.$s"; found=1
-		fi
+	again=1
+	while [ "$again" = 1 ]; do
+		again=0
+		for s in $(uci -q show wireless | sed -n 's/^wireless\.\([^.]*\)=wifi-iface$/\1/p'); do
+			if [ "$(uci -q get "wireless.$s.mode")" = sta ] && [ "$(uci -q get "wireless.$s.ssid")" = "$ssid" ]; then
+				uci -q delete "wireless.$s"; found=1; again=1; break
+			fi
+		done
 	done
 	[ "$found" = 1 ] || { log "nothing to forget: '$ssid'"; return; }
 	uci commit travelmate
 	uci commit wireless
+	net_save_remove "$ssid"
 	/etc/init.d/travelmate restart >/dev/null 2>&1
 	log "uplink forgotten: '$ssid'"
 }
@@ -512,6 +699,7 @@ drain_actions() {
 		dns.set) act_dns_set "$f" ;;
 		network.join) act_network_join "$f" ;;
 		network.forget) act_network_forget "$f" ;;
+		network.trust.set) act_network_trust "$f" ;;
 		network.scan) scan_now ;;
 		portal.check) force_probe=1 ;;
 		update.check) act_update_check ;;
@@ -521,6 +709,11 @@ drain_actions() {
 		rename) act_rename "$f" ;;
 		tier.set) act_tier_set "$f" ;;
 		led.set) act_led_set "$f" ;;
+		vpn.import) act_vpn_import "$f" ;;
+		vpn.mullvad.setup) act_vpn_mullvad_setup "$f" ;;
+		vpn.connect) act_vpn_connect "$f" ;;
+		vpn.disconnect) act_vpn_disconnect "$f" ;;
+		vpn.forget) act_vpn_forget "$f" ;;
 		*) log "action refused: unknown op '$op'" ;;
 		esac
 		rm -f "$f"
@@ -545,6 +738,7 @@ enter_state() {   # $1 = the new state
 tick() {   # one pass: consume actions, look at the world, decide, enforce, publish
 	local new interval probe_now=0
 	drain_actions
+	command -v vpn_mullvad_result >/dev/null 2>&1 && vpn_mullvad_result
 	now
 	read_cfg
 	observe
@@ -582,8 +776,11 @@ tick() {   # one pass: consume actions, look at the world, decide, enforce, publ
 	# no edge skips ASSOCIATED: an association that already has internet is entered, then judged
 	if [ "$state" = OFFLINE ] && [ "$new" != OFFLINE ] && [ "$new" != ASSOCIATED ]; then enter_state ASSOCIATED; fi
 	[ "$new" = "$state" ] || enter_state "$new"
+	trust_eval
+	block_apply
 	dns_assert
 	doh_watch
+	command -v vpn_enforce >/dev/null 2>&1 && vpn_enforce
 	[ "$state" = OFFLINE ] && [ $((UP - scan_at)) -ge "$SCAN_EVERY" ] && scan_now
 	read -r upd_count _ 2>/dev/null < "$RUN/update.count" || upd_count=0
 	case "$upd_count" in ''|*[!0-9]*) upd_count=0 ;; esac
