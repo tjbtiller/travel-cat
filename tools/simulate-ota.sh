@@ -623,7 +623,7 @@ EOF
   ck "version, key and pending marker are the NEW image's" "$(ev build) $(ev key) $(ev pending)" \
      "$(( mine + 100 )) NEW-ROM-KEY {\"target\":2,\"from\":1,\"started\":1,\"boots\":1,\"rollback\":false}"
   ck "every uci-defaults script of the new ROM ran again and was consumed" "$(ev defaults)" "[]"
-  ck "…the schema stamp lives in the kept config" "$(ev schema)" 1
+  ck "…the schema stamp lives in the kept config" "$(ev schema)" 2
   ck "a service the owner switched off stays off" "$(ev doh_link)" no
 
   fresh; printf '/etc/travelcat\n' > "$B/root/lib/upgrade/keep.d/travelcat"   # the keep list this replaces
