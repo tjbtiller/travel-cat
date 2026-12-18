@@ -9,7 +9,9 @@
 
 /* ---------- config ---------- */
 const API = '/cgi-bin/tc-api';
-const POLL_MS = 3000;
+const POLL_MS = 1500;        // foreground status poll (cheap single-jq state endpoint)
+const JOIN_POLL_MS = 1000;   // while joining / saving walkthrough: react as soon as reality changes
+const WT_PENDING_MS = 90000; // how long a just-finished walkthrough is protected from stale state
 const REAL_HOST = location.hostname === 'travel.cat';
 
 const DNS_PROFILES = [
@@ -28,7 +30,7 @@ const TIERS = [
 
 function freshState() {
   return {
-    state: 'OFFLINE', uplink_ssid: null, portal_url: null,
+    state: 'OFFLINE', uplink_ssid: null, portal_url: null, joining: null,
     dns_profile: 'adguard', dns_degraded: false, uptime: 0, cat: null,
     display_name: null, hostname: null, tier: 'simple', led_night: false,
     family_name: null, walkthrough_done: false, networks: [],
@@ -48,8 +50,11 @@ const S = {
 const U = {
   sheet: null, lastFocus: null, sheetError: '',
   installing: false, installed: false, installReady: false,
-  joining: false, pendingJoin: null, pendingUntil: 0, scanningUntil: 0,
+  joining: false, pendingJoin: null, pendingUntil: 0, pendingConfirmed: false,
+  joinFailed: null, joinRetry: null, joinPosting: false, joinPostAt: 0,
+  scanningUntil: 0,
   netSig: '', wtOpen: false, wtStep: 0, wtResume: false, lastWtFocus: null,
+  wtDoneAt: 0, wtPosting: false, wtPostAt: 0,
   rebooting: false, rebootAt: 0, uptimeBefore: 0, sawOffline: false,
   autoChecked: false,
   updateSig: '', updateChecking: false, updateChecked: false, updateErr: '',
@@ -59,7 +64,7 @@ const U = {
 
 /* ---------- mock (pre-hardware demo) ---------- */
 const MOCK = {
-  state: 'ONLINE', uplink_ssid: 'HomeNet', portal_url: 'https://portal.example.com/login',
+  state: 'ONLINE', uplink_ssid: 'HomeNet', portal_url: 'https://portal.example.com/login', joining: null,
   dns_profile: 'adguard', dns_degraded: false, uptime: 14400,
   cat: 'Mochi', display_name: 'Mochi', hostname: 'mochi',
   tier: 'simple', led_night: false, family_name: null, walkthrough_done: false,
@@ -78,11 +83,11 @@ function mockApi(op, body) {
   if (op === 'state') return JSON.parse(JSON.stringify(m));
   if (op === 'dns.set') { if (DNS_PROFILES.some((p) => p.id === b.profile)) m.dns_profile = b.profile; }
   else if (op === 'network.join') {
-    m.uplink_ssid = b.ssid; m.state = 'ONLINE';
+    m.uplink_ssid = b.ssid; m.state = 'ONLINE'; m.joining = null;
     for (const n of m.networks) n.current = n.ssid === b.ssid;
   } else if (op === 'network.forget') {
     m.networks = m.networks.filter((n) => n.ssid !== b.ssid);
-    if (m.uplink_ssid === b.ssid) { m.uplink_ssid = null; m.state = 'OFFLINE'; }
+    if (m.uplink_ssid === b.ssid) { m.uplink_ssid = null; m.state = 'OFFLINE'; m.joining = null; }
   } else if (op === 'network.scan') {
     const extra = { ssid: 'Cafe_Free', bars: 2, locked: false };
     if (!m.networks.some((n) => n.ssid === extra.ssid)) m.networks.push(extra);
@@ -231,6 +236,70 @@ function onViewportChange() {
   vvSettle = setTimeout(followActive, 360); // after the iOS keyboard animation settles
 }
 
+/* ---------- durable onboarding state (walkthrough done / join follow-through) ---------- */
+let serverWtDone = false;
+
+function wtPending() {
+  if (!U.wtDoneAt) return false;
+  if (Date.now() - U.wtDoneAt > WT_PENDING_MS) {
+    U.wtDoneAt = 0;
+    try { localStorage.removeItem('tc-wt-pending'); } catch (err) { /* private mode */ }
+    return false;
+  }
+  return true;
+}
+
+function loadWtPending() {
+  try {
+    const v = Number(localStorage.getItem('tc-wt-pending') || 0);
+    if (v && Date.now() - v < WT_PENDING_MS) U.wtDoneAt = v;
+    else if (v) localStorage.removeItem('tc-wt-pending');
+  } catch (err) { /* storage unavailable */ }
+  if (U.wtDoneAt) S.state.walkthrough_done = true; // never flash setup while a finished save is confirming
+}
+
+function markWtDoneLocal() {
+  sessionStorage.removeItem('tc-wt-dismissed');
+  U.wtDoneAt = Date.now();
+  U.wtPostAt = 0;
+  try { localStorage.setItem('tc-wt-pending', String(U.wtDoneAt)); } catch (err) { /* private mode */ }
+  S.state.walkthrough_done = true;
+}
+
+async function sendWalkthroughDone() {
+  if (U.wtPosting) return;
+  U.wtPosting = true;
+  U.wtPostAt = Date.now();
+  try {
+    await api('walkthrough.done', {});
+  } catch (err) {
+    // keep local completion + retry from tick; never bounce back to setup mid-save
+  } finally {
+    U.wtPosting = false;
+  }
+}
+
+async function flushJoinRetry() {
+  if (!U.joinRetry || U.joinPosting) return;
+  U.joinPosting = true;
+  U.joinPostAt = Date.now();
+  try {
+    await api('network.join', U.joinRetry.body);
+    U.joinRetry = null;
+  } catch (err) {
+    if (err && (err.offline || err.code === 'offline')) return; // keep retrying while the AP is out
+    U.joinRetry = null;
+    if (U.pendingJoin) {
+      U.joinFailed = U.pendingJoin;
+      U.pendingJoin = null;
+      U.pendingConfirmed = false;
+      toast(`Couldn’t start “${U.joinFailed}” — try again.`, 2800);
+    }
+  } finally {
+    U.joinPosting = false;
+  }
+}
+
 /* ---------- API bridge ---------- */
 function enterDemo() {
   if (S.demo) return;
@@ -265,28 +334,61 @@ async function api(op, body) {
 }
 
 function applyState(st) {
-  S.state = { ...S.state, ...st };
+  const incoming = { ...st };
+  const serverDone = incoming.walkthrough_done === true;
+  serverWtDone = serverDone;
+  if (serverDone) {
+    if (U.wtDoneAt) {
+      U.wtDoneAt = 0;
+      try { localStorage.removeItem('tc-wt-pending'); } catch (err) { /* private mode */ }
+    }
+  } else if (wtPending()) {
+    // The save is queued/confirming: keep the local completion, never bounce back to setup.
+    incoming.walkthrough_done = true;
+  }
+  S.state = { ...S.state, ...incoming };
   S.loaded = true;
   S.connLost = false;
+
+  // joins: prefer the engine's joining/uplink truth; keep the local target until it resolves
+  const serverJoining = typeof incoming.joining === 'string' && incoming.joining ? incoming.joining : null;
+  S.state.joining = serverJoining;
+  if (serverJoining) {
+    U.pendingJoin = serverJoining;
+    U.pendingUntil = Date.now() + 60000;
+    U.pendingConfirmed = true;
+    U.joinFailed = null;
+  } else if (U.pendingJoin) {
+    const connected = (S.state.state === 'ONLINE' || S.state.state === 'PORTAL') && S.state.uplink_ssid === U.pendingJoin;
+    if (connected) {
+      U.pendingJoin = null; U.pendingConfirmed = false; U.joinFailed = null; U.joinRetry = null;
+    } else if (U.pendingConfirmed || Date.now() > U.pendingUntil) {
+      U.joinFailed = U.pendingJoin;
+      U.pendingJoin = null; U.pendingConfirmed = false; U.joinRetry = null;
+      toast(`Couldn’t connect to “${U.joinFailed}” yet — check the password and try again.`, 3200);
+    }
+  }
+
   if (U.rebooting) {
     const elapsed = Date.now() - U.rebootAt;
-    const reset = typeof st.uptime === 'number' && st.uptime < (U.uptimeBefore || 0);
+    const reset = typeof incoming.uptime === 'number' && incoming.uptime < (U.uptimeBefore || 0);
     if ((U.sawOffline && elapsed > 2500) || (reset && elapsed > 1500) || elapsed > 45000) {
       U.rebooting = false;
       toast('Mochi is back.', 2200);
     }
   }
-  if (U.pendingJoin && S.state.uplink_ssid === U.pendingJoin) U.pendingJoin = null;
-  if (U.pendingJoin && Date.now() > U.pendingUntil) U.pendingJoin = null;
   if (U.scanningUntil && Date.now() > U.scanningUntil) U.scanningUntil = 0;
 }
 
 /* ---------- polling ---------- */
 let pollTimer = 0;
 let ticking = false;
+function pollDelay() {
+  return (U.pendingJoin || U.joinRetry || U.wtDoneAt || S.state.joining) ? JOIN_POLL_MS : POLL_MS;
+}
 function schedulePoll(ms) {
   clearTimeout(pollTimer);
-  pollTimer = setTimeout(tick, ms == null ? POLL_MS : ms);
+  pollTimer = setTimeout(tick, ms == null ? pollDelay() : ms);
 }
 
 async function tick() {
@@ -298,6 +400,10 @@ async function tick() {
     const wasLost = S.connLost;
     applyState(st);
     if (wasLost && !U.rebooting) toast('Back in touch with Mochi.', 1800);
+    // retry a lost/queued completion write until the engine confirms it
+    if (!serverWtDone && wtPending() && !U.wtPosting && Date.now() - U.wtPostAt > 1200) sendWalkthroughDone();
+    // retry a join POST lost to the AP drop (idempotent on the engine)
+    if (U.joinRetry && !U.joinPosting && Date.now() - U.joinPostAt > 1200) flushJoinRetry();
     if (S.state.state === 'ONLINE' && !U.autoChecked) {
       // DESIGN §4.1: release check on PWA open, cached; never auto-installs.
       U.autoChecked = true;
@@ -367,19 +473,29 @@ function renderStatus(st) {
   } else if (S.connLost) {
     tone = 'offline'; cls = 'pill pill-offline'; pillText = 'Reconnecting…'; mascot = 'cat-offline';
     title = "Can't reach Mochi"; sub = 'Checking again automatically — hang tight.';
-  } else if (st.state === 'ONLINE') {
-    tone = 'online'; cls = 'pill pill-online'; pillText = 'Online'; mascot = 'cat-happy'; title = 'Online';
-    const who = st.family_name ? `the ${st.family_name}` : 'everyone here';
-    sub = st.uplink_ssid ? `Sharing “${st.uplink_ssid}” with ${who}.` : 'Connected and sharing the internet.';
-  } else if (st.state === 'PORTAL') {
-    tone = 'portal'; cls = 'pill pill-portal'; pillText = 'Sign in needed'; mascot = 'cat-portal';
-    title = 'Almost there'; sub = 'This network wants a quick sign-in.';
-  } else if (st.state === 'ASSOCIATED') {
-    tone = 'assoc'; cls = 'pill pill-assoc'; pillText = 'No internet yet'; mascot = 'cat-associated';
-    title = 'Connected, but quiet'; sub = `Joined “${st.uplink_ssid || 'a network'}” — waiting for the internet.`;
   } else {
-    tone = 'offline'; cls = 'pill pill-offline'; pillText = 'No network'; mascot = 'cat-offline';
-    title = 'Not connected'; sub = 'Pick a network to get Mochi online.';
+    const joinTarget = st.joining || U.pendingJoin || null;
+    const joinedNow = joinTarget && (st.state === 'ONLINE' || st.state === 'PORTAL') && st.uplink_ssid === joinTarget;
+    if (joinTarget && !joinedNow) {
+      tone = 'assoc'; cls = 'pill pill-assoc'; pillText = 'Connecting…'; mascot = 'cat-associated';
+      title = 'Connecting…'; sub = `Trying “${joinTarget}” — the cat is getting the internet ready.`;
+    } else if (st.state === 'ONLINE') {
+      tone = 'online'; cls = 'pill pill-online'; pillText = 'Online'; mascot = 'cat-happy'; title = 'Online';
+      const who = st.family_name ? `the ${st.family_name}` : 'everyone here';
+      sub = st.uplink_ssid ? `Sharing “${st.uplink_ssid}” with ${who}.` : 'Connected and sharing the internet.';
+    } else if (st.state === 'PORTAL') {
+      tone = 'portal'; cls = 'pill pill-portal'; pillText = 'Sign in needed'; mascot = 'cat-portal';
+      title = 'Almost there'; sub = 'This network wants a quick sign-in.';
+    } else if (st.state === 'ASSOCIATED') {
+      tone = 'assoc'; cls = 'pill pill-assoc'; pillText = 'No internet yet'; mascot = 'cat-associated';
+      title = 'Connected, but quiet'; sub = `Joined “${st.uplink_ssid || 'a network'}” — waiting for the internet.`;
+    } else if (U.joinFailed) {
+      tone = 'offline'; cls = 'pill pill-offline'; pillText = 'No network'; mascot = 'cat-portal';
+      title = 'Couldn’t connect yet'; sub = `Check the password for “${U.joinFailed}” and try again.`;
+    } else {
+      tone = 'offline'; cls = 'pill pill-offline'; pillText = 'No network'; mascot = 'cat-offline';
+      title = 'Not connected'; sub = 'Pick a network to get Mochi online.';
+    }
   }
 
   if (pill.className !== cls) pill.className = cls;
@@ -392,30 +508,37 @@ function renderStatus(st) {
   setText($('#status-sub'), sub);
 
   const ready = S.loaded && !U.rebooting && !S.connLost;
-  const isPortal = ready && st.state === 'PORTAL';
-  const isOffline = ready && st.state === 'OFFLINE';
+  const joinTarget = st.joining || U.pendingJoin || null;
+  const joining = !!joinTarget && !((st.state === 'ONLINE' || st.state === 'PORTAL') && st.uplink_ssid === joinTarget);
+  const isPortal = ready && !joining && st.state === 'PORTAL';
+  const isOffline = ready && !joining && st.state === 'OFFLINE';
   setHidden(action, !(isPortal || isOffline));
   if (isPortal) {
     setText(action, 'Finish sign-in');
     action.dataset.act = 'portal';
   } else if (isOffline) {
-    setText(action, 'Pick a network');
+    setText(action, U.joinFailed ? 'Try again' : 'Pick a network');
     action.dataset.act = 'networks';
   }
   setHidden(recheck, !isPortal);
   setHidden(actions, action.hidden && recheck.hidden);
 
   const joinNote = $('#join-note');
-  const pending = !!U.pendingJoin && !U.rebooting && !S.connLost && st.uplink_ssid !== U.pendingJoin;
+  const pending = joining && !U.rebooting && !S.connLost;
   setHidden(joinNote, !pending);
-  if (pending) setText(joinNote, `Trying “${U.pendingJoin}”…`);
+  if (pending) setText(joinNote, `Still trying “${joinTarget}” — hang tight, this can take a few seconds…`);
 }
 
 function renderHome(st) {
   setText($('#unit-name'), st.display_name || 'Travel Cat');
   setText($('#unit-fineprint'), `${st.display_name || 'Travel Cat'} · travel.cat`);
-  setText($('#row-net-value'), st.uplink_ssid || 'None');
+  const joining = st.joining || U.pendingJoin;
+  setText($('#row-net-value'), joinRowValue(joining, st.uplink_ssid));
   setText($('#row-set-value'), tierLabel(st.tier));
+}
+function joinRowValue(joining, uplink) {
+  if (joining && uplink !== joining) return 'Connecting…';
+  return uplink || 'None';
 }
 
 function renderUpdateBanner(st) {
@@ -458,10 +581,12 @@ function renderNetworks(st) {
     setText($('#net-empty-text'), scanning ? 'Looking for networks around you…' : 'No networks in range yet. Tap Scan again in a moment.');
   }
   const status = $('#net-status');
-  setHidden(status, !U.joining);
-  if (U.joining) setText(status, `Trying “${U.pendingJoin || ''}”…`);
+  const joiningNow = S.state.joining || U.pendingJoin || null;
+  const showStatus = !!joiningNow && !((st.state === 'ONLINE' || st.state === 'PORTAL') && st.uplink_ssid === joiningNow);
+  setHidden(status, !showStatus);
+  if (showStatus) setText(status, `Connecting to “${joiningNow}”…`);
 
-  const sig = JSON.stringify(nets.map((n) => [n.ssid, n.bars, n.locked, n.current])) + (U.joining ? U.pendingJoin || '' : '');
+  const sig = JSON.stringify(nets.map((n) => [n.ssid, n.bars, n.locked, n.current])) + (showStatus ? joiningNow : '');
   if (U.netSig === sig) return;
   U.netSig = sig;
   const list = $('#net-list');
@@ -519,21 +644,36 @@ async function startJoin(ssid, psk) {
   if (U.joining) return;
   U.joining = true;
   U.pendingJoin = ssid;
-  U.pendingUntil = Date.now() + 25000;
+  U.pendingConfirmed = false;
+  U.joinFailed = null;
+  U.joinRetry = null;
+  U.pendingUntil = Date.now() + 60000;
   renderNetworks(S.state);
+  const payload = psk ? { ssid, psk } : { ssid };
   try {
-    await api('network.join', psk ? { ssid, psk } : { ssid });
+    await api('network.join', payload);
     U.joining = false;
     closeSheet();
-    toast(`Trying “${ssid}”…`, 2200);
+    toast(`Connecting to “${ssid}”…`, 2200);
     go('#home');
     tick();
+    schedulePoll(250);
   } catch (err) {
     U.joining = false;
+    if (err && (err.offline || err.code === 'offline')) {
+      // the AP dropped with the channel change: hold the user's place and retry the idempotent POST
+      U.joinRetry = { body: payload };
+      U.joinPostAt = 0;
+      closeSheet();
+      toast('Mochi is changing channels — holding your place…', 2600);
+      go('#home');
+      tick();
+      schedulePoll(250);
+      return;
+    }
     U.pendingJoin = null;
     renderNetworks(S.state);
-    const msg = err.code === 'offline' ? 'Can’t reach Mochi right now.'
-      : err.code === 'admin' ? 'The unlock expired — try again.'
+    const msg = err.code === 'admin' ? 'The unlock expired — try again.'
       : 'Couldn’t start that connection — try again.';
     if (U.sheet) setSheetError(msg); else toast(msg);
   }
@@ -1144,16 +1284,12 @@ function skipWalkthrough() {
   closeWalkthrough();
 }
 
-async function finishWalkthrough() {
-  sessionStorage.removeItem('tc-wt-dismissed');
-  S.state.walkthrough_done = true;
+function finishWalkthrough() {
+  markWtDoneLocal();
   closeWalkthrough();
   render();
-  try {
-    await api('walkthrough.done', {});
-  } catch (err) {
-    toast(err.code === 'offline' ? 'Couldn’t save that just now — it’ll show again next time.' : 'Couldn’t save that — try again.');
-  }
+  sendWalkthroughDone();
+  schedulePoll(250);
 }
 
 async function wtNameNext() {
@@ -1169,7 +1305,7 @@ async function wtNameNext() {
 
 function maybeOpenWalkthrough() {
   if (U.wtOpen || U.wtResume || U.sheet || !S.loaded || S.connLost || U.rebooting) return;
-  if (S.state.walkthrough_done) return;
+  if (S.state.walkthrough_done || wtPending()) return;
   if (sessionStorage.getItem('tc-wt-dismissed') === '1') return;
   openWalkthrough(0);
 }
@@ -1414,6 +1550,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
   });
 }
 
+loadWtPending();
 wire();
 route();
 render();

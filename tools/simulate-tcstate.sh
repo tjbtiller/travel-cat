@@ -25,7 +25,7 @@ cd "$(dirname "$0")/.."
 
 IMG=${TRAVELCAT_SIM_IMAGE:-$PWD/images/travelcat-25.12.6-unit-A-sysupgrade.bin}
 # the design's intervals are 10 s / 60 s / 60 s / 30 s; the engine takes them from the environment
-TICK=1 PROBE_EVERY=3 DOH_EVERY=3 SCAN_EVERY=4
+TICK=1 PROBE_EVERY=3 DOH_EVERY=3 SCAN_EVERY=4 JOIN_TIMEOUT=3
 
 # The namespace, the qemu registration, the sandbox and the first-boot code are simulate-firstboot.sh's.
 # shellcheck source=tools/simulate-firstboot.sh
@@ -51,6 +51,8 @@ stage() {   # pristine: the image with this repo's files/ overlaid, first-booted
   for s in dnsmasq https-dns-proxy travelmate; do
     printf '#!/bin/sh\nexec /tc-sim/shims/initd %s "$@"\n' "$s" > "$B/pristine/etc/init.d/$s"; chmod 755 "$B/pristine/etc/init.d/$s"
   done
+  printf '#!/bin/sh\necho "wifi $*" >> /tc-sim/mock/log\n' > "$B/pristine/tc-sim/shims/wifi"
+  chmod 755 "$B/pristine/tc-sim/shims/wifi"
   cat > "$B/pristine/tc-sim/guest.sh" <<'EOF'
 #!/bin/sh
 # What procd hands a booting system (tmpfs runtime dirs), a console, then the engine exactly as
@@ -246,11 +248,11 @@ ifstatus() {   # the travelmate uplink interface: a lease or none
   if [[ $1 == up ]]; then echo '{"up":true,"pending":false,"ipv4-address":[{"address":"10.1.2.3","mask":24}]}' > "$MOCK/ubus/ifstatus.json"
   else echo '{"up":false,"pending":false,"ipv4-address":[]}' > "$MOCK/ubus/ifstatus.json"; fi
 }
-wifi() {   # wifi none | nosig | assoc — what network.wireless status and iwinfo info report
+wifi() {   # wifi none | nosig | assoc [ssid] — what network.wireless status and iwinfo info report
   rm -f "$MOCK/ubus/info.json"
-  local sta=''
+  local sta='' ssid="${2:-Hilton Honors}"
   if [[ $1 != none ]]; then
-    sta='{"section":"trm_uplink1","ifname":"phy1-sta0","config":{"mode":"sta","ssid":"Hilton Honors","network":["trm_wwan"]}}'
+    sta='{"section":"trm_uplink1","ifname":"phy1-sta0","config":{"mode":"sta","ssid":"'"$ssid"'","network":["trm_wwan"]}}'
     if [[ $1 == assoc ]]; then echo '{"phyname":"phy1","signal":-52}' > "$MOCK/ubus/info.json"; else echo '{"phyname":"phy1","signal":-256}' > "$MOCK/ubus/info.json"; fi
   fi
   printf '{"radio0":{"up":true,"pending":false,"interfaces":[{"section":"default_radio0","ifname":"phy0-ap0","config":{"mode":"ap","ssid":"Mochi express"}}]},"radio1":{"up":true,"pending":false,"interfaces":[%s]}}\n' "$sta" > "$MOCK/ubus/wireless.json"
@@ -278,7 +280,7 @@ boot_box() {   # a device on the bench: the image's own userland, sealed, with a
     --bind "${LEDS_MOUNT:-$LEDS}" /sys/class/leds --bind "$MOCK" /tc-sim/mock \
     --setenv PATH /tc-sim/shims:/usr/sbin:/usr/bin:/sbin:/bin --setenv LC_ALL C \
     ${CONSOLE_ONLY:+--setenv TC_SIM_CONSOLE_ONLY 1} \
-    --setenv TC_TICK "$TICK" --setenv TC_PROBE_EVERY "$PROBE_EVERY" --setenv TC_DOH_EVERY "$DOH_EVERY" --setenv TC_SCAN_EVERY "$SCAN_EVERY" \
+    --setenv TC_TICK "$TICK" --setenv TC_PROBE_EVERY "$PROBE_EVERY" --setenv TC_DOH_EVERY "$DOH_EVERY" --setenv TC_SCAN_EVERY "$SCAN_EVERY" --setenv TC_JOIN_TIMEOUT "$JOIN_TIMEOUT" \
     --chdir / \
     /bin/sh /tc-sim/guest.sh > "$B/engine.out" 2>&1 &
   ENGINE_PID=$!
@@ -320,7 +322,8 @@ scenario_walk() {
   boot_engine
   at_state "no station → OFFLINE" 12 '.state == "OFFLINE"'
   ck "state.json is a single line without newline breaks (tc-api embeds it whole)" "$(tr -cd '\n' < "$STATE" | wc -l | tr -d ' ')" 0
-  ck "state.json carries exactly the law's keys + update" "$(sval 'keys | sort | join(",")')" "cat,dns_degraded,dns_profile,portal_url,state,update,uplink_ssid,uptime"
+  ck "state.json carries exactly the law's keys + update" "$(sval 'keys | sort | join(",")')" "cat,dns_degraded,dns_profile,family_name,joining,led_night,portal_url,state,tier,update,uplink_ssid,uptime,walkthrough_done"
+  ck "state.json carries the join/settings truth for the PWA" "$(sval '[.joining, .tier, .led_night, .family_name, .walkthrough_done] | map(tostring) | join(" ")')" "null simple false null false"
   ck "OFFLINE shape" "$(sval '[.uplink_ssid, .portal_url, .dns_profile, .dns_degraded, .update.available, .update.running, .cat] | map(tostring) | join(" ")')" "null null adguard false false false Mochi"
   ck "uptime is seconds since boot" "$(sval '(.uptime | type) + " " + (.uptime > 10 | tostring)')" "number true"
   has "engine start logged" 5 grep -q 'log: -t tc-state engine started' "$LOG"
@@ -381,6 +384,7 @@ scenario_adopt() {   # the engine makes itself the only writer of dnsmasq and th
   ck "its boot and shutdown links are gone" "$(rc_links https-dns-proxy)" 0
   ck "its instances are gone while not ONLINE" "$(grep -c '^config https-dns-proxy' "$B/root/etc/config/https-dns-proxy")" 0
   ck "it will not rewrite dnsmasq any more" "$(sed -n "s/^	option dnsmasq_config_update '\(.*\)'$/\1/p" "$B/root/etc/config/https-dns-proxy")" ""
+  has "dnsmasq switched to DHCP-learned" 5 grep -q 'dnsmasq-conf noresolv= server=' "$LOG"
   ck "dhcp has no DoH leftovers" "$(grep -c -E 'doh_|noresolv|list server' "$B/root/etc/config/dhcp")" 0
   ck "dnsmasq was told: DHCP-learned" "$(log_count 'dnsmasq-conf noresolv= server=')" 1
   ck "travel.cat record survives" "$(grep -c "list address '/travel.cat/192.168.77.1'" "$B/root/etc/config/dhcp")" 1
@@ -389,6 +393,8 @@ scenario_adopt() {   # the engine makes itself the only writer of dnsmasq and th
 
 scenario_dns() {   # DESIGN §3: five profiles, one DoH instance, dnsmasq forwards only to it
   boot_engine; online
+  has "AdGuard proxy running" 6 grep -q 'doh-instance url=https://dns.adguard-dns.com/dns-query bootstrap=94.140.14.14,94.140.15.15 port=5353 instances=1' "$LOG"
+  has "dnsmasq on AdGuard" 6 grep -q 'dnsmasq-conf noresolv=1 server=127.0.0.1#5353' "$LOG"
   ck "AdGuard is the default, on 127.0.0.1:5353" "$(log_count 'doh-instance url=https://dns.adguard-dns.com/dns-query bootstrap=94.140.14.14,94.140.15.15 port=5353 instances=1')" 1
   ck "dnsmasq forwards only to it" "$(log_count 'dnsmasq-conf noresolv=1 server=127.0.0.1#5353')" 1
   console c1 'uci -q get dhcp.@dnsmasq[0].noresolv; uci -q get dhcp.@dnsmasq[0].server; uci -q get dhcp.@dnsmasq[0].address; uci -q get dhcp.@dnsmasq[0].resolvfile'
@@ -399,16 +405,23 @@ scenario_dns() {   # DESIGN §3: five profiles, one DoH instance, dnsmasq forwar
     read -r name url boot <<<"$p"; n=$((n + 1))
     drop_action dns.set "{\"profile\":\"$name\"}"
     at_state "dns.set $name lands in state.json" 6 ".dns_profile == \"$name\""
+    has "…the DoH instance for $name is up" 6 grep -q "doh-instance url=$url bootstrap=$boot port=5353 instances=1" "$LOG"
+    has "…dnsmasq on the $name profile" 6 bash -c "test \$(grep -c 'dnsmasq-conf noresolv=1 server=127.0.0.1#5353' '$LOG') -ge $n"
     ck "…and the DoH instance is $name" "$(log_count "doh-instance url=$url bootstrap=$boot port=5353 instances=1")" 1
     ck "…still one instance, dnsmasq still on it" "$(log_count 'dnsmasq-conf noresolv=1 server=127.0.0.1#5353')" "$n"
   done
+  local st0 dh0
+  st0=$(log_count '^https-dns-proxy stop$'); dh0=$(log_count 'dnsmasq-conf noresolv= server=')
   drop_action dns.set '{"profile":"router"}'
   at_state "router's own = DHCP-learned" 6 '.dns_profile == "router"'
+  has "proxy stopped for router DNS" 6 bash -c "test \$(grep -c '^https-dns-proxy stop$' '$LOG') -gt $st0"
+  has "dnsmasq back to DHCP DNS for router" 6 bash -c "test \$(grep -c 'dnsmasq-conf noresolv= server=' '$LOG') -gt $dh0"
   ck "proxy stopped after the switch back to DHCP DNS" "$(grep -n -E '^https-dns-proxy (stop|start)$' "$LOG" | tail -n 1 | cut -d: -f2)" "https-dns-proxy stop"
-  ck "no static forwarders left" "$(log_count 'dnsmasq-conf noresolv= server=')" 1
+  ck "one new DHCP-learned dnsmasq apply" "$(( $(log_count 'dnsmasq-conf noresolv= server=') - dh0 ))" 1
   ck "not degraded (there is nothing to degrade)" "$(sval .dns_degraded)" "false"
   drop_action dns.set '{"profile":"adguard"}'
   at_state "back to AdGuard" 6 '.dns_profile == "adguard" and .dns_degraded == false'
+  has "AdGuard re-asserted" 6 bash -c "test \$(grep -c 'doh-instance url=https://dns.adguard-dns.com/dns-query' '$LOG') -ge 2"
   ck "re-asserted" "$(log_count 'doh-instance url=https://dns.adguard-dns.com/dns-query')" 2
   local n_quad; n_quad=$(log_count 'curl https://dns.quad9.net'); sleep 3
   ck "no DoH check while on 'router'" "$(log_count 'curl https://dns.quad9.net')" "$n_quad"
@@ -417,14 +430,19 @@ scenario_dns() {   # DESIGN §3: five profiles, one DoH instance, dnsmasq forwar
 scenario_portal_dance() {   # DESIGN §3.1: DHCP DNS while ASSOCIATED/PORTAL, the profile back on ONLINE
   boot_engine; wifi assoc; ifstatus down
   at_state "ASSOCIATED" 8 '.state == "ASSOCIATED"'
+  has "ASSOCIATED applies DHCP-learned DNS" 5 grep -q 'dnsmasq-conf noresolv= server=' "$LOG"
   ck "ASSOCIATED: DHCP-learned DNS, proxy stopped" "$(log_count 'dnsmasq-conf noresolv= server=') $(log_count '^https-dns-proxy start$')" "1 0"
   ifstatus up; captive portal; at_state "PORTAL" 8 '.state == "PORTAL"'
   ck "PORTAL: still no encrypted DNS" "$(log_count '^https-dns-proxy start$')" 0
   captive ok; at_state "ONLINE" 6 '.state == "ONLINE"'
+  has "ONLINE starts the proxy" 6 grep -q '^https-dns-proxy start$' "$LOG"
+  has "ONLINE points dnsmasq at the proxy" 6 grep -q 'dnsmasq-conf noresolv=1 server=127.0.0.1#5353' "$LOG"
   ck "ONLINE: proxy started" "$(log_count '^https-dns-proxy start$')" 1
   ck "ONLINE: dnsmasq on the proxy" "$(log_count 'dnsmasq-conf noresolv=1 server=127.0.0.1#5353')" 1
   ck "dns_degraded false" "$(sval .dns_degraded)" "false"
   captive portal; at_state "session expires → PORTAL" 8 '.state == "PORTAL"'
+  has "PORTAL clears forwarders again" 6 bash -c "test \$(grep -c 'dnsmasq-conf noresolv= server=' '$LOG') -ge 2"
+  has "PORTAL stops the proxy again" 6 bash -c "test \$(grep -c '^https-dns-proxy stop$' '$LOG') -ge 2"
   ck "PORTAL: forwarders cleared again" "$(log_count 'dnsmasq-conf noresolv= server=')" 2
   ck "PORTAL: proxy stopped again" "$(log_count '^https-dns-proxy stop$')" 2
   local s1 d1 d2 k2 order=no
@@ -433,12 +451,16 @@ scenario_portal_dance() {   # DESIGN §3.1: DHCP DNS while ASSOCIATED/PORTAL, th
   [[ $s1 -lt $d1 && $d1 -lt $d2 && $d2 -lt $k2 ]] && order=yes
   ck "in: the proxy listens before dnsmasq points at it; out: dnsmasq leaves before it stops" "$order (lines $s1 $d1 $d2 $k2)" "yes (lines $s1 $d1 $d2 $k2)"
   captive ok; at_state "ONLINE again" 6 '.state == "ONLINE"'
+  has "proxy starts again" 6 bash -c "test \$(grep -c '^https-dns-proxy start$' '$LOG') -ge 2"
+  has "AdGuard instance again" 6 bash -c "test \$(grep -c 'doh-instance url=https://dns.adguard-dns.com/dns-query' '$LOG') -ge 2"
   ck "profile re-asserted" "$(log_count '^https-dns-proxy start$') $(log_count 'doh-instance url=https://dns.adguard-dns.com/dns-query')" "2 2"
 }
 
 scenario_degraded() {   # DESIGN §3.2: two failures → the network's DNS + the chip; two recoveries → back
   boot_engine; wifi assoc; ifstatus up; captive ok; doh ok
   at_state "ONLINE with the endpoint answering" 12 '.state == "ONLINE"' and .dns_degraded == false
+  has "initial AdGuard proxy up" 6 grep -q '^https-dns-proxy start$' "$LOG"
+  has "initial dnsmasq on proxy" 6 grep -q 'dnsmasq-conf noresolv=1 server=127.0.0.1#5353' "$LOG"
   local n0; n0=$(log_count 'curl https://dns.adguard-dns.com')
   doh fail
   has "first failed check happens" 8 count_reaches 'curl https://dns.adguard-dns.com' "$((n0 + 1))"
@@ -450,6 +472,7 @@ scenario_degraded() {   # DESIGN §3.2: two failures → the network's DNS + the
   still "still ONLINE (the giftee keeps browsing)" 2 '.state == "ONLINE" and .dns_degraded == true'
   doh ok
   at_state "endpoint back → profile re-asserted" 12 '.dns_degraded == false'
+  has "proxy started again" 6 bash -c "test \$(grep -c '^https-dns-proxy start$' '$LOG') -ge 2"
   ck "proxy started again" "$(log_count '^https-dns-proxy start$')" 2
   has "logged for the owner" 2 grep -q 'private DNS is back' "$LOG"
 
@@ -506,11 +529,20 @@ scenario_actions() {
   console b1 'for s in $(uci show travelmate | sed -n "s/^travelmate\.\([^.]*\)=uplink$/\1/p"); do echo "uplink $s $(uci -q get travelmate.$s.device) $(uci -q get travelmate.$s.ssid) $(uci -q get travelmate.$s.enabled)"; done; for s in $(uci show wireless | sed -n "s/^wireless\.\([^.]*\)=wifi-iface$/\1/p"); do echo "sta $s $(uci -q get wireless.$s.device) $(uci -q get wireless.$s.mode) $(uci -q get wireless.$s.ssid) $(uci -q get wireless.$s.encryption) key=$(uci -q get wireless.$s.key) net=$(uci -q get wireless.$s.network) disabled=$(uci -q get wireless.$s.disabled)"; done'
   ck "network.join: travelmate set up on first use" "$(log_count 'travelmate setup') $(sed -n "s/^	option trm_enabled '\(.*\)'$/\1/p" "$B/root/etc/config/travelmate") $(sed -n "s/^	option trm_iface '\(.*\)'$/\1/p" "$B/root/etc/config/travelmate")" "1 1 trm_wwan"
   # shellcheck disable=SC2016   # quoted for the sandbox shell: $(…) and \n are its business
-  ck "network.join: travelmate's own shape — an uplink section and a station, on the radio the scan heard best" "$(echo "$OUT" | grep -E '^(uplink|sta trm_uplink)')" "$(printf 'uplink @uplink[0] radio1 Hilton Honors 1\nsta trm_uplink1 radio1 sta Hilton Honors psk2 key=hotel-psk-123 net=trm_wwan disabled=1')"
+  ck "network.join: travelmate's own shape — an uplink section and a station, on the radio the scan heard best" "$(echo "$OUT" | grep -E '^(uplink|sta trm_uplink)')" "$(printf 'uplink @uplink[0] radio1 Hilton Honors 1\nsta trm_uplink1 radio1 sta Hilton Honors psk2 key=hotel-psk-123 net=trm_wwan disabled=0')"
   ck "the AP interfaces are not touched" "$(echo "$OUT" | grep -c '^sta default_radio')" 2
   ck "the PSK never reaches the log" "$(grep -c 'hotel-psk' "$LOG")" 0
   ck "network.join with a short PSK refused, nothing added" "$(cat "$B/root/etc/config/travelmate" "$B/root/etc/config/wireless" | grep -c 'Bad Pass') $(log_count 'action refused: network.join psk must be 8..63 characters')" "0 1"
-  ck "travelmate restarted to pick the uplink up" "$(log_count 'travelmate restart')" 1
+  ck "direct join: travelmate paused, station enabled, joining logged" "$(log_count '^travelmate stop$') $(log_count '^travelmate disable$') $(log_count "joining 'Hilton Honors' on radio1 (direct)")" "1 1 1"
+  has "direct join reloads wifi once" 4 bash -c "test \$(grep -c '^wifi reload$' '$LOG') -eq 1"
+  at_state "join is visible immediately as joining" 4 '.joining == "Hilton Honors" and .state == "OFFLINE"'
+  wifi assoc; ifstatus up; captive ok
+  at_state "join ready (assoc + lease) → ONLINE, joining cleared" 5 '.state == "ONLINE" and .joining == null and .uplink_ssid == "Hilton Honors"'
+  has "travelmate handed back after join ready" 4 grep -q '^travelmate start$' "$LOG"
+  has "direct join restores travelmate's service link for handback" 4 grep -q '^travelmate enable$' "$LOG"
+  wifi none; ifstatus down
+  at_state "back to OFFLINE for the rest of the scenario" 5 '.state == "OFFLINE"'
+  for _ in $(seq 1 50); do [[ -f $B/tmp/run/travelcat/scan.running ]] || break; sleep 0.1; done
   ck "reboot: straight" "$(log_count 'log: -t tc-state rebooting') $(log_count '^reboot$')" "1 1"
 
   cgi b2 led.set '{"night":false}'
@@ -522,7 +554,11 @@ scenario_actions() {
   cgi b4 state '{}' GET
   ck "GET state serves the picker list through the CGI" "$(echo "$OUT" | jq -c '.networks')" '[{"ssid":"Hilton Honors","bars":4,"locked":true,"radio":"radio1","current":false},{"ssid":"Cafe Free","bars":2,"locked":false,"radio":"radio1","current":false}]'
   cgi b5 network.join '{"ssid":"Cafe Free"}'
-  has "open network joined" 8 count_reaches '^travelmate restart$' 2
+  at_state "open network join in progress" 4 '.joining == "Cafe Free"'
+  has "direct join reloaded wifi again" 4 bash -c "test \$(grep -c '^wifi reload$' '$LOG') -ge 2"
+  wifi assoc "Cafe Free"; ifstatus up; captive ok
+  at_state "open network joined and ONLINE" 5 '.state == "ONLINE" and .joining == null and .uplink_ssid == "Cafe Free"'
+  has "travelmate handed back again" 4 bash -c "test \$(grep -c '^travelmate start$' '$LOG') -ge 2"
   # shellcheck disable=SC2016   # quoted for the sandbox shell: $(…) and \n are its business
   console b6 'for s in $(uci show travelmate | sed -n "s/^travelmate\.\([^.]*\)=uplink$/\1/p"); do echo "uplink $s $(uci -q get travelmate.$s.device) $(uci -q get travelmate.$s.ssid)"; done; for s in $(uci show wireless | sed -n "s/^wireless\.\([^.]*\)=wifi-iface$/\1/p"); do echo "sta $s $(uci -q get wireless.$s.device) $(uci -q get wireless.$s.ssid) $(uci -q get wireless.$s.encryption) key=$(uci -q get wireless.$s.key)"; done'
   # shellcheck disable=SC2016   # quoted for the sandbox shell: $(…) and \n are its business
@@ -532,9 +568,11 @@ scenario_actions() {
   # shellcheck disable=SC2016   # quoted for the sandbox shell: $(…) and \n are its business
   console b8 'echo "$(uci show travelmate | grep -c "Hilton Honors") $(uci show wireless | grep -c "Hilton Honors") $(uci show travelmate | grep -c "Cafe Free")"'
   ck "its uplink and station are gone; the other network stays" "$OUT" "0 0 1"
-  ck "travelmate restarted after each change" "$(log_count 'travelmate restart')" 3
+  ck "travelmate restarted after the forget" "$(log_count 'travelmate restart')" 1
 
   # portal.check: a forced probe with nothing else changed (PROBE_EVERY is far away here)
+  wifi none; ifstatus down
+  at_state "offline before the portal test" 5 '.state == "OFFLINE"'
   PROBE_EVERY=600; stop_engine; boot_engine
   online
   captive portal
@@ -678,9 +716,11 @@ scenario_generic() {   # the identity-less image, a board without the LED: the e
 
 scenario_restart() {   # nothing needs saving: a restarted engine rebuilds everything from uci + the live system
   boot_engine; online
+  has "online with AdGuard" 6 grep -q 'doh-instance url=https://dns.adguard-dns.com/dns-query' "$LOG"
   ck "online with AdGuard" "$(log_count 'doh-instance url=https://dns.adguard-dns.com/dns-query')" 1
   drop_action dns.set '{"profile":"quad9"}'
   at_state "profile changed" 6 '.dns_profile == "quad9"'
+  has "quad9 asserted before the restart" 6 grep -q 'doh-instance url=https://dns.quad9.net/dns-query' "$LOG"
   stop_engine
   ck "a stale state file is what the CGI serves meanwhile" "$(sval .state)" ONLINE
   boot_engine
@@ -703,8 +743,81 @@ scenario_drain() {   # tc-state drain: the spool consumed once, no engine, no ne
   ck "LED untouched" "$(tr -d '\n' < "$WHITE/trigger") $(tr -d '\n' < "$WHITE/brightness")" "none 0"
 }
 
+scenario_connect() {   # onboarding/uplink reliability: direct join readiness, idempotency, retries, timeout, durable done
+  boot_engine
+  # walkthrough.done is durable within the 2 s wake window and survives an engine restart
+  drop_action walkthrough.done '{}'
+  at_state "walkthrough.done lands in state.json promptly" 3 '.walkthrough_done == true'
+  has "walkthrough.done is committed to uci" 2 grep -q "walkthrough_done '1'" "$B/root/etc/config/travelcat"
+  stop_engine; boot_engine
+  at_state "walkthrough_done survives an engine restart" 5 '.walkthrough_done == true'
+
+  drop_action network.scan '{}'
+  has "picker list ready" 5 test -s "$B/tmp/run/travelcat/networks.json"
+
+  # join: associated w/o lease keeps joining; lease + first probe miss is ASSOCIATED (never OFFLINE);
+  # the one-miss probe retries next pass (not 60 s later) and reaches ONLINE
+  captive fail
+  drop_action network.join '{"ssid":"Hilton Honors","psk":"hotel-psk-123"}'
+  at_state "join visible immediately" 4 '.joining == "Hilton Honors" and .state == "OFFLINE"'
+  wifi assoc; ifstatus down
+  at_state "associated, no lease: ASSOCIATED while joining continues" 4 '.state == "ASSOCIATED" and .joining == "Hilton Honors"'
+  ifstatus up
+  at_state "lease + probe miss: ASSOCIATED (never OFFLINE), joining cleared" 4 '.state == "ASSOCIATED" and .joining == null and .uplink_ssid == "Hilton Honors"'
+  has "travelmate handed back once leased" 4 grep -q '^travelmate start$' "$LOG"
+  captive ok
+  at_state "one-probe miss retried quickly → ONLINE" 4 '.state == "ONLINE"'
+
+  # duplicate tap while joining: no second reload/stop/station, no lost position
+  wifi none; ifstatus down
+  at_state "offline between joins" 5 '.state == "OFFLINE" and .joining == null'
+  local w0 s0
+  w0=$(log_count '^wifi reload$'); s0=$(log_count '^travelmate stop$')
+  drop_action network.join '{"ssid":"Cafe Free"}'
+  at_state "Cafe Free joining" 4 '.joining == "Cafe Free"'
+  has "first join reloads wifi" 4 bash -c "test \$(grep -c '^wifi reload$' '$LOG') -gt $w0"
+  drop_action network.join '{"ssid":"Cafe Free"}'
+  has "duplicate join logged as already in progress" 3 grep -q "network.join: 'Cafe Free' already in progress" "$LOG"
+  ck "duplicate join makes no second reload/stop/pause/station" "$(( $(log_count '^wifi reload$') - w0 )) $(($(log_count '^travelmate stop$') - s0)) $(log_count '^travelmate disable$') $(grep -c "option ssid 'Cafe Free'" "$B/root/etc/config/wireless")" "1 1 2 1"
+  # changed credential on the same SSID updates the one station and retries
+  drop_action network.join '{"ssid":"Cafe Free","psk":"now-locked-1"}'
+  has "changed credential retries the same station" 4 grep -q "network.join: retrying 'Cafe Free' with new credentials on radio1" "$LOG"
+  console cc 'for s in $(uci show wireless | sed -n "s/^wireless\.\([^.]*\)=wifi-iface$/\1/p"); do [ "$(uci -q get wireless.$s.ssid)" = "Cafe Free" ] && echo "$s $(uci -q get wireless.$s.encryption) $(uci -q get wireless.$s.disabled)"; done'
+  ck "still exactly one station for the SSID, now psk2" "$OUT" "trm_uplink2 psk2 0"
+  wifi assoc "Cafe Free"; ifstatus up; captive ok
+  at_state "Cafe Free associations + lease → ONLINE" 5 '.state == "ONLINE" and .joining == null and .uplink_ssid == "Cafe Free"'
+  # join while already online on the same SSID: pure no-op
+  local w1 s1
+  w1=$(log_count '^wifi reload$'); s1=$(log_count '^travelmate stop$')
+  drop_action network.join '{"ssid":"Cafe Free"}'
+  has "join while online is a no-op" 3 grep -q "network.join: already connected to 'Cafe Free'" "$LOG"
+  ck "online duplicate does not reload or stop travelmate" "$(( $(log_count '^wifi reload$') - w1 )) $(($(log_count '^travelmate stop$') - s1))" "0 0"
+
+  # timeout: no association → joining clears, travelmate gets the wheel back
+  wifi none; ifstatus down
+  at_state "offline before timeout test" 5 '.state == "OFFLINE" and .joining == null'
+  local t0
+  t0=$(log_count '^travelmate start$')
+  drop_action network.join '{"ssid":"Wall-E","psk":"wall-e-pass"}'
+  at_state "Wall-E joining" 4 '.joining == "Wall-E"'
+  at_state "join timeout clears joining and stays OFFLINE" 7 '.joining == null and .state == "OFFLINE"'
+  has "timeout logged" 2 grep -q "join timed out: 'Wall-E'" "$LOG"
+  has "travelmate takes over after timeout" 3 bash -c "test \$(grep -c '^travelmate start$' '$LOG') -gt $t0"
+  # forgetting the network in use applies the station removal (no orphan live STA left behind)
+  wifi assoc "Cafe Free"; ifstatus up; captive ok
+  at_state "back online on Cafe Free before forget" 5 '.state == "ONLINE" and .uplink_ssid == "Cafe Free"'
+  local wf tf
+  wf=$(log_count '^wifi reload$'); tf=$(log_count '^travelmate restart$')
+  drop_action network.forget '{"ssid":"Cafe Free"}'
+  has "active uplink forgotten" 4 grep -q "uplink forgotten: 'Cafe Free'" "$LOG"
+  has "active forget reloads wifi to drop the live station" 4 bash -c "test \$(grep -c '^wifi reload$' '$LOG') -gt $wf"
+  has "active forget restarts travelmate" 4 bash -c "test \$(grep -c '^travelmate restart$' '$LOG') -gt $tf"
+  wifi none; ifstatus down
+  at_state "offline after forgetting the active uplink" 5 '.state == "OFFLINE" and .uplink_ssid == null'
+}
+
 # ---- main -------------------------------------------------------------------------------------------------
-SCENARIOS=(walk adopt dns portal_dance degraded actions led update init api generic restart drain)
+SCENARIOS=(walk adopt dns portal_dance degraded actions led update init api generic restart drain connect)
 if [[ ${1:-} == list ]]; then printf '%s\n' "${SCENARIOS[@]}"; exit 0; fi
 if [[ ${1:-} == bench ]]; then   # bench '<command>' — one command on a fresh device (engine off), for writing scenarios
   [[ $# -eq 2 ]] || { echo "usage: $0 bench '<command>'" >&2; exit 2; }

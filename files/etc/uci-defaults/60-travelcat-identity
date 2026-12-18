@@ -9,6 +9,8 @@
 [ -n "${TC_SSID:-}" ] || exit 0
 
 # travel.cat — pinned LAN name; giftees never type an IP (DESIGN §1.3)
+# del_list first: add_list does not dedupe, and a keep-config upgrade re-runs this
+uci -q del_list dhcp.@dnsmasq[0].address='/travel.cat/192.168.77.1'
 uci add_list dhcp.@dnsmasq[0].address='/travel.cat/192.168.77.1'
 
 # uhttpd: plain http only, no TLS listener (PWA is http by design; DESIGN §7).

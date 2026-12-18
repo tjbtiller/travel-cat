@@ -163,8 +163,9 @@ expecting body `Success` with no redirect:
   request URL) is captured as `portal_url` into the state file.
 - no association → **OFFLINE**; associated but probe unreachable → **ASSOCIATED**.
 
-*Implementation (2026-12-14, `tc-state`):* the engine probes again on every 10 s pass while
-PORTAL and on `portal.check` (so the card flips within seconds of signing in), and every 60 s
+*Implementation (2026-12-18, `tc-state`):* the engine runs a 2 s pass (1 s while a join is in
+flight) and probes again on every pass while PORTAL and on `portal.check` (so the card flips
+within seconds of signing in), and every 60 s
 while ONLINE too — a redirect after a portal session expires is PORTAL again, a lost lease is
 ASSOCIATED. A probe that does not complete (timeout, no DNS) is believed on the second
 consecutive miss only; no path skips ASSOCIATED.
@@ -186,11 +187,24 @@ failure); always user-initiated, always one obvious button.
 ```
 
 - Engine: `tc-state` (BUILD-PLAN phase 4) writes the state + metadata to
-  `/var/run/travelcat/state.json` every 10 s and on transitions:
+  `/var/run/travelcat/state.json` every 2 s pass (1 s while joining) and on transitions:
   `{"state":"PORTAL","uplink_ssid":"Hilton Honors","portal_url":"https://…",
-    "dns_profile":"adguard","dns_degraded":false,"uptime":…,"cat":"mochi"}`
+    "dns_profile":"adguard","dns_degraded":false,"uptime":…,"cat":"mochi",
+    "joining":null,"tier":"basic","led_night":false,"family_name":null,
+    "walkthrough_done":true}`
 - **Consumers:** the CGI bridge (`/cgi-bin/tc-api`) serves it to the PWA; the LED
   renderer reads it; diagnostics read it. One file, one writer, many readers.
+- **Publish first, DNS second:** `https-dns-proxy`/`dnsmasq` init scripts can take 15-20 s,
+  so DNS is asserted by a separate worker process that writes `dns.degraded`; the main loop
+  keeps draining PWA actions and publishing connectivity state while DNS/DoH changes apply.
+- **Fast user join:** `network.join` is idempotent: already online on that SSID is a no-op; a
+  repeated tap while joining is a no-op unless the key changed. Otherwise the engine pauses
+  travelmate (`stop` + `disable`, so its procd interface/config triggers cannot restart it
+  mid-join), configures one target station on the radio the SSID was heard on, sets
+  `joining`, and runs `wifi reload` in the background. When the station is associated with a
+  lease the engine clears `joining` and hands back to travelmate (re-enable + start in the
+  background so ONLINE publishes immediately); after `JOIN_TIMEOUT` (40 s) it clears
+  `joining` and falls back to travelmate.
 - **LED mapping** (white `led_1`; red power LED untouched):
 
 | State | White LED | PWA home card |
@@ -477,6 +491,13 @@ single amber note + one retry button; never a red wall of error text. The cat lo
   JSON), `POST tc-api?op=<action>` (dns.set, network.join, network.forget, network.scan,
   portal.check, reboot, update.check, update.install, walkthrough.done, rename, tier.set,
   led.set, admin.request).
+  The UX pass (2026-12-18) added `joining`, `tier`, `led_night`, `family_name`,
+  `walkthrough_done` and `ota` to the state answer, made `GET state` a single jq over cached
+  files (~0.15 s on unit A, down from ~0.33 s), and made the PWA durable across a lost or
+  lagging network: a pending `walkthrough.done` is kept in localStorage (`tc-wt-pending`) and
+  retried, a lost `network.join` POST is retried while the UI keeps the Connecting… card, and
+  a stale state answer can no longer bounce the giftee back to setup. Foreground polling is
+  1.5 s (1 s while joining/pending).
   *Implementation (2026-12-14):* the CGI runs unprivileged and changes nothing itself — each
   POST is one file in `/var/run/travelcat/cmd/` (`<ts>-<pid>-<op>.json`, written hidden and
   renamed whole) and `tc-state` is the single consumer that validates and applies it. The

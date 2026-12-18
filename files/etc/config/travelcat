@@ -1,6 +1,7 @@
 # travelcat — unit-agnostic defaults. Identity (SSID/names) lives in
 # /etc/travelcat/unit.* and is NEVER stored here (no secrets in uci).
 config travelcat 'config'
+	option schema '1'
 	option dns_profile 'adguard'
 	option tier 'simple'
 	option led_night '0'

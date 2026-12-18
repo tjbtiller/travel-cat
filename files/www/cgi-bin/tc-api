@@ -28,24 +28,24 @@ if [ "$method" != "GET" ] && [ "$method" != "POST" ]; then
 fi
 
 if [ "$op" = "state" ]; then
-  # base object so the PWA always has a complete shape, even before tc-state has written anything
-  base='{"state":"OFFLINE","uplink_ssid":null,"portal_url":null,"dns_profile":"adguard","dns_degraded":false,"uptime":0,"cat":null,"update":{"available":false,"count":0,"running":false}}'
-  [ -s "$STATE" ] && base=$(cat "$STATE")
-  unit='{}'
-  if [ -f /etc/travelcat/unit.json ]; then unit=$(jq -c '{cat:.cat_name, display_name:.cat_name, hostname:.hostname}' /etc/travelcat/unit.json); fi
-  cfg=$(jq -n --arg dns "$(uci -q get travelcat.config.dns_profile || echo adguard)" \
-      --arg tier "$(uci -q get travelcat.config.tier || echo simple)" \
-      --arg family "$(uci -q get travelcat.config.family_name || true)" \
-      --argjson night "$(uci -q get travelcat.config.led_night || echo 0)" \
-      '{dns_profile:$dns, tier:$tier, led_night:($night == 1), family_name:(if $family == "" then null else $family end)}')
-  # persisted in uci by tc-state so the walkthrough stays done across reboots (DESIGN §6);
-  # a factory reset drops the option with the rest of /etc/config (that IS re-arm)
-  wt=$( [ "$(uci -q get travelcat.config.walkthrough_done)" = 1 ] && echo true || echo false )
-  # the picker list is the engine's last scan (strongest hit per SSID, four bars); "current" marks the uplink
-  if [ -s "$NETWORKS" ]; then set -- --slurpfile n "$NETWORKS"; else set -- --argjson n '[]'; fi
-  emit "$(jq -cn "$@" --argjson b "$base" --argjson u "$unit" --argjson c "$cfg" --arg w "$wt" \
-          '$b + $u + $c + {walkthrough_done:($w == "true"),
-                           networks:($n[0] // [] | map(. + {current:(.ssid == ($b.uplink_ssid // ""))}))}')"
+  # One jq reads everything: tc-state's single truth (all settings included), unit identity,
+  # and the picker list. Defaults keep the answer complete before tc-state has written a file.
+  defaults='{"state":"OFFLINE","uplink_ssid":null,"portal_url":null,"dns_profile":"adguard","dns_degraded":false,"uptime":0,"cat":null,"joining":null,"tier":"simple","led_night":false,"family_name":null,"walkthrough_done":false,"update":{"available":false,"count":0,"running":false}}'
+  set -- --argjson d "$defaults"
+  if [ -s "$STATE" ]; then set -- "$@" --slurpfile s "$STATE"; body='($d + $s[0])'; else body='$d'; fi
+  if [ -f /etc/travelcat/unit.json ]; then set -- "$@" --slurpfile u /etc/travelcat/unit.json; unit='$u[0]'; else set -- "$@" --argjson u '{}'; unit='$u'; fi
+  if [ -s "$NETWORKS" ]; then set -- "$@" --slurpfile n "$NETWORKS"; nets='$n[0]'; else set -- "$@" --argjson n '[]'; nets='$n'; fi
+  ota=$(cat "$RUN/ota.json" 2>/dev/null || echo null)
+  case "$ota" in \{*) ;; *) ota=null ;; esac
+  set -- "$@" --argjson o "$ota"
+  emit "$(jq -cn "$@" '
+    '"$body"' + {
+      cat: ('"$unit"'.cat_name // '"$body"'.cat),
+      display_name: ('"$unit"'.cat_name // null),
+      hostname: ('"$unit"'.hostname // null)
+    } + {
+      networks: ('"$nets"' // [] | map(. + {current:(.ssid == ('"$body"'.uplink_ssid // ""))}))
+    } + {ota: $o}')"
   exit 0
 fi
 
@@ -71,7 +71,7 @@ case "$op" in
   update.install)
     if admin_granted; then enqueue "$op" && emit '{"ok":true,"queued":true}'
     else emit '{"error":"admin","hint":"flip the side switch (60s)"}'; fi ;;
-  dns.set|network.join|network.forget|network.scan|portal.check|update.check|walkthrough.done|rename|tier.set|led.set|reboot)
+  dns.set|network.join|network.forget|network.scan|portal.check|update.check|walkthrough.done|rename|tier.set|led.set|reboot|ota.check|ota.install|ota.auto)
     enqueue "$op" && emit '{"ok":true,"queued":true}' ;;
   *)
     emit '{"error":"unknown op"}' ;;

@@ -1,0 +1,7 @@
+#!/bin/sh
+# 70-travelcat-migrate — schema stamp for config migrations (runs once, then self-deletes).
+# Any future release that must change EXISTING config on upgraded units adds a step here
+# keyed by the schema stamp; fresh installs already come with the current config defaults.
+uci -q set travelcat.config.schema='1'
+uci commit travelcat
+exit 0
