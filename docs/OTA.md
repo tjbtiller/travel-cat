@@ -400,12 +400,44 @@ Run all three after any change: `tools/simulate-firstboot.sh all`, `tools/simula
 `tools/simulate-ota.sh` (≈3 min). What stays for the bench: procd's teardown when the real
 `sysupgrade` hands over, the real flash, ntpd firing the hotplug chain, jffs2, the LED.
 
+The bench scripts have their own proof, `tools/e2e/selftest-abort.sh` (≈3 min, no hardware): the
+real entry points (`channel-up.sh`, `run-e2e.sh`, `teardown.sh`) run unmodified against a
+stand-in `ssh` whose cat is the staged baseline image in the same sandbox, on a private port with
+a re-signed copy of the channel. A prep that fails right after the override, a SIGTERM mid-step,
+SIGKILL of the process group, an aborted `negatives`, an unreachable cat (the restore is recorded
+and done by the next entry point), teardown twice and without a prep, `assert-restored` catching a
+leftover override, the dead-man cron line run the way crond runs a job, the nightly pass under
+cron's PATH (`uci` lives in `/sbin`), and `install` on a flapping link — a refused download
+retried, a flash told from a link flap by the time away. Run it after any change under `tools/e2e`.
+
 ## 9. Unit A, end to end — the test that is still owed
 
-Not run on 2026-12-18 (unit A is reserved for other bench work; it runs once the UX and
-network fixes are flashed). The cat needs a reachable channel, so this is also the first real
-release: the channel must exist (§6, set-up 1–2) and the unit must already run an OTA-capable
-image (set-up 4). Record every answer; nothing here prints a password into chat.
+**Status, bench day 2026-12-18.** Steps 0 and the first half of 1 ran on unit A with the bench
+harness (`tools/e2e/`, its `STEPS.txt`): a channel that exists only on the laptop — served on
+loopback, carried onto the cat by a reverse ssh tunnel, signed with the real key, nothing
+published. *Passed:* the tunnel and the channel through it (6/6); the before-state, the override
+and its dead-man (7/7); the offer as `tc-ota check` and `tc-api` report it (7/7); the negatives
+(9/9 — a tampered manifest refused, an older and the running build "up to date", no channel
+`unreachable`, nothing downloaded). *Not passed: the install.* Four attempts, the unit stayed on
+its build. Three ended `outcome: "failed"` with "The update could not start. Nothing was
+changed." — a sentence written only when `sysupgrade -v` itself returns non-zero, that is after
+download, sha256, usign and `sysupgrade -T` all passed. The fourth was a cut download ("did not
+match": the laptop-side server died and the Wi-Fi link flaps). **Open, and a release blocker:
+which step of `sysupgrade` fails on the real unit is not known.** The simulator cannot show it
+(there is no procd in the sandbox: `sysupgrade` stops at "Failed to connect to ubus"), and the
+one log that names it, `/var/run/travelcat/ota.log`, is tmpfs and gone after a reboot. The
+harness now tails that log over ssh during the attempt (`logs/updater-*.log`), runs the no-risk
+`sysupgrade -b -` first (the settings backup a real flash writes before anything), and no longer
+closes the tunnel at the first dropped probe — which was itself cutting downloads. **Watch
+item:** unit A rebooted two to three times inside the install window (uptime resets; nothing in
+`logread`, no pstore). Nothing in the image reboots a cat except the PWA's `reboot`, a successful
+package update and `sysupgrade` itself; an OTA check, the nightly cron line and the blocklist
+cannot. Until both are closed nothing goes to `stable`: every cat would refuse it the same way.
+
+What follows is the procedure as written before the bench day. The cat needs a reachable channel,
+so this is also the first real release: the channel must exist (§6, set-up 1–2) and the unit must
+already run an OTA-capable image (set-up 4). Record every answer; nothing here prints a password
+into chat.
 
 **0 · Before.** On unit A: `cat /etc/travelcat/version.json`, `uci show travelmate`,
 `uci get travelcat.config.{dns_profile,tier,family_name,walkthrough_done}`, both AP SSIDs, and
@@ -475,6 +507,7 @@ powered side by side: two different minutes in the quiet hour, no interaction.
 | `jq .ota` → `problem` ending in "needs support" | an update did not settle and there was no way back, or the upgrade never started | read `logread \| grep -E 'tc-ota\|upgrade'` and `/var/run/travelcat/ota.log`; fix by cable (`sysupgrade -n -v` the current release, FLASH-CHEAT §3) |
 | `outcome: "rolled-back"` | the new version was not well on this cat; it is back on the previous one and the bad build is withdrawn here | nothing for the user; for the operator: find out what was unhealthy (`logread`), and do not expect that build on this cat again |
 | `outcome: "unreachable"` for days | no internet at night (normal on trip), or the channel moved/GitHub is down | nothing; if it persists at home, `tc-ota check` by ssh shows curl's error |
+| `outcome: "failed"`, "could not start" | `sysupgrade -v` returned before procd took over — after the download and every check passed | read `/var/run/travelcat/ota.log` at once (tmpfs, gone after a reboot: tail it over ssh during the attempt). "Failed to create the configuration backup" names a file under `/etc`; a ubus line names the hand-off. Without flashing anything: `sysupgrade -b - >/dev/null; echo $?` |
 | `outcome: "failed"`, "too far behind" | the release needs a migration the updater cannot do | update that cat by cable |
 | no answer at all after an update, no AP | the image does not boot: the one case software cannot undo | Cudy u-boot TFTP recovery with the stock firmware (reset button at boot, RESEARCH §4, FLASH-CHEAT §9), then hops 2–3 again. Have the stock firmware in `images/upstream/cudy/` before the cats leave |
 | the app shows nothing / stale after a toggle | `ota` is `null` early in boot | wait a minute; `tc-ota status` by ssh rebuilds it |
