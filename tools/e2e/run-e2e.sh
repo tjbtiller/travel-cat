@@ -126,6 +126,9 @@ install)
   while ((n < tries)); do
     n=$((n + 1)); watches=0
     need_tunnel
+    # "Update now" needs the physical admin grant — the side switch touches a token that lives 60 s.
+    # The bench is root on the cat and touches that token itself; an older image simply ignores the file.
+    dssh 'touch /var/run/travelcat/admin.token'
     say "POST ota.install through tc-api — the PWA's own path (engine spool → tc-ota) — try $n of $tries"
     ck "queued" "$(dssh "curl -s -X POST 'http://127.0.0.1/cgi-bin/tc-api?op=ota.install'")" '{"ok":true,"queued":true}'
     ( dssh 'logread -f' > "$LOGDIR/install-$TS-$n.log" 2>&1 & ) &          # what the cat says while it works
