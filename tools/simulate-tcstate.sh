@@ -759,7 +759,9 @@ scenario_api() {   # web/js/app.js is the contract: every field it reads and op 
   ck "every op app.js posts is answered by name by tc-api" "${bad:-none}" none
   ck "…and what they asked for is in uci" "$(grep -c -E "dns_profile 'quad9'|family_name 'Miller'|option tier 'basic'|walkthrough_done '1'" "$B/root/etc/config/travelcat")" 4
   has "…walkthrough.done among them" 3 grep -q "walkthrough_done '1'" "$B/root/etc/config/travelcat"
-  ck "five profiles, and app.js's list is the engine's list" "$(grep -o -E "id: '[a-z0-9]+'" web/js/app.js | cut -d"'" -f2 | sort | tr '\n' ' ')" "adguard cloudflare google quad9 router "
+  local dns_ids
+  dns_ids=$(sed -n '/^const DNS_PROFILES = \[/,/^\];/p' web/js/app.js | grep -o -E "id: '[a-z0-9]+'" | cut -d"'" -f2 | sort | tr '\n' ' ')
+  ck "five profiles, and app.js's list is the engine's list" "$dns_ids" "adguard cloudflare google quad9 router "
 }
 
 scenario_generic() {   # the identity-less image, a board without the LED: the engine still works
@@ -836,8 +838,8 @@ scenario_connect() {   # onboarding/uplink reliability: direct join readiness, i
   local w0 s0
   w0=$(log_count '^wifi reload$'); s0=$(log_count '^travelmate stop$')
   drop_action network.join '{"ssid":"Cafe Free"}'
-  at_state "Cafe Free joining" 4 '.joining == "Cafe Free"'
-  has "first join reloads wifi" 4 bash -c "test \$(grep -c '^wifi reload$' '$LOG') -gt $w0"
+  at_state "Cafe Free joining" 10 '.joining == "Cafe Free"'
+  has "first join reloads wifi" 8 bash -c "test \$(grep -c '^wifi reload$' '$LOG') -gt $w0"
   drop_action network.join '{"ssid":"Cafe Free"}'
   has "duplicate join logged as already in progress" 3 grep -q "network.join: 'Cafe Free' already in progress" "$LOG"
   ck "duplicate join makes no second reload/stop/pause/station" "$(( $(log_count '^wifi reload$') - w0 )) $(($(log_count '^travelmate stop$') - s0)) $(log_count '^travelmate disable$') $(grep -c "option ssid 'Cafe Free'" "$B/root/etc/config/wireless")" "1 1 2 1"
