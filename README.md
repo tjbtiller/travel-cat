@@ -66,3 +66,21 @@ rebuilds for a new OpenWrt 25.12.x and publishes without anyone. Proven headless
   five checks, nothing the giftee set up is lost, and a version that is not well goes back by
   itself (`docs/OTA.md`).
 - Cat personality lives in the icon, mascot, and microcopy. Everything else stays quiet.
+
+## Publishing to GitHub
+
+The repository is mirrored at <https://github.com/tjbtiller/travel-cat> — public, because that
+repository's releases are the OTA channel (`docs/OTA.md`). GitHub stores it in git's **sha-256**
+object format while this checkout is sha-1, so nothing can be pushed straight from here, and
+`git push origin` in the lanes' checkout is disabled on purpose. The one way a branch gets there:
+
+```sh
+~/tools/travelcat-gh-push.sh [--dry-run] <branch>…      # main, feat/open-wifi, …
+```
+
+It converts each branch's current tip into the sha-256 push clone `~/Projects/travel-cat-gh`
+(same content and history, other commit ids — a converted commit always maps to the same id),
+scans every commit GitHub does not have yet for secrets and non-source files
+(`~/.config/travel-cat/gh-guard`, the same scanner as the checkout's `pre-push` hook), and pushes
+from there, never with force. One hit refuses the branch. Images, cards, build outputs and
+identities are never pushed: images ship as release assets (`tools/publish-ota.sh`).
