@@ -69,7 +69,8 @@ identity ever leaves the cat.
 Channels are `stable` (what every cat takes) and `beta` (what the watcher publishes to first).
 Promotion copies the pointer; a release is published once and never changed.
 
-**Default host: a GitHub release tree.** `<base>` = `https://github.com/tjbtiller/travel-cat-ota/releases/download`;
+**Default host: a GitHub release tree.** `<base>` = `https://github.com/tjbtiller/travel-cat/releases/download`
+(the repository's own releases);
 each release is a tag `v<build_id>`, each channel a tag (`stable`, `beta`) whose only assets are
 `latest.json` and its signature. Zero infrastructure, HTTPS with a public certificate the
 image's `ca-bundle` knows, immutable per-release URLs for rollback, `gh release` to publish.
@@ -85,7 +86,7 @@ device side is identical.
   "path": "v202612181830", "build_id": 202612181830,
   "version": "1.0.0", "commit": "579305f", "openwrt": "25.12.6", "date": "2026-12-18T18:30:00Z",
   "notes": "First OTA release", "min_build": 0,
-  "url": "https://github.com/tjbtiller/travel-cat-ota/releases/download",
+  "url": "https://github.com/tjbtiller/travel-cat/releases/download",
   "units": { "A": { "file": "travelcat-1.0.0-25.12.6-unit-A-sysupgrade.bin", "sha256": "…", "size": 7602451 },
              "B": { "file": "…-unit-B-…", "sha256": "…", "size": 7602451 } } }
 ```
@@ -302,7 +303,7 @@ upgrade on a frozen release feed — and should go when this row lands.
 ```sh
 TC_OTA_KEY="$HOME/.config/travel-cat/ota/release.sec"   # default
 TC_OTA_UPLOAD=github                                     # none (stage only, default) | github | rsync
-TC_OTA_GITHUB_REPO=tjbtiller/travel-cat-ota
+TC_OTA_GITHUB_REPO=tjbtiller/travel-cat
 # TC_OTA_RSYNC_DEST=tyler@host:/srv/www/ota/tc           # for rsync; served at TC_OTA_URL
 TC_OTA_SOAK_HOURS=72
 TC_OTA_AUTO_PROMOTE=1
@@ -338,8 +339,9 @@ end-to-end test (§9) is for, and why the first upstream bump is worth watching 
 
 ### One-time set-up (what the owner provides)
 
-1. **Channel.** `gh repo create tjbtiller/travel-cat-ota --public --description "Travel Cat OTA channel"`
-   (devices fetch anonymously; the content is what the images hold — no secrets, §4). Or a
+1. **Channel.** The repository itself: `tjbtiller/travel-cat` (created 2026-12-18) — the source on
+   its branches, the firmware in its releases. It must stay **public**: devices fetch anonymously,
+   and the content is what the images hold — no secrets, §4. Or a
    private static host: `TC_OTA_UPLOAD=rsync` + `TC_OTA_RSYNC_DEST`, and `TC_OTA_URL` in the
    images' `ota_url`.
 2. **`~/.config/travel-cat/ota.conf`** with `TC_OTA_UPLOAD=github`.

@@ -15,7 +15,7 @@ config travelcat 'config'
 	option ota_auto '1'
 	option ota_channel 'stable'
 	option ota_hour '3'
-	option ota_url 'https://github.com/tjbtiller/travel-cat-ota/releases/download'
+	option ota_url 'https://github.com/tjbtiller/travel-cat/releases/download'
 	# configuration schema stamp, moved one up by /etc/uci-defaults/70-travelcat-migrate
 	option schema '1'
 	# home uplink is seeded by the OWNER at bench time (BUILD-PLAN §3) as:
