@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# ota-usign — OpenWrt's usign (Ed25519) on the build host, for signing and checking OTA manifests.
+# The device verifies with its own /usr/bin/usign, so the host signs with the SAME binary: when
+# no native usign is installed, the one inside an OpenWrt image runs under qemu-user (extracted
+# once per image into build/ota-usign/). Arguments are usign's, unchanged:
+#   tools/ota-usign -G -p <pubkey> -s <secret> -c "<comment>"      new keypair
+#   tools/ota-usign -S -s <secret> -m <manifest> [-x <sig>]        sign
+#   tools/ota-usign -V -q -p <pubkey> -m <manifest> -x <sig>       verify (exit 0 = good)
+#   tools/ota-usign -F -p <pubkey>                                 fingerprint
+# Needs: qemu-mipsel-static unsquashfs, and an image to take usign from — $TC_OTA_USIGN_IMAGE,
+# else images/travelcat-*-unit-A-sysupgrade.bin, else the upstream reference image.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+cache=$root/build/ota-usign
+
+if command -v usign >/dev/null 2>&1 && [ -z "${TC_OTA_USIGN_FORCE_QEMU:-}" ]; then exec usign "$@"; fi
+for t in qemu-mipsel-static unsquashfs; do command -v "$t" >/dev/null || { echo "ota-usign: need $t" >&2; exit 1; }; done
+
+img=${TC_OTA_USIGN_IMAGE:-}
+if [ -z "$img" ]; then
+  for f in "$root"/images/travelcat-*-unit-A-sysupgrade.bin "$root"/images/upstream/openwrt-*-squashfs-sysupgrade.bin; do
+    [ -s "$f" ] && { img=$f; break; }
+  done
+fi
+[ -n "$img" ] && [ -s "$img" ] || { echo "ota-usign: no image to take usign from — tools/build-image.sh first" >&2; exit 1; }
+stamp="$img $(stat -c '%s %Y' "$img")"
+if [ "$(cat "$cache/stamp" 2>/dev/null)" != "$stamp" ] || [ ! -x "$cache/root/usr/bin/usign" ]; then
+  off=""
+  while read -r o; do   # the first "hsqs" that is a valid squashfs superblock (simulate-firstboot.sh's rule)
+    if unsquashfs -s -o "$o" "$img" >/dev/null 2>&1; then off=$o; break; fi
+  done < <(grep -abo 'hsqs' "$img" | cut -d: -f1)
+  [ -n "$off" ] || { echo "ota-usign: no squashfs in $img" >&2; exit 1; }
+  rm -rf "$cache"; mkdir -p "$cache/root"
+  unsquashfs -q -no-xattrs -d "$cache/root" -o "$off" "$img" usr/bin/usign 'lib/ld-*' 'lib/libc.so*' 'lib/libgcc_s.so*' 'lib/libubox*' >/dev/null
+  echo "$stamp" > "$cache/stamp"
+fi
+exec qemu-mipsel-static -L "$cache/root" "$cache/root/usr/bin/usign" "$@"

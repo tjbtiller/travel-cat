@@ -26,8 +26,9 @@ set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 PROFILE=cudy_tr1200-v1
+OWRT=$(sed -n 's/^OPENWRT=//p' tools/build-image.sh)   # the pin decides which images exist
 WORK=$PWD/build/sim
-REF=images/upstream/openwrt-25.12.6-ramips-mt76x8-$PROFILE-squashfs-sysupgrade.bin
+REF=images/upstream/openwrt-$OWRT-ramips-mt76x8-$PROFILE-squashfs-sysupgrade.bin
 QEMU=$(command -v qemu-mipsel-static) || { echo "need qemu-mipsel-static (qemu-user-static)" >&2; exit 1; }
 
 sim_prologue() {  # the namespace and the qemu registration everything below needs
@@ -195,7 +196,7 @@ ck "dnsmasq cache 4096" "$(uci -q get dhcp.@dnsmasq[0].cachesize)" 4096
 ck "wifi legacy 802.11b rates off" "$(uci -q get wireless.radio0.legacy_rates)/$(uci -q get wireless.radio1.legacy_rates)" "0/0"
 ck "AP DTIM period 3" "$(uci -q get wireless.default_radio0.dtim_period)/$(uci -q get wireless.default_radio1.dtim_period)" "3/3"
 ck "/luci/ target exists" "$([ -e /www/luci ] && echo yes || echo no)" yes
-ck "sysupgrade keep list carries /etc/travelcat" "$(cat /lib/upgrade/keep.d/travelcat 2>/dev/null)" /etc/travelcat
+ck "sysupgrade keep list: the cat's own state only, never the image's files" "$(grep -v '^#' /lib/upgrade/keep.d/travelcat 2>/dev/null | tr '\n' ' ')" "/etc/config/travelcat /etc/travelcat/ota-state.json "
 
 echo "[5/5] tc-api as CGI"
 state() { REQUEST_METHOD=GET QUERY_STRING=op=state /www/cgi-bin/tc-api 2>/dev/null | tail -n 1; }
@@ -304,9 +305,9 @@ do_http() {  # <image> — boot it, then serve with the image's own uhttpd; curl
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
-A=images/travelcat-25.12.6-unit-A-sysupgrade.bin
-B=images/travelcat-25.12.6-unit-B-sysupgrade.bin
-G=images/travelcat-25.12.6-unit-generic-sysupgrade.bin
+A=images/travelcat-$OWRT-unit-A-sysupgrade.bin
+B=images/travelcat-$OWRT-unit-B-sysupgrade.bin
+G=images/travelcat-$OWRT-unit-generic-sysupgrade.bin
 sim_prologue "$@"
 BAD=0
 case "${1:-all}" in

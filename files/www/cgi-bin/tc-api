@@ -28,6 +28,10 @@ if [ "$method" != "GET" ] && [ "$method" != "POST" ]; then
 fi
 
 if [ "$op" = "state" ]; then
+  # Someone has the app open: the nightly update pass leaves a cat alone for 15 min after this
+  # (docs/OTA.md §3.1). The directory is world-writable once /etc/init.d/tc-ota has run; before
+  # that the touch is inert. Never a dotfile in the spool: the engine's spool stays hidden-file free.
+  touch "$RUN/ui/active" 2>/dev/null || :
   # One jq reads everything: tc-state's single truth (all settings included), unit identity,
   # and the picker list. Defaults keep the answer complete before tc-state has written a file.
   defaults='{"state":"OFFLINE","uplink_ssid":null,"portal_url":null,"dns_profile":"adguard","dns_degraded":false,"uptime":0,"cat":null,"joining":null,"tier":"simple","led_night":false,"family_name":null,"walkthrough_done":false,"uplink_trusted":null,"protection":"paused","saved_networks":[],"blocklist":{"active":false,"source":"off","entries":0,"updated":0,"busy":false,"error":null},"vpn":{"connected":false,"busy":false,"error":null,"active":null,"state":"off","failed_id":null,"action":{"id":null,"type":null,"status":"idle","profile_id":null,"error":null},"profiles":[]},"update":{"available":false,"count":0,"running":false}}'
@@ -38,7 +42,21 @@ if [ "$op" = "state" ]; then
     case "$wt_boot" in 1|true|yes) defaults=${defaults/\"walkthrough_done\":false/\"walkthrough_done\":true} ;; esac
   fi
   set -- --argjson d "$defaults"
-  if [ -s "$STATE" ]; then set -- "$@" --slurpfile s "$STATE"; body='($d + $s[0])'; else body='$d'; fi
+  if [ -s "$STATE" ]; then set -- "$@" --slurpfile s "$STATE"; body='($d + $s[0])'
+  else
+    # Before the engine's first publish (the first minute of every boot) the other settings it
+    # republishes are still only in uci. Read them on this slow path alone; the walkthrough flag
+    # above was read without spawning uci.
+    defaults=$(jq -n --argjson d "$defaults" \
+        --arg dns "$(uci -q get travelcat.config.dns_profile || echo adguard)" \
+        --arg tier "$(uci -q get travelcat.config.tier || echo simple)" \
+        --arg family "$(uci -q get travelcat.config.family_name || true)" \
+        --argjson night "$(uci -q get travelcat.config.led_night || echo 0)" \
+        '$d + {dns_profile: $dns, tier: $tier, family_name: (if $family == "" then null else $family end),
+               led_night: ($night == 1)}')
+    set -- --argjson d "$defaults"
+    body='$d'
+  fi
   if [ -f /etc/travelcat/unit.json ]; then set -- "$@" --slurpfile u /etc/travelcat/unit.json; unit='$u[0]'; else set -- "$@" --argjson u '{}'; unit='$u'; fi
   if [ -s "$NETWORKS" ]; then set -- "$@" --slurpfile n "$NETWORKS"; nets='$n[0]'; else set -- "$@" --argjson n '[]'; nets='$n'; fi
   ota=$(cat "$RUN/ota.json" 2>/dev/null || echo null)

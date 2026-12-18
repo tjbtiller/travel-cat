@@ -9,7 +9,8 @@
 [ -n "${TC_SSID:-}" ] || exit 0
 
 # travel.cat — pinned LAN name; giftees never type an IP (DESIGN §1.3)
-# del_list first: add_list does not dedupe, and a keep-config upgrade re-runs this
+# An upgrade that keeps settings runs this script again on top of the kept configuration, and
+# uci's add_list does not dedupe: take the record out first, so there is exactly one.
 uci -q del_list dhcp.@dnsmasq[0].address='/travel.cat/192.168.77.1'
 uci add_list dhcp.@dnsmasq[0].address='/travel.cat/192.168.77.1'
 

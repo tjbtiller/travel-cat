@@ -1,0 +1,12 @@
+[Unit]
+Description=Travel Cat OTA — upstream OpenWrt watcher, beta-to-stable promotion
+Documentation=file://%h/Projects/travel-cat/docs/OTA.md
+# A run may build three images and three simulators: minutes, never hours.
+# It publishes nothing without ~/.config/travel-cat/ota.conf naming an upload target.
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/Projects/travel-cat
+ExecStart=%h/Projects/travel-cat/tools/watch-upstream.sh
+# the simulator's binfmt registration needs a user namespace, and gh lives in the linuxbrew prefix
+Environment=PATH=%h/.linuxbrew/bin:%h/.local/bin:/usr/local/bin:/usr/bin

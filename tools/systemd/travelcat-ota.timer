@@ -1,0 +1,10 @@
+[Unit]
+Description=Hourly Travel Cat OTA watcher
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=20m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

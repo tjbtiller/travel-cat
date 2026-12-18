@@ -1,7 +1,6 @@
 # travelcat — unit-agnostic defaults. Identity (SSID/names) lives in
 # /etc/travelcat/unit.* and is NEVER stored here (no secrets in uci).
 config travelcat 'config'
-	option schema '1'
 	option dns_profile 'adguard'
 	option tier 'simple'
 	option led_night '0'
@@ -11,6 +10,14 @@ config travelcat 'config'
 	# drops it with the rest of /etc/config; a PWA "reset to armed" must
 	# `uci delete travelcat.config.walkthrough_done` + commit (DESIGN §6).
 	option walkthrough_done '0'
+# OTA (docs/OTA.md): ONE signed channel, checked nightly inside the quiet hour, settings kept.
+# ota_url is the channel's base; a signed manifest is the only thing that may move it.
+	option ota_auto '1'
+	option ota_channel 'stable'
+	option ota_hour '3'
+	option ota_url 'https://github.com/tjbtiller/travel-cat-ota/releases/download'
+	# configuration schema stamp, moved one up by /etc/uci-defaults/70-travelcat-migrate
+	option schema '1'
 	# home uplink is seeded by the OWNER at bench time (BUILD-PLAN §3) as:
 	# config uplink 'home'
 	# 	option ssid ''       # filled on the bench, kept across re-arm

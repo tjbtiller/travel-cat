@@ -1,7 +1,22 @@
 #!/bin/sh
-# 70-travelcat-migrate — schema stamp for config migrations (runs once, then self-deletes).
-# Any future release that must change EXISTING config on upgraded units adds a step here
-# keyed by the schema stamp; fresh installs already come with the current config defaults.
-uci -q set travelcat.config.schema='1'
-uci commit travelcat
+# 70-travelcat-migrate — configuration migrations between Travel Cat releases (docs/OTA.md).
+# An upgrade KEEPS the device's configuration, so a new image never delivers a changed default
+# by itself: whatever a release has to change in EXISTING /etc/config is asserted here, once per
+# release, idempotently. The stamp is travelcat.config.schema: each step moves it one up, and
+# this script deletes itself afterwards (uci-defaults run again after every upgrade, so it is
+# back with the next image). Steps are appended in order and never edited once shipped.
+# Options a release merely ADDS need no step: code reads a missing option as its default.
+. /lib/functions/uci-defaults.sh
+
+schema() { uci -q get travelcat.config.schema || echo 0; }
+set_schema() {   # uci writes committed files 0600; nothing in this one is a secret
+	uci set travelcat.config.schema="$1"
+	uci commit travelcat
+	chmod 0644 /etc/config/travelcat
+}
+
+# schema 1 — the first OTA release. A configuration written by an earlier image has no stamp;
+# the OTA options are read as their defaults when absent, so there is nothing to write.
+[ "$(schema)" -ge 1 ] || set_schema 1
+
 exit 0

@@ -49,10 +49,31 @@ stage_overlay() {
   mkdir -p "$dir/www/travelcat"
   cp -a files/. "$dir/"
   cp -a web/. "$dir/www/travelcat/"          # PWA is served from /www/travelcat (DESIGN §7)
-  [ "$unit" = generic ] && return
+  # OTA (docs/OTA.md): the release key's public half and this build's stamp are the image's own
+  # (never carried over by an upgrade, see files/lib/upgrade/keep.d/travelcat).
   mkdir -p "$dir/etc/travelcat"
+  install -m 644 keys/ota.pubkey "$dir/etc/travelcat/ota.pubkey"
+  stamp_version "$dir"
+  [ "$unit" = generic ] && return
   install -m 600 "identities/unit-$unit.conf" "$dir/etc/travelcat/unit.conf"
-  install -m 600 "identities/unit-$unit.json" "$dir/etc/travelcat/unit.json"
+  # the root_password in identities/ is the owner's private record (FLASH-CHEAT §4), never the image's
+  jq 'del(.root_password)' "identities/unit-$unit.json" > "$dir/etc/travelcat/unit.json"
+  chmod 600 "$dir/etc/travelcat/unit.json"
+}
+
+# BUILD_ID orders releases: UTC to the minute, so every image built by one run of this script
+# carries the same number and no two runs share one (docs/OTA.md). TC_BUILD_ID overrides it.
+BUILD_ID=${TC_BUILD_ID:-$(date -u +%Y%m%d%H%M)}
+
+stamp_version() {   # <dir> -> /etc/travelcat/version.json: what tc-ota compares and the PWA shows
+  local dirty=""
+  [ -z "$(git status --porcelain --untracked-files=no 2>/dev/null)" ] || dirty=-dirty
+  [[ $BUILD_ID =~ ^[0-9]{12}$ ]] || { echo "BUILD_ID must be 12 digits (UTC yyyymmddHHMM): '$BUILD_ID'" >&2; exit 1; }
+  jq -n --arg v "$(cat VERSION)" --argjson b "$BUILD_ID" \
+        --arg c "$(git rev-parse --short HEAD 2>/dev/null || echo unknown)$dirty" --arg o "$OPENWRT" \
+        --arg d "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        '{product: "travel-cat", version: $v, build_id: $b, commit: $c, openwrt: $o,
+          target: "ramips/mt76x8", profile: "cudy_tr1200-v1", date: $d}' > "$dir/etc/travelcat/version.json"
 }
 
 build_one() {
