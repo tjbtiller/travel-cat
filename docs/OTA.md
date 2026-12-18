@@ -160,10 +160,14 @@ runs 1–5 with only the waiting skipped.
    archive `sysupgrade` builds a moment later carries it into the new image.
 4. `touch /var/run/travelcat/update.running` — the engine's own flag: rapid white LED and
    `update.running` in the state.
-5. `sysupgrade -v <image>` — **keep-config: never `-n`, never `-F`.** Its exit code is the
-   verdict: non-zero means procd did not take it, the pending marker is cleared and the status
-   says so. Zero means procd has it: the process is torn down with everything else and nothing
-   "cleans up" any more — that marker is what the next boot judges by.
+5. `sysupgrade -v <image>` — **keep-config: never `-n`, never `-F`.** Its answer is read together
+   with who init is. Non-zero while procd is still init means procd did not take it: the pending
+   marker is cleared and the status says so. Zero means procd has it. Non-zero while init is
+   already `upgraded` means procd took it as well: procd stops every service first, ubusd
+   included, so the `ubus` call inside `sysupgrade` dies of the lost connection although the
+   flash is under way (bench 2026-12-18: read as a refusal, that deleted the image stage 2 was
+   about to write). In both taken cases the process is torn down with everything else and
+   nothing "cleans up" any more — that marker is what the next boot judges by.
 
 ### 3.3 After the reboot (`tc-ota postboot`, from `/etc/init.d/tc-ota`, START=11)
 
@@ -389,7 +393,7 @@ shim that records every invocation.
 | `cron` | the nightly line: quiet hour, a minute of the cat's own, never two lines, follows a changed hour |
 | `lock` | a second updater cannot take the lock while one is flashing; it is free afterwards |
 | `check` | offer on show (build/version/size/notes); signature: tampered bytes, another key, another board, too far behind; unreachable is not an error; plain http off loopback refused; same/older = up to date; offer outlives a reboot; a check never downloads or flashes |
-| `install` | `sysupgrade -T` then `sysupgrade -v`, never `-n`/`-F`; pending marker on flash before the flash; `update.running` flag; sha256 and size mismatches, a refusing validator, an upgrade procd does not take, no RAM, a blocked build, a cat without identity — each stops before the flash and says so; `unblock` |
+| `install` | `sysupgrade -T` then `sysupgrade -v`, never `-n`/`-F`; pending marker on flash before the flash; `update.running` flag; sha256 and size mismatches, a refusing validator, an upgrade procd does not take, the hand-off answering non-zero although procd took it (ubusd stopped first: marker and image stay), no RAM, a blocked build, a cat without identity — each stops before the flash and says so; `unblock` |
 | `gates` | each nightly gate skips (auto off, walkthrough unfinished, clock unset, wrong hour, portal sign-in, app in use, still settling) and writes nothing; all open = it installs; no uplink = try tomorrow |
 | `postboot` | healthy = confirmed; unhealthy or three boots = rollback to the previous release (signed, verified) with the bad build withdrawn; no way back = "needs manual support"; still the old image once/twice; foreign build; nothing pending |
 | `health` | each health component fails on its own; no uplink is not a failure |
@@ -420,19 +424,23 @@ and its dead-man (7/7); the offer as `tc-ota check` and `tc-api` report it (7/7)
 (9/9 — a tampered manifest refused, an older and the running build "up to date", no channel
 `unreachable`, nothing downloaded). *Not passed: the install.* Four attempts, the unit stayed on
 its build. Three ended `outcome: "failed"` with "The update could not start. Nothing was
-changed." — a sentence written only when `sysupgrade -v` itself returns non-zero, that is after
-download, sha256, usign and `sysupgrade -T` all passed. The fourth was a cut download ("did not
-match": the laptop-side server died and the Wi-Fi link flaps). **Open, and a release blocker:
-which step of `sysupgrade` fails on the real unit is not known.** The simulator cannot show it
-(there is no procd in the sandbox: `sysupgrade` stops at "Failed to connect to ubus"), and the
-one log that names it, `/var/run/travelcat/ota.log`, is tmpfs and gone after a reboot. The
-harness now tails that log over ssh during the attempt (`logs/updater-*.log`), runs the no-risk
-`sysupgrade -b -` first (the settings backup a real flash writes before anything), and no longer
-closes the tunnel at the first dropped probe — which was itself cutting downloads. **Watch
-item:** unit A rebooted two to three times inside the install window (uptime resets; nothing in
-`logread`, no pstore). Nothing in the image reboots a cat except the PWA's `reboot`, a successful
-package update and `sysupgrade` itself; an OTA check, the nightly cron line and the blocklist
-cannot. Until both are closed nothing goes to `stable`: every cat would refuse it the same way.
+changed." and a reboot; the fourth was a cut download ("did not match": the laptop-side server
+died and the Wi-Fi link flaps). **The cause, found from that evidence and procd's source — a bug
+in this updater, fixed in `flash()` the same day (§3.2 step 5):** `ubus call system sysupgrade`
+makes procd stop every service first, ubusd included, and only then replace itself with
+`upgraded`. So when procd *accepts* the upgrade, the `ubus` call inside `sysupgrade -v` dies at
+once of the lost connection and `sysupgrade -v` exits non-zero. The updater read that as "did not
+start": it wrote the sentence, cleared the pending marker and deleted
+`/tmp/travelcat-ota/image.bin` — the file stage 2 was about to write. Stage 2 read nothing, wrote
+nothing and ended with `reboot -f`: the old build, three times, one reboot per attempt, nothing
+in pstore and no panic because each was a clean reboot. An image carrying the old `flash()` can
+never update itself, by hand or nightly; it needs a re-flash by hand to get out of that state.
+The settings backup is not involved (`sysupgrade -b -` answered 0 on the unit). **Still owed on
+the bench, and nothing goes to `stable` before it:** an install that ends in the new build, on a
+baseline that carries the fix — candidate = that build + 1 (`tools/e2e/stage-candidate.sh`) —
+then steps 2–5 below. **Watch item:** a reboot outside an install or a package update would be
+new. The image has no other reboot path (the PWA's `reboot`, a successful package update,
+`sysupgrade`); an OTA check, the nightly cron line and the blocklist cannot reboot a cat.
 
 What follows is the procedure as written before the bench day. The cat needs a reachable channel,
 so this is also the first real release: the channel must exist (§6, set-up 1–2) and the unit must
@@ -507,7 +515,7 @@ powered side by side: two different minutes in the quiet hour, no interaction.
 | `jq .ota` → `problem` ending in "needs support" | an update did not settle and there was no way back, or the upgrade never started | read `logread \| grep -E 'tc-ota\|upgrade'` and `/var/run/travelcat/ota.log`; fix by cable (`sysupgrade -n -v` the current release, FLASH-CHEAT §3) |
 | `outcome: "rolled-back"` | the new version was not well on this cat; it is back on the previous one and the bad build is withdrawn here | nothing for the user; for the operator: find out what was unhealthy (`logread`), and do not expect that build on this cat again |
 | `outcome: "unreachable"` for days | no internet at night (normal on trip), or the channel moved/GitHub is down | nothing; if it persists at home, `tc-ota check` by ssh shows curl's error |
-| `outcome: "failed"`, "could not start" | `sysupgrade -v` returned before procd took over — after the download and every check passed | read `/var/run/travelcat/ota.log` at once (tmpfs, gone after a reboot: tail it over ssh during the attempt). "Failed to create the configuration backup" names a file under `/etc`; a ubus line names the hand-off. Without flashing anything: `sysupgrade -b - >/dev/null; echo $?` |
+| `outcome: "failed"`, "could not start" | `sysupgrade -v` answered non-zero while procd was still init: the hand-off was refused — after the download and every check passed. On an image older than the `flash()` fix this sentence is also written when the flash *was* taken (§3.2 step 5) | read `/var/run/travelcat/ota.log` at once (tmpfs, gone after a reboot: tail it over ssh during the attempt). "Failed to create the configuration backup" names a file under `/etc`; a ubus line names the hand-off. Without flashing anything: `sysupgrade -b - >/dev/null; echo $?`. If `version.json` did not change after the reboot and the image is older than the fix: flash a fixed image by hand |
 | `outcome: "failed"`, "too far behind" | the release needs a migration the updater cannot do | update that cat by cable |
 | no answer at all after an update, no AP | the image does not boot: the one case software cannot undo | Cudy u-boot TFTP recovery with the stock firmware (reset button at boot, RESEARCH §4, FLASH-CHEAT §9), then hops 2–3 again. Have the stock firmware in `images/upstream/cudy/` before the cats leave |
 | the app shows nothing / stale after a toggle | `ota` is `null` early in boot | wait a minute; `tc-ota status` by ssh rebuilds it |

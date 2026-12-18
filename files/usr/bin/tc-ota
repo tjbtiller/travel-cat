@@ -53,6 +53,7 @@ FSTATE=$ROM/ota-state.json
 WORK=/tmp/travelcat-ota
 IMG=$WORK/image.bin
 MEMINFO=${TC_OTA_MEMINFO:-/proc/meminfo}
+INIT_COMM=${TC_OTA_INIT_COMM:-/proc/1/comm}   # "upgraded" once procd has handed the box over to the flash
 
 DEFAULT_URL='https://github.com/tjbtiller/travel-cat/releases/download'
 HOUR=${TC_OTA_HOUR:-$(uci -q get travelcat.config.ota_hour 2>/dev/null)}
@@ -256,11 +257,20 @@ flash() {   # $1 = image: gate 5, then the upgrade itself, settings kept. Return
 	echo "$(awk '{print int($1)}' /proc/uptime)" > "$UPD_RUNNING"   # tc-state: rapid LED, "update running"
 	sysupgrade -v "$1" </dev/null >>"$LOG" 2>&1
 	RC=$?
-	# 0 = procd has it: every process here is about to be torn down, and the backup archive already
-	# holds the pending marker. Nothing may "clean up" now — that is what tells the next boot to judge.
-	[ "$RC" -ne 0 ] || exit 0
-	RC=nostart
-	return 1
+	# procd has it when `sysupgrade -v` does not come back — and ALSO when it comes back non-zero:
+	# procd stops every service first, ubusd included, so the ubus call inside sysupgrade dies of a
+	# lost connection while the flash IS under way. Read as "did not start" on the bench
+	# (2026-12-18), that cleared the pending marker and deleted the image stage 2 was about to
+	# write: three reboots, nothing flashed. Who init is tells the two apart.
+	if [ "$RC" -ne 0 ]; then
+		i=0
+		while [ "$i" -lt 10 ] && [ "$(cat "$INIT_COMM" 2>/dev/null)" != upgraded ]; do sleep 1; i=$((i + 1)); done
+		[ "$(cat "$INIT_COMM" 2>/dev/null)" = upgraded ] || { RC=nostart; return 1; }
+	fi
+	# Every process here is about to be torn down, and the backup archive already holds the pending
+	# marker. Nothing may "clean up" now — that is what tells the next boot to judge.
+	log "the flash is in procd's hands"
+	exit 0
 }
 mark_pending() {   # $1 = target build, $2 = rollback true|false — on flash BEFORE the flash
 	st_set ".pending = {target: $1, from: $(my_build), started: $(now), boots: 0, rollback: $2}
