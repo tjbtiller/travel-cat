@@ -1,0 +1,17 @@
+#!/bin/sh /etc/rc.common
+# tc-media — Travel Cat Library service-lifecycle owner (docs/EXTRAS-STORAGE-MUSIC.md §3.4).
+# START=99: after tc-state (97); services come up only when /srv/media is mounted.
+START=99
+STOP=10
+
+start() {
+	( /usr/bin/tc-media sync ) >/dev/null 2>&1 &
+}
+
+stop() {
+	[ -x /usr/bin/tc-media ] && /usr/bin/tc-media stop >/dev/null 2>&1
+}
+
+reload() {
+	( /usr/bin/tc-media sync ) >/dev/null 2>&1 &
+}

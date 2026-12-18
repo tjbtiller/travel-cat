@@ -26,7 +26,10 @@ PROFILE=cudy_tr1200-v1
 # needs a kernel module on the stick; tailscale/adguardhome stay on extroot (too big for
 # the 15.5 MiB firmware partition). files/etc/config/fstab bakes option (a): a label
 # fallback so the first boot after a keep-config sysupgrade mounts the labelled stick.
-PACKAGES="travelmate https-dns-proxy jq curl uhttpd uhttpd-mod-ubus luci luci-app-travelmate luci-app-https-dns-proxy wireguard-tools kmod-wireguard block-mount e2fsprogs kmod-usb-storage kmod-usb-storage-uas kmod-fs-ext4 kmod-tun sfdisk"
+# Library MVP (docs/EXTRAS-STORAGE-MUSIC.md): SMB (ksmbd+wsdd2), WebDAV/Range HTTP
+# (lighttpd + webdav_min), DLNA (minidlna + libffmpeg-mini pinned so the virtual
+# libffmpeg cannot pull libffmpeg-full). All baked into ROM, started only by tc-media.
+PACKAGES="travelmate https-dns-proxy jq curl uhttpd uhttpd-mod-ubus luci luci-app-travelmate luci-app-https-dns-proxy wireguard-tools kmod-wireguard block-mount e2fsprogs kmod-usb-storage kmod-usb-storage-uas kmod-fs-ext4 kmod-tun sfdisk ksmbd-server kmod-fs-ksmbd wsdd2 lighttpd lighttpd-mod-webdav_min minidlna libffmpeg-mini-any"
 
 BASE="https://downloads.openwrt.org/releases/$OPENWRT/targets/$TARGET"
 IB_FILE="openwrt-imagebuilder-$OPENWRT-ramips-mt76x8.Linux-x86_64.tar.zst"
@@ -52,7 +55,7 @@ ensure_imagebuilder() {
 stage_overlay() {
   local dir=$1 unit=$2
   rm -rf "$dir"
-  mkdir -p "$dir/www/travelcat"
+  mkdir -p "$dir/www/travelcat" "$dir/srv/media"
   cp -a files/. "$dir/"
   cp -a web/. "$dir/www/travelcat/"          # PWA is served from /www/travelcat (DESIGN §7)
   # OTA (docs/OTA.md): the release key's public half and this build's stamp are the image's own

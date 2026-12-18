@@ -19,4 +19,20 @@ set_schema() {   # uci writes committed files 0600; nothing in this one is a sec
 # the OTA options are read as their defaults when absent, so there is nothing to write.
 [ "$(schema)" -ge 1 ] || set_schema 1
 
+# schema 2 — Library (docs/EXTRAS-STORAGE-MUSIC.md): assert the baked travelcat-media ->
+# /srv/media fstab mount survives a kept old fstab and keep the DLNA default on.
+# Options absent are read as defaults, so this step is idempotent.
+if [ "$(schema)" -lt 2 ]; then
+	if [ -f /etc/config/fstab ] && ! uci -q show fstab 2>/dev/null | grep -q "/srv/media"; then
+		uci -q set fstab.media=mount
+		uci -q set fstab.media.label='travelcat-media'
+		uci -q set fstab.media.target='/srv/media'
+		uci -q set fstab.media.options='noatime'
+		uci -q set fstab.media.enabled='1'
+		uci -q commit fstab
+	fi
+	uci -q get travelcat.config.library_dlna >/dev/null 2>&1 || uci -q set travelcat.config.library_dlna='1'
+	set_schema 2
+fi
+
 exit 0

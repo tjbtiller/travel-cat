@@ -185,7 +185,7 @@ else
 fi
 ck "60-travelcat-identity consumed" "$([ -e /etc/uci-defaults/60-travelcat-identity ] && echo present || echo removed)" removed
 ck "70-travelcat-migrate consumed" "$([ -e /etc/uci-defaults/70-travelcat-migrate ] && echo present || echo removed)" removed
-ck "travelcat schema stamp" "$(uci -q get travelcat.config.schema)" 1
+ck "travelcat schema stamp" "$(uci -q get travelcat.config.schema)" 2
 ck "61-travelcat-net consumed" "$([ -e /etc/uci-defaults/61-travelcat-net ] && echo present || echo removed)" removed
 ck "firewall software flow offload on, hw off" "$(uci -q get firewall.@defaults[0].flow_offloading)/$(uci -q get firewall.@defaults[0].flow_offloading_hw)" "1/0"
 ck "hardened forwardings (kill-switch toggles)" "$(uci -q get firewall.lan_wan.enabled)/$(uci -q get firewall.lan_vpn.enabled)" "1/0"
@@ -200,8 +200,12 @@ ck "extroot tools baked (block, e2fsprogs, sfdisk)" "$([ -x /sbin/block ] && ech
 ck "extroot kmods baked (usb-storage, uas, ext4, tun)" "$(ls /lib/modules/*/usb-storage.ko /lib/modules/*/uas.ko /lib/modules/*/ext4.ko /lib/modules/*/tun.ko 2>/dev/null | wc -l | tr -d ' ')" 4
 ck "preinit module lists cover usb-storage + ext4" "$([ -e /etc/modules-boot.d/usb-storage ] && [ -e /etc/modules-boot.d/30-fs-ext4 ] && echo yes || echo no)" yes
 ck "fstab baked option (a): anon_mount 0, delay_root 5, label fallback" "$(uci -q get fstab.global.anon_mount)/$(uci -q get fstab.global.delay_root)/$(uci -q get fstab.extroot.label)/$(uci -q get fstab.extroot.target)/$(uci -q get fstab.extroot.enabled)" "0/5/travelcat-extroot//overlay/1"
+ck "fstab baked media label mount: travelcat-media -> /srv/media noatime enabled" "$(uci -q get fstab.media.label)/$(uci -q get fstab.media.target)/$(uci -q get fstab.media.options)/$(uci -q get fstab.media.enabled)" "travelcat-media//srv/media/noatime/1"
+ck "library services baked in ROM (ksmbd/lighttpd/minidlna/wsdd2)" "$([ -f /etc/init.d/ksmbd ] && [ -f /etc/init.d/lighttpd ] && [ -f /etc/init.d/minidlna ] && [ -f /etc/init.d/wsdd2 ] && [ -f /etc/init.d/tc-media ] && echo yes || echo no)" yes
+ck "library service boot links removed (started only by tc-media)" "$(ls /etc/rc.d/S??ksmbd /etc/rc.d/S??lighttpd /etc/rc.d/S??minidlna /etc/rc.d/S??wsdd2 2>/dev/null | wc -l | tr -d ' ')" 0
+ck "library defaults: no stick => no library action / no writes" "$(uci -q get travelcat.config.library_enabled)/$( [ -e /srv/media/.travelcat ] && echo dirty || echo clean)" "/clean"
 ck "baked /etc/config/fstab entry does not mark storage configured on a stickless boot" "$(uci -q get travelcat.config.storage_enabled)" ""
-ck "sysupgrade keep list: the cat's own state only, never the image's files" "$(grep -v '^#' /lib/upgrade/keep.d/travelcat 2>/dev/null | tr '\n' ' ')" "/etc/config/travelcat /etc/travelcat/ota-state.json "
+ck "sysupgrade keep list: the cat's own state only, never the image's files" "$(grep -v '^#' /lib/upgrade/keep.d/travelcat 2>/dev/null | tr '\n' ' ')" "/etc/config/travelcat /etc/travelcat/ota-state.json /etc/travelcat/library.auth "
 
 echo "[5/5] tc-api as CGI"
 state() { REQUEST_METHOD=GET QUERY_STRING=op=state /www/cgi-bin/tc-api 2>/dev/null | tail -n 1; }

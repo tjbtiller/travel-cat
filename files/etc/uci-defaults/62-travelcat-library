@@ -1,0 +1,9 @@
+#!/bin/sh
+# 62-travelcat-library — library services (ksmbd/wsdd2/lighttpd/minidlna) are baked into
+# the ROM but must start ONLY through tc-media when /srv/media is mounted. Drop the
+# package boot links so procd never starts them with stock defaults (port 80, tmpfs DB);
+# tc-media starts/stops them with the library mount state (docs/EXTRAS-STORAGE-MUSIC.md §3.4).
+for s in ksmbd wsdd2 lighttpd minidlna; do
+	rm -f /etc/rc.d/S??"$s" /etc/rc.d/K??"$s"
+done
+exit 0

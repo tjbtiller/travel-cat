@@ -18,6 +18,8 @@ config travelcat 'config'
 	option ota_url 'https://github.com/tjbtiller/travel-cat/releases/download'
 	# configuration schema stamp, moved one up by /etc/uci-defaults/70-travelcat-migrate
 	option schema '1'
+	# Library (docs/EXTRAS-STORAGE-MUSIC.md): DLNA on by default; password hash is written at setup
+	option library_dlna '1'
 	# home uplink can be seeded at bench time (BUILD-PLAN §3) as:
 	# config uplink 'home'
 	# 	option ssid ''       # filled on the bench, kept across re-arm
