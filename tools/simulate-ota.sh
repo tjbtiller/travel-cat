@@ -28,8 +28,10 @@ sim_prologue "$@"
 . tools/ota-lib.sh
 B=$PWD/build/sim-ota
 IMG=${TRAVELCAT_SIM_IMAGE:-$PWD/images/travelcat-$OWRT-unit-A-sysupgrade.bin}
+HANDOFF=3   # TC_OTA_HANDOFF_WAIT: the seconds a non-zero `sysupgrade -v` may still turn into an upgrade
 RUNENV=(--setenv PATH /tc-sim/shims:/usr/sbin:/usr/bin:/sbin:/bin --setenv LC_ALL C --setenv TC_OTA_JITTER 0
-        --setenv TC_OTA_POLL 1 --setenv TC_OTA_HEALTH_WAIT 4 --setenv TC_OTA_HOUR_NOW 03)
+        --setenv TC_OTA_POLL 1 --setenv TC_OTA_HEALTH_WAIT 4 --setenv TC_OTA_HOUR_NOW 03
+        --setenv TC_OTA_HANDOFF_WAIT "$HANDOFF" --setenv TC_OTA_INIT_COMM /tc-sim/mock/init-comm)
 PASS=0; FAIL=0; OUT=; RC=; PORT=; CHAN_PID=; EXTRA=()
 
 ck() {   # ck <label> <got> <want>
@@ -71,21 +73,40 @@ stage() {
   echo "$out" | tail -n 1 | grep -q 'fail=0$' || { echo "first boot failed — fix that first" >&2; exit 1; }
   shim sysupgrade '#!/bin/sh
 # Records what tc-ota asked for. `-T` is the validator: fails when mock/sysupgrade-test says fail,
-# lingers while mock/sysupgrade-slow exists (for the lock). The real call: fails to start when
-# mock/sysupgrade-start says fail, otherwise 0 = procd took it (the box "reboots").
+# lingers while mock/sysupgrade-slow exists (for the lock). What the real call answers is what procd
+# made of the hand-off, as mock/sysupgrade-start says. fail = sysupgrade gave up before the hand-off
+# (a check of its own, the settings backup); refused = procd answered with an error and the box goes
+# on; taken-error = procd took it: it stops ubusd first, so the call dies "Connection failed", and
+# pid 1 is upgraded (mock/init-comm) — at once, or on the updater'"'"'s next second while
+# mock/sysupgrade-taken-late exists; lost = the call died and nothing started. Nothing = 0, procd took it.
 M=/tc-sim/mock
 echo "sysupgrade $*" >> "$M/log"
 case " $* " in
 *" -T "*) [ -f "$M/sysupgrade-slow" ] && sleep 8; [ "$(cat "$M/sysupgrade-test" 2>/dev/null)" != fail ] ;;
-*)       [ "$(cat "$M/sysupgrade-start" 2>/dev/null)" != fail ] ;;
+*) case "$(cat "$M/sysupgrade-start" 2>/dev/null)" in
+   fail) exit 1 ;;
+   refused)
+   	echo "Sat Oct 17 22:18:05 2026 upgrade: Commencing upgrade. Closing all shell sessions."
+   	echo "{ \"error\": \"Firmware image is invalid\" }"; echo "Command failed: Not supported"; exit 1 ;;
+   taken-error|lost)
+   	echo "Sat Oct 17 22:18:05 2026 upgrade: Commencing upgrade. Closing all shell sessions."
+   	echo "Command failed: Connection failed"
+   	: > "$M/ubus-dead"
+   	[ "$(cat "$M/sysupgrade-start")" = taken-error ] && [ ! -f "$M/sysupgrade-taken-late" ] && echo upgraded > "$M/init-comm"
+   	exit 1 ;;
+   esac ;;
 esac'
   shim logger '#!/bin/sh
 echo "log: $*" >> /tc-sim/mock/log'
   shim ubus '#!/bin/sh
-# netifd: what network.wireless status answers (mock/ubus/wireless.json)
+# netifd: what network.wireless status answers (mock/ubus/wireless.json). procd: `system board`
+# answers as long as ubusd lives — not once procd has stopped it for an upgrade (mock/ubus-dead).
 M=/tc-sim/mock
 while [ $# -gt 0 ]; do case $1 in -t) shift 2 ;; -*) shift ;; *) break ;; esac; done
-[ "$1 $2" = "call network.wireless" ] && exec cat "$M/ubus/wireless.json" 2>/dev/null
+case "$1 $2" in
+"call network.wireless") exec cat "$M/ubus/wireless.json" 2>/dev/null ;;
+"call system board") [ -e "$M/ubus-dead" ] && exit 4; echo "{}"; exit 0 ;;   # procd answers until it stops ubusd
+esac
 exit 4'
   shim nslookup '#!/bin/sh
 [ "$(cat /tc-sim/mock/dns 2>/dev/null)" = fail ] && exit 1
@@ -137,6 +158,7 @@ fresh() {   # a configured cat, as it stands after the walkthrough: fresh tmpfs,
   rm -rf "$B/root" "$B/tmp" "$B/mock"; cp -a "$B/pristine" "$B/root"
   mkdir -p "$B/tmp/run/travelcat/cmd" "$B/mock/ubus"
   : > "$B/mock/log"; ap_up
+  echo procd > "$B/mock/init-comm"             # who pid 1 is, until procd hands the box to the flash
   touch "$B/tmp/run/travelcat/ntp.synced"      # ntpd fired the hotplug chain
   echo '{"state":"ONLINE"}' > "$B/tmp/run/travelcat/state.json"
   rm -rf "$B/tmp/travelcat-ota"
@@ -144,6 +166,7 @@ fresh() {   # a configured cat, as it stands after the walkthrough: fresh tmpfs,
 reboot() {   # a reboot: tmpfs is gone, the flash (root) is not. $1 = the build that came up.
   rm -rf "$B/tmp"; mkdir -p "$B/tmp/run/travelcat/cmd"   # the engine is up again by the time postboot looks
   echo '{"state":"ONLINE"}' > "$B/tmp/run/travelcat/state.json"
+  echo procd > "$B/mock/init-comm"; rm -f "$B/mock/ubus-dead"   # pid 1 is procd again, ubusd with it
   if [ -n "${1:-}" ]; then
     jq ".build_id = $1" "$B/root/etc/travelcat/version.json" > "$B/v.json"; mv -f "$B/v.json" "$B/root/etc/travelcat/version.json"
   fi
@@ -295,9 +318,10 @@ scenario_install() {   # gates 4 and 5, then the flash itself
 
   fresh; device_url "$base"; rel=$(release $(( new + 4 ))); point "$rel" stable; echo fail > "$B/mock/sysupgrade-start"
   ota install
-  ck "an upgrade procd does not take: no marker survives it" "$(fstate .pending)" null
+  ck "sysupgrade giving up before the hand-off is a refusal: no marker survives it" "$(fstate .pending)" null
   ck "…outcome and sentence" "$(status '.outcome, .problem' | tr '\n' ' ')" "failed The update could not start. Nothing was changed."
   ck "…the flag is down again" "$([ -e "$B/tmp/run/travelcat/update.running" ] && echo yes || echo no)" no
+  ck "…said at once: no second spent waiting for an upgrade that is not coming" "$(grep -c '^sleep ' "$B/mock/log")" 0
 
   fresh; device_url "$base"; rel=$(release $(( new + 5 ))); point "$rel" stable
   printf 'MemAvailable: 1000 kB\n' > "$B/mock/meminfo"
@@ -314,6 +338,58 @@ scenario_install() {   # gates 4 and 5, then the flash itself
   fresh; device_url "$base"; rm "$B/root/etc/travelcat/unit.json"; point "$rel" stable
   ota install
   ck "a cat without identity does not update itself" "$(status '.supported, .outcome' | tr '\n' ' ')$(sysupgrade_calls)" "false failed"
+}
+
+tick_shim() {   # the box's sleep, recorded — and, once, the second in which procd gives pid 1 to /sbin/upgraded
+  cat > "$B/root/tc-sim/shims/sleep" <<'EOF'
+#!/bin/sh
+echo "sleep $1" >> /tc-sim/mock/log
+if [ -f /tc-sim/mock/sysupgrade-taken-late ]; then rm -f /tc-sim/mock/sysupgrade-taken-late; echo upgraded > /tc-sim/mock/init-comm; fi
+EOF
+  chmod 755 "$B/root/tc-sim/shims/sleep"
+}
+scenario_handoff() {   # `sysupgrade -v` answering non-zero is not a refusal: the box says which it was (docs/OTA.md §9)
+  local base rel new=$(( $(my_build) + 100 )) sha
+  fresh; base=$BASE; device_url "$base"; rel=$(release "$new"); point "$rel" stable
+  sha=$(sha256sum "$(ls "$rel"/travelcat-*.bin)" | cut -d' ' -f1)
+  echo taken-error > "$B/mock/sysupgrade-start"; ota install
+  ck "procd took it, and the call died of that: validate, then flash" "$(sysupgrade_calls)" "-T /tmp/travelcat-ota/image.bin;-v /tmp/travelcat-ota/image.bin;"
+  ck "…what the updater's log holds: the hand-off, then the lost call" "$(grep -o -E 'Commencing upgrade\.|Connection failed' "$B/tmp/run/travelcat/ota.log" | sort -u | tr '\n' ' ')" "Commencing upgrade. Connection failed"
+  ck "…not read as a refusal: pid 1 says procd has it" "$(grep -E 'install refused|in procd' "$B/mock/log" | tr '\n' ';')" "log: -t tc-ota the flash is in procd's hands;"
+  ck "…the image is where stage2 reads it, byte for byte" "$([ -e "$B/tmp/travelcat-ota/image.bin" ] && sha256sum "$B/tmp/travelcat-ota/image.bin" | cut -d' ' -f1)" "$sha"
+  ck "…the marker is in flight, on flash, nothing written over it" "$(fstate '(.pending | [.target, .from, .boots] | join(" ")), .outcome, .problem' | tr '\n' ' ')" "$new $(my_build) 0 null null"
+  ck "…the status says installing, the engine's flag is up" "$(status .busy)$([ -e "$B/tmp/run/travelcat/update.running" ] && echo ' flag')" "installing flag"
+  ck "…and the updater left the stage alone: rc" "$RC" 0
+  reboot "$new"; ota postboot
+  ck "after the reboot the new image is judged and confirmed — the old sentence was never written" "$(fstate '.pending, .outcome' | tr '\n' ' ')" "null updated"
+
+  fresh; device_url "$base"; point "$rel" stable
+  echo taken-error > "$B/mock/sysupgrade-start"; touch "$B/mock/sysupgrade-taken-late"; tick_shim
+  ota install
+  ck "procd stops the services before it execs: the updater asks the box once more a second later" "$(grep -c '^sleep 1$' "$B/mock/log")" 1
+  ck "…then takes it as taken: the marker and the image both stay" "$(fstate '.pending.target, .outcome' | tr '\n' ' ')$([ -e "$B/tmp/travelcat-ota/image.bin" ] && echo image || echo noimage)" "$new null image"
+  ck "…and says so, not refused" "$(grep -E 'install refused|in procd' "$B/mock/log" | tr '\n' ';')" "log: -t tc-ota the flash is in procd's hands;"
+
+  fresh; device_url "$base"; point "$rel" stable; echo refused > "$B/mock/sysupgrade-start"; ota install
+  ck "procd answering the hand-off with a real error: a refusal, outcome and sentence at once" "$(status '.outcome, .problem' | tr '\n' ' ')" "failed The update could not start. Nothing was changed."
+  ck "…no second spent waiting for a reboot that is not coming" "$(grep -c '^sleep ' "$B/mock/log")" 0
+  ck "…nothing in flight, no flag, no image" "$(fstate .pending)$([ -e "$B/tmp/run/travelcat/update.running" ] && echo flag)$([ -e "$B/tmp/travelcat-ota/image.bin" ] && echo image)" null
+
+  fresh; device_url "$base"; point "$rel" stable; echo lost > "$B/mock/sysupgrade-start"; tick_shim; ota install
+  ck "the call died, ubusd with it, and nothing starts: a refusal once the grace window is up" "$(status '.outcome, .problem' | tr '\n' ' ')" "failed The update could not start. Nothing was changed."
+  ck "…it gave the box the grace window first ($HANDOFF seconds, a look each)" "$(grep -c '^sleep 1$' "$B/mock/log")" "$HANDOFF"
+  ck "…so no marker is left to hold the nightly pass up" "$(fstate .pending)$(logged 'still settling' && echo ' held')" null
+  rm -f "$B/mock/sysupgrade-start" "$B/mock/ubus-dead"; : > "$B/mock/log"; ota run
+  ck "…and the next nightly pass tries again: no skip, all the way to the flash" "$(grep -c 'skip:' "$B/mock/log")$(grep -c -- '^sysupgrade -v' "$B/mock/log")" "01"
+
+  release 0 >/dev/null; point "$B/channel/v$(my_build)" stable   # the previous release is on the channel
+  inflight "$new" "$new" "$(my_build)"; echo down > "$B/mock/app"; echo taken-error > "$B/mock/sysupgrade-start"
+  ota postboot
+  ck "a rollback whose hand-off procd takes is in flight, not given up" "$(fstate '(.pending | [.target, .rollback] | join(" ")), .outcome' | tr '\n' ' ')" "$(my_build) true null"
+  ck "…with the image it goes back to still in place" "$([ -e "$B/tmp/travelcat-ota/image.bin" ] && echo yes || echo no)" yes
+  inflight "$new" "$new" "$(my_build)"; echo down > "$B/mock/app"; echo refused > "$B/mock/sysupgrade-start"
+  ota postboot
+  ck "a rollback procd refuses is given up, as before" "$(fstate '.pending, .outcome' | tr '\n' ' ')$(status .problem)" "null failed The update did not finish. This cat needs an admin."
 }
 
 scenario_lock() {   # one updater at a time: cron, the engine's actions and postboot share one lock
@@ -582,7 +658,7 @@ scenario_api() {   # the PWA's path: tc-api → the action spool → tc-state �
 
 # ---- the bench -----------------------------------------------------------------------------------------------
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi   # sourced for a bench: helpers only
-SCENARIOS=(cron lock check install gates postboot health keep api)
+SCENARIOS=(cron lock check install handoff gates postboot health keep api)
 if [[ ${1:-} == list ]]; then printf '%s\n' "${SCENARIOS[@]}"; exit 0; fi
 stage
 BASE=$(channel)

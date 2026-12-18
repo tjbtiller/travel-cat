@@ -18,6 +18,10 @@
 # does not — or it keeps rebooting — the updater fetches the PREVIOUS release's signed manifest
 # from the channel and goes back, and the bad build is never offered to this cat again.
 #
+# The exit status of that `sysupgrade` is not its verdict: procd never answers a hand-off it takes
+# (it stops every service — ubusd first, which is what kills the call — and becomes /sbin/upgraded),
+# so the updater asks the box what became of it (handoff, docs/OTA.md §9).
+#
 # Usage: tc-ota run        the nightly pass (cron): gates, check, install when there is one
 #        tc-ota check      ask the channel now; never installs
 #        tc-ota install    install what the channel offers now, through the same five gates
@@ -53,6 +57,7 @@ FSTATE=$ROM/ota-state.json
 WORK=/tmp/travelcat-ota
 IMG=$WORK/image.bin
 MEMINFO=${TC_OTA_MEMINFO:-/proc/meminfo}
+INIT_COMM=${TC_OTA_INIT_COMM:-/proc/1/comm}   # "upgraded" once procd has handed the box over to the flash
 
 DEFAULT_URL='https://github.com/tjbtiller/travel-cat/releases/download'
 HOUR=${TC_OTA_HOUR:-$(uci -q get travelcat.config.ota_hour 2>/dev/null)}
@@ -60,6 +65,7 @@ HOUR=${HOUR:-3}                    # quiet hour, local time
 JITTER=${TC_OTA_JITTER:-540}       # random extra seconds inside that hour
 HEALTH_WAIT=${TC_OTA_HEALTH_WAIT:-900}
 POLL=${TC_OTA_POLL:-30}
+HANDOFF_WAIT=${TC_OTA_HANDOFF_WAIT:-60}   # how long sysupgrade's non-zero exit may still turn into an upgrade
 UI_IDLE=${TC_OTA_UI_IDLE:-900}     # the app was used in the last 15 min: leave the cat alone
 LOG_MAX=64                         # KiB of log kept in tmpfs
 FDEFAULT='{"schema":1,"pending":null,"blocked":[],"seen":null,"last_check":null,"last_applied":null,"last_applied_version":null,"outcome":null,"problem":null}'
@@ -259,8 +265,23 @@ flash() {   # $1 = image: gate 5, then the upgrade itself, settings kept. Return
 	# 0 = procd has it: every process here is about to be torn down, and the backup archive already
 	# holds the pending marker. Nothing may "clean up" now — that is what tells the next boot to judge.
 	[ "$RC" -ne 0 ] || exit 0
+	# Non-zero is not a refusal: a hand-off procd TAKES kills this call too (handoff). Taken means the
+	# same as 0 — stage2 reads the image for some seconds yet, and this process goes down with the box.
+	if handoff; then log "the flash is in procd's hands"; exit 0; fi
 	RC=nostart
 	return 1
+}
+handoff() {   # sysupgrade exited non-zero. 0 = procd took the upgrade after all; 1 = nothing is under way.
+	# The box tells the two apart, not the exit code. A hand-off procd takes is never answered: it stops
+	# every service (ubusd first — the call dies "Connection failed" right there), then execs
+	# /sbin/upgraded as pid 1. A hand-off procd refuses is answered and procd carries on as before.
+	local waited=0
+	while :; do
+		[ "$(cat "$INIT_COMM" 2>/dev/null)" != upgraded ] || return 0   # pid 1 is the flash: taken
+		ubus -t 2 call system board >/dev/null 2>&1 && return 1          # procd is at ubus as usual: refused
+		[ "$waited" -lt "$HANDOFF_WAIT" ] || return 1                    # neither, for a whole minute: nothing started
+		sleep 1; waited=$((waited + 1))                                  # procd stops the services before it execs
+	done
 }
 mark_pending() {   # $1 = target build, $2 = rollback true|false — on flash BEFORE the flash
 	st_set ".pending = {target: $1, from: $(my_build), started: $(now), boots: 0, rollback: $2}
@@ -342,8 +363,9 @@ cmd_postboot() {   # an update was in flight when the cat last went down: judge 
 		done
 		if [ "$ok" -ge 2 ]; then settled; else rollback "unhealthy after ${HEALTH_WAIT}s: $HEALTH"; fi
 	elif [ "$mine" = "$(pget .from)" ]; then
-		# still the old image: the upgrade never started. Once may be a power cut before the write.
-		[ "$boots" -lt 2 ] || { st_set '.pending = null | .outcome = "failed" | .problem = $p' --arg p "$(problem_for unfinished)"; log "the update never started"; }
+		# still the old image: the upgrade was not written — a power cut before the write, or a flash that
+		# failed after procd took the hand-off. Once may well be the former: wait one more boot.
+		[ "$boots" -lt 2 ] || { st_set '.pending = null | .outcome = "failed" | .problem = $p' --arg p "$(problem_for unfinished)"; log "still the old image after $boots boots: the update did not finish"; }
 	else
 		st_set '.pending = null'   # something else was flashed by hand: nothing of ours to settle
 	fi
