@@ -6,11 +6,12 @@ after the engine landed on main; **rebuilt 2026-12-18 for the open-Wi-Fi default
 `encryption=none`, no key, `ieee80211w=0`; no PSK generated or shipped; QR
 `WIFI:T:nopass;S:<ssid>;;` — DESIGN §1), then through the same-day UX, iOS-overlay, onboarding/uplink
 reliability, net-protect/net-contract, OTA and Wi-Fi-password/admin-gate passes. **Final 2026-12-18
-combined build (`feat/extroot-engine` @ `126d24b` + `fix/ota-health` @ `762bde0`: design doc `2bd0151`,
-engine `55b24ba`, build+sim `06709fd`, UI merge `c42c274` of `feat/extroot-ui` @ `81b8817`, contract
-fixes `126d24b`, OTA AP-health/harness `4c639ef`; `VERSION 1.0.0`, build_id `202612181954` at merge
-time, refreshed below after the combined build) merges everything:** net-protect hardening + Hagezi
-DNS blocklist/saved-network trust
+final gift candidate build (`feat/extroot-engine` @ `2fbc667` = `126d24b` + merge of `fix/ota-health`
+@ `762bde0`: design doc `2bd0151`, engine `55b24ba`, build+sim `06709fd`, UI merge `c42c274` of
+`feat/extroot-ui` @ `81b8817`, contract fixes `126d24b`, OTA AP-health/harness `4c639ef`;
+`VERSION 1.0.0`, build_id `202612182019`, image stamp commit `2fbc667`; this manifest's own refresh
+is committed one commit after the stamp, so images do not embed the manifest commit) merges
+everything:** net-protect hardening + Hagezi DNS blocklist/saved-network trust
 + Mullvad/WireGuard VPN, net-contract status/timeout/import request-id fields, Protection/VPN/trust
 PWA screens, AP Wi-Fi password set/clear with the physical admin gate, the autonomous signed OTA
 updater with channel URL `tjbtiller/travel-cat`, and USB extroot + Tailscale: baked extroot
@@ -35,18 +36,18 @@ manifest labels stay generic. Sim proofs on this build: firstboot **237 pass**, 
 
 | File | Bytes | sha256 | What it is |
 |---|---|---|---|
-| `travelcat-25.12.6-unit-A-sysupgrade.bin` | 8978707 | `61cde043bcb14f0596088d990833897f415c9db4bbe96c3c0b16775955aa82ad` | **Unit A** — configured per-unit identity in ROM (untracked `identities/unit-A`), open AP, OTA key + version stamp, extroot/Tailscale engine + PWA, re-arms after any reset |
-| `travelcat-25.12.6-unit-B-sysupgrade.bin` | 8978707 | `df9d7dc7686513cb71cea057c728621f8fdc76fbdece3185c93ca55d6356fe04` | **Unit B** — configured per-unit identity in ROM (`identities/unit-B`), same |
-| `travelcat-25.12.6-unit-generic-sysupgrade.bin` | 8978707 | `97049ffa042a37e159d146e1c93a2a0081e0674c96b71bc6d026a6a33a810923` | No identity (stock behaviour). Fallback only (still carries OTA key + version stamp + stock net config) |
+| `travelcat-25.12.6-unit-A-sysupgrade.bin` | 8978707 | `d703df0d10b22b3305ebbc3e852065223fcbba94b4019cf2e3c58cd6c6d444c3` | **Unit A** — configured per-unit identity in ROM (untracked `identities/unit-A`), open AP, OTA key + version stamp, extroot/Tailscale engine + PWA + OTA AP-health fix, re-arms after any reset |
+| `travelcat-25.12.6-unit-B-sysupgrade.bin` | 8978707 | `26042ac88443826825af155b0fbfa9b9b0cfd3372187b111d019f8e79382cc05` | **Unit B** — configured per-unit identity in ROM (`identities/unit-B`), same |
+| `travelcat-25.12.6-unit-generic-sysupgrade.bin` | 8978707 | `12cd3986d03c5ffd78612602fc16c55adf6698369e6eebb27834513d64a49292` | No identity (stock behaviour). Fallback only (still carries OTA key + version stamp + stock net config) |
 | `travelcat-identity-A.tar.gz` | 281 | `334338b43adb54673299dd83312908cb16a9b60d37c778532311f3bd246e7aa4` | Identity for `sysupgrade -f` onto the generic image (no PSK, no root_password) |
 | `travelcat-identity-B.tar.gz` | 278 | `3d1079003cc1da1fb558d9d7dfa65db64488aa7bd1cdcba2d52d67d3bb34208c` | same |
 | `travelcat-25.12.6-unit-{A,B,generic}-sysupgrade.manifest` | 6032 | `8e45b85fc965ede4eaa3f3faf57f456d66561d9441c48306898ba1d361a6d266` | Full package list, 192 packages, identical for all three |
 | `SHA256SUMS` | 851 | | machine-checkable copy of the above |
 
 Baked OTA stamp and key (unit A; B identical, generic carries the same key + stamp but no identity):
-`/etc/travelcat/version.json` = `{"product":"travel-cat","version":"1.0.0","build_id":202612181954,
-"commit":"126d24b","openwrt":"25.12.6","target":"ramips/mt76x8","profile":"cudy_tr1200-v1",
-"date":"2026-12-18T19:54:48Z"}` (221 B); `/etc/travelcat/ota.pubkey` byte-identical to
+`/etc/travelcat/version.json` = `{"product":"travel-cat","version":"1.0.0","build_id":202612182019,
+"commit":"2fbc667","openwrt":"25.12.6","target":"ramips/mt76x8","profile":"cudy_tr1200-v1",
+"date":"2026-12-18T20:19:31Z"}` (221 B); `/etc/travelcat/ota.pubkey` byte-identical to
 `keys/ota.pubkey` (sha256 `777c144c35e119f95d23ad6e06c80dde848d94fb67fc80bc198291a568332eaa`,
 fingerprint `80c43204c820806d`); `/etc/config/travelcat` `ota_url` =
 `https://github.com/tjbtiller/travel-cat/releases/download` (matches `tc-ota` `DEFAULT_URL`).
@@ -66,7 +67,7 @@ There is **no factory image** for this device: the ImageBuilder emits only `squa
 (`make info`: profile `cudy_tr1200-v1`, SupportedDevices `cudy,tr1200-v1 R46`). Stock firmware accepts only
 Cudy-signed files, hence Cudy's own intermediate image for hop 1.
 
-Image layout (all three): kernel 2,124,003 bytes, squashfs 6,808,108 bytes at byte 2,124,003, padding to
+Image layout (all three): kernel 2,124,003 bytes, squashfs 6,808,144 bytes at byte 2,124,003, padding to
 0x890000, then the JSON metadata (`"version":"25.12.6"`, `"revision":"r33311-981c978eff"`,
 `"board":"cudy_tr1200-v1"`). 8.56 MiB (8,978,707 B) of a 15.5 MiB firmware partition — about 6.9 MiB left for settings and packages.
 
@@ -260,16 +261,18 @@ Also proven by the same run:
   pass). `simulate-ota.sh` adds the `handoff` scenario and the real-netifd AP-health cases (**150
   pass, 0 fail**); bench E2E harness self-test `tools/e2e/selftest-abort.sh` **50/0**. An image built
   before this needs a cable flash of this build before OTA can update itself (docs/OTA.md §6/§9).
-- **OTA AP health + harness fix (`4c639ef`, build_id `202612181937`):** real hardware OTA booted the
-  new build but post-boot health failed on `ok ap` because `network.wireless status` in netifd 25.12.6
-  has no `up` key on interfaces (only the radio is `up`). `tc-ota health` now checks a radio `up` plus
-  an enabled `config.mode == "ap"` interface (not disabled, and interface `up` not false when present),
-  handling the array (real) and keyed-object (older) radio shapes. `simulate-ota.sh` uses the real
-  fixture with radio-down, disabled-AP and no-interface regression cases. E2E harness fixes:
-  pre-install baseline facts compared after the flash, portable `reachable()` (`nc`, HTTP/curl
-  fallback, not `/dev/tcp` alone), reboot confirmed via ssh/uptime, install recognises a flash already
-  landed or under way, and the unreachable message's got/want order is fixed; `health.sh` and
-  `reflash.sh` ported into `tools/e2e/`.
+- **OTA AP health + harness fix (`4c639ef`, merged via `2fbc667`, final build_id `202612182019`):** real
+  hardware OTA booted the new build but post-boot health failed on `ok ap` because `network.wireless
+  status` in netifd 25.12.6 has no `up` key on interfaces (only the radio is `up`). `tc-ota health`
+  now checks a radio `up` plus an enabled `config.mode == "ap"` interface (not disabled, and interface
+  `up` not false when present), handling the array (real) and keyed-object (older) radio shapes.
+  `simulate-ota.sh` uses the real fixture with radio-down, disabled-AP and no-interface regression
+  cases. E2E harness fixes: pre-install baseline facts compared after the flash, portable
+  `reachable()` (`nc`, HTTP/curl fallback, not `/dev/tcp` alone), reboot confirmed via ssh/uptime,
+  install recognises a flash already landed or under way, and the unreachable message's got/want order
+  is fixed; `health.sh` and `reflash.sh` ported into `tools/e2e/`. Combined final build verified:
+  `simulate-ota.sh` **150/0**, `tools/e2e/selftest-abort.sh` **50/0** against the final staged
+  baseline (202612182019) / candidate (202612182020).
 
 ## 6. Findings that changed the design
 
