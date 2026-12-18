@@ -24,11 +24,11 @@ entry point is the card's two QR codes: join wifi, then open `travel.cat`
 
 | File | Bytes | SHA-256 |
 |---|---|---|
-| `travelcat-25.12.6-unit-A-sysupgrade.bin` | 7602451 | `06b37fc32d7c06235cf48ba6d3b6553ad18b857c4d0c1fb6d1f955f0156f0c16` |
-| `travelcat-25.12.6-unit-B-sysupgrade.bin` | 7602451 | `01c1da230c595247313c677533d97d39fa3b1c1eef792eb0840ade09ec48ec65` |
-| `travelcat-25.12.6-unit-generic-sysupgrade.bin` | 7602451 | `f4a2fbb63b7869d8c30c21c6ba69976302a9dbd54f0fd28bee2ff7db8c30f80b` |
-| `travelcat-identity-A.tar.gz` | 304 | `aa9b3baea6ac51e28e63962286c345f1fcc0d47e81b71decb65d0b9882a5b717` |
-| `travelcat-identity-B.tar.gz` | 303 | `cb3bb7f292dcd8c95336c150f0a1cbf4fb7cdd237004cd4b2f92549e647207b1` |
+| `travelcat-25.12.6-unit-A-sysupgrade.bin` | 7864595 | `75d367fd6db75839215012f3ab0b08cebe299c6ff23f108a4879b9054d1ed4a9` |
+| `travelcat-25.12.6-unit-B-sysupgrade.bin` | 7864595 | `d184c264996da9761e193f5c5cc230062c7a249bf5da8f6ffbff2ff41b3e8b9e` |
+| `travelcat-25.12.6-unit-generic-sysupgrade.bin` | 7864595 | `46c54279b4572d57d6f7ed8b2dbe1c5aebd9beddd5fc999d97adea3a127c8f9d` |
+| `travelcat-identity-A.tar.gz` | 281 | `334338b43adb54673299dd83312908cb16a9b60d37c778532311f3bd246e7aa4` |
+| `travelcat-identity-B.tar.gz` | 278 | `3d1079003cc1da1fb558d9d7dfa65db64488aa7bd1cdcba2d52d67d3bb34208c` |
 | `images/upstream/openwrt-25.12.6-ramips-mt76x8-cudy_tr1200-v1-squashfs-sysupgrade.bin` | 6619411 | `781629dff9de1d36e869fdb0b93a1fbe62b22ac5b199e1bed0a59b3301f9eb83` |
 | `images/upstream/openwrt-25.12.6-ramips-mt76x8-cudy_tr1200-v1-initramfs-kernel.bin` | 6526605 | `c4d6ae0707ebde82af9acadaf1619bad3591baa90015dc17f69eafe32bcd0903` |
 | `images/upstream/cudy/TR1200-OpenWRT-Flash.bin` | 6357147 | `cef2a4bfced0cbf87b761ebea706f83ee5251e6fb1b613a4ff0bd4f9d6d95b08` |
@@ -184,16 +184,19 @@ refreshing IMAGE-MANIFEST 1 (FLASH-CHEAT 10).
 Run before the cable if images were rebuilt (no hardware, no root):
 
 ```sh
-tools/simulate-firstboot.sh all   # about 35 s (IMAGE-MANIFEST 1)
-tools/simulate-tcstate.sh         # about 3 min
-node tools/simulate-web.mjs       # PWA onboarding/uplink reliability, ~20 s (headless Chrome)
+tools/simulate-firstboot.sh all   # about 40 s (IMAGE-MANIFEST 1)
+tools/simulate-tcstate.sh         # about 3-5 min
+tools/simulate-ota.sh             # about 4 min (local mock channel)
+node tools/simulate-web.mjs       # PWA onboarding/Protection/VPN, ~50 s (headless Chrome)
 ```
 
-- `simulate-firstboot.sh all`: 173 pass, 0 fail (IMAGE-MANIFEST 5).
-- `simulate-tcstate.sh`: 266 checks, 14 scenarios, 0 fail (IMAGE-MANIFEST 8).
-- `simulate-web.mjs`: 20/20 (setup bounce/lag, join retry, 1.5 s poll, Online within ~2.5 s).
-- First-boot simulator cases (IMAGE-MANIFEST 5): unit-A first boot 43/43; unit-B
-  43/43; generic first boot 34/34 (stays stock); generic plus identity-A tar 43/43;
+- `simulate-firstboot.sh all`: 209 pass, 0 fail (IMAGE-MANIFEST 5).
+- `simulate-tcstate.sh`: 347 checks, 17 scenarios, 0 fail (IMAGE-MANIFEST 8).
+- `simulate-ota.sh`: 123 pass, 0 fail.
+- `simulate-web.mjs`: 82/82 (onboarding bounce/lag, join retry, 1.5 s poll, Online ~2.5 s,
+  Protection/blocklist/trust, VPN sheets and import/failed states, a11y/overflow).
+- First-boot simulator cases (IMAGE-MANIFEST 5): unit-A first boot 52/52; unit-B
+  52/52; generic first boot 43/43 (stays stock); generic plus identity-A tar 52/52;
   unit-A second boot 6/6 (durable uci flag, one engine pass publishes state.json,
   tc-api serves it true; appliers consumed); sysupgrade validator 4/4 (unit-A,
   unit-B, generic, and official control all `valid/forceable = true/true`); its own
@@ -232,7 +235,7 @@ Checklist items (source: FLASH-CHEAT 5):
       IMAGE-MANIFEST 4).
 - [ ] Radios: both APs up; both SSIDs the unit's `Mochi express` / `Biscuit express`;
       `encryption = none` (open AP, owner ruling 2026-12-18); no key option;
-      `ieee80211w = 0` (FLASH-CHEAT 5; headless unit-A 43/43 includes country `US`,
+      `ieee80211w = 0` (FLASH-CHEAT 5; headless unit-A 52/52 includes country `US`,
       IMAGE-MANIFEST 5).
 - [ ] travel.cat PWA served: `/www/travelcat` present; `/travelcat/` loads, `js/app.js`
       and icons 200 (FLASH-CHEAT 5, IMAGE-MANIFEST 5).
@@ -277,7 +280,7 @@ Reboot (`reboot`), reconnect, and re-check. Expected (headless: unit-A second bo
 
 Test as if Tyler were the giftee, exactly as designed (BUILD-PLAN Phase 2; DESIGN 6).
 Every real-device interaction below is [UNVERIFIED-bench]; engine logic is proven
-headless (266 checks, IMAGE-MANIFEST 8). What the image can and cannot do today is
+headless (347 checks, IMAGE-MANIFEST 8). What the image can and cannot do today is
 noted per step.
 
 ** Step 0 - join SSID and open the PWA - DESIGN section 6, FLASH-CHEAT section 6
