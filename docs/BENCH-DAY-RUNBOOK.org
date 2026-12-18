@@ -24,9 +24,9 @@ entry point is the card's two QR codes: join wifi, then open `travel.cat`
 
 | File | Bytes | SHA-256 |
 |---|---|---|
-| `travelcat-25.12.6-unit-A-sysupgrade.bin` | 7602451 | `6a0de610df6be1b92992d7b434c213974daa97df37c6fe2ed78a783c208ea08f` |
-| `travelcat-25.12.6-unit-B-sysupgrade.bin` | 7602451 | `ec7f71f7b9bc7a74dd4c066c4f3bd4975b1d56e8bde1ab14bb8bfa7f98be3309` |
-| `travelcat-25.12.6-unit-generic-sysupgrade.bin` | 7602451 | `b968f39dcf12b96d647b155839b07b2dd24ddc2c899995cade0566bbf5dfa3d7` |
+| `travelcat-25.12.6-unit-A-sysupgrade.bin` | 7602451 | `06b37fc32d7c06235cf48ba6d3b6553ad18b857c4d0c1fb6d1f955f0156f0c16` |
+| `travelcat-25.12.6-unit-B-sysupgrade.bin` | 7602451 | `01c1da230c595247313c677533d97d39fa3b1c1eef792eb0840ade09ec48ec65` |
+| `travelcat-25.12.6-unit-generic-sysupgrade.bin` | 7602451 | `f4a2fbb63b7869d8c30c21c6ba69976302a9dbd54f0fd28bee2ff7db8c30f80b` |
 | `travelcat-identity-A.tar.gz` | 304 | `aa9b3baea6ac51e28e63962286c345f1fcc0d47e81b71decb65d0b9882a5b717` |
 | `travelcat-identity-B.tar.gz` | 303 | `cb3bb7f292dcd8c95336c150f0a1cbf4fb7cdd237004cd4b2f92549e647207b1` |
 | `images/upstream/openwrt-25.12.6-ramips-mt76x8-cudy_tr1200-v1-squashfs-sysupgrade.bin` | 6619411 | `781629dff9de1d36e869fdb0b93a1fbe62b22ac5b199e1bed0a59b3301f9eb83` |
@@ -185,19 +185,21 @@ Run before the cable if images were rebuilt (no hardware, no root):
 
 ```sh
 tools/simulate-firstboot.sh all   # about 35 s (IMAGE-MANIFEST 1)
-tools/simulate-tcstate.sh         # about 2 min
+tools/simulate-tcstate.sh         # about 3 min
+node tools/simulate-web.mjs       # PWA onboarding/uplink reliability, ~20 s (headless Chrome)
 ```
 
-- `simulate-firstboot.sh all`: 163 pass, 0 fail (IMAGE-MANIFEST 5).
-- `simulate-tcstate.sh`: 202 checks, 13 scenarios, 0 fail (IMAGE-MANIFEST 8).
-- First-boot simulator cases (IMAGE-MANIFEST 5): unit-A first boot 41/41; unit-B
-  41/41; generic first boot 32/32 (stays stock); generic plus identity-A tar 41/41;
-  unit-A second boot 4/4 (walkthrough persists; applier finds nothing left to do);
-  sysupgrade validator 4/4 (unit-A, unit-B, generic, and official control all
-  `valid/forceable = true/true`); its own uhttpd serves `/` -> `/travelcat/`,
-  `/travelcat/` 200, `js/app.js` 200, icon 200, `cgi-bin/tc-api?op=state` 200,
-  `/luci/` 200.
-- After ANY rebuild: re-run both simulators and refresh IMAGE-MANIFEST 1 shas
+- `simulate-firstboot.sh all`: 173 pass, 0 fail (IMAGE-MANIFEST 5).
+- `simulate-tcstate.sh`: 266 checks, 14 scenarios, 0 fail (IMAGE-MANIFEST 8).
+- `simulate-web.mjs`: 20/20 (setup bounce/lag, join retry, 1.5 s poll, Online within ~2.5 s).
+- First-boot simulator cases (IMAGE-MANIFEST 5): unit-A first boot 43/43; unit-B
+  43/43; generic first boot 34/34 (stays stock); generic plus identity-A tar 43/43;
+  unit-A second boot 6/6 (durable uci flag, one engine pass publishes state.json,
+  tc-api serves it true; appliers consumed); sysupgrade validator 4/4 (unit-A,
+  unit-B, generic, and official control all `valid/forceable = true/true`); its own
+  uhttpd serves `/` -> `/travelcat/`, `/travelcat/` 200, `js/app.js` 200, icon 200,
+  `cgi-bin/tc-api?op=state` 200, `/luci/` 200.
+- After ANY rebuild: re-run the simulators and refresh IMAGE-MANIFEST 1 shas
   (FLASH-CHEAT 10). A rebuild silently invalidates both.
 
 ** 3. First-boot checklist on the unit - FLASH-CHEAT section 5, IMAGE-MANIFEST section 5
@@ -230,7 +232,7 @@ Checklist items (source: FLASH-CHEAT 5):
       IMAGE-MANIFEST 4).
 - [ ] Radios: both APs up; both SSIDs the unit's `Mochi express` / `Biscuit express`;
       `encryption = none` (open AP, owner ruling 2026-12-18); no key option;
-      `ieee80211w = 0` (FLASH-CHEAT 5; headless unit-A 41/41 includes country `US`,
+      `ieee80211w = 0` (FLASH-CHEAT 5; headless unit-A 43/43 includes country `US`,
       IMAGE-MANIFEST 5).
 - [ ] travel.cat PWA served: `/www/travelcat` present; `/travelcat/` loads, `js/app.js`
       and icons 200 (FLASH-CHEAT 5, IMAGE-MANIFEST 5).
@@ -254,25 +256,27 @@ Checklist items (source: FLASH-CHEAT 5):
 ** 4. Second-boot idempotence - IMAGE-MANIFEST section 5, FLASH-CHEAT section 10
 
 Reboot (`reboot`), reconnect, and re-check. Expected (headless: unit-A second boot
-4/4, IMAGE-MANIFEST 5):
+6/6, IMAGE-MANIFEST 5):
 
 - hostname, SSID, open AP (`encryption=none`, no key, `ieee80211w=0`), LAN,
   `travel.cat` record, dropbear/uhttpd posture unchanged; first-boot `travel.cat`
   resolves without a manual dnsmasq restart (bench 2026-12-18, IMAGE-MANIFEST 6.9);
-- `/etc/uci-defaults/60-travelcat-identity` remains absent (applier does nothing);
-- if the walkthrough was completed, `tc-api?op=state` still reports
-  `walkthrough_done:true`; if not completed (fresh unit), it reports `false` and the
-  overlay appears again;
+- `/etc/uci-defaults/60-travelcat-identity` and `70-travelcat-migrate` remain absent
+  (appliers do nothing);
+- `walkthrough_done '1'` is durable in `/etc/config/travelcat`; `tc-state` publishes
+  it into `state.json` on boot and `tc-api?op=state` (one jq over cached state.json)
+  reports `walkthrough_done:true`; a fresh unit reports `false` and the overlay
+  appears again;
 - no file under `/var/run` is involved in walkthrough persistence
-  (IMAGE-MANIFEST 5).
+  (IMAGE-MANIFEST 5); the cached `state.json` is only a rebuildable copy.
 
-[UNVERIFIED-bench] for real radios/procd/uhttpd startup; headless proven 4/4.
+[UNVERIFIED-bench] for real radios/procd/uhttpd startup; headless proven 6/6.
 
 * Part 3 - Walk the walkthrough (as the giftee, unit A then B)
 
 Test as if Tyler were the giftee, exactly as designed (BUILD-PLAN Phase 2; DESIGN 6).
 Every real-device interaction below is [UNVERIFIED-bench]; engine logic is proven
-headless (202 checks, IMAGE-MANIFEST 8). What the image can and cannot do today is
+headless (266 checks, IMAGE-MANIFEST 8). What the image can and cannot do today is
 noted per step.
 
 ** Step 0 - join SSID and open the PWA - DESIGN section 6, FLASH-CHEAT section 6

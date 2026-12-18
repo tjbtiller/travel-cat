@@ -183,6 +183,8 @@ else
   ck "generic: dropbear unbound" "$(uci -q get dropbear.@dropbear[0].Interface)" ""
 fi
 ck "60-travelcat-identity consumed" "$([ -e /etc/uci-defaults/60-travelcat-identity ] && echo present || echo removed)" removed
+ck "70-travelcat-migrate consumed" "$([ -e /etc/uci-defaults/70-travelcat-migrate ] && echo present || echo removed)" removed
+ck "travelcat schema stamp" "$(uci -q get travelcat.config.schema)" 1
 ck "/luci/ target exists" "$([ -e /www/luci ] && echo yes || echo no)" yes
 ck "sysupgrade keep list carries /etc/travelcat" "$(cat /lib/upgrade/keep.d/travelcat 2>/dev/null)" /etc/travelcat
 
@@ -217,12 +219,20 @@ guest_reboot() {  # second boot of an already-booted root: fresh tmpfs, state mu
   guest_lib
   cat <<'EOF'
 newroot
+# Durable truth is uci in /etc/config (survives the tmpfs wipe). tc-api now serves
+# tc-state's cached state.json, so run the engine's boot pass before reading the API.
+ck "walkthrough_done durable in uci" "$(uci -q get travelcat.config.walkthrough_done)" 1
+ck "flag lives in /etc/config (flash), not tmpfs" "$(grep -c "walkthrough_done '1'" /etc/config/travelcat)" 1
+TC_TICK=1 /usr/bin/tc-state >/dev/null 2>&1 &
+p=$!
+i=0; while [ ! -s /var/run/travelcat/state.json ] && [ $i -lt 15 ]; do sleep 1; i=$((i+1)); done
+kill $p 2>/dev/null; wait $p 2>/dev/null
+ck "engine publishes cached state.json on boot" "$([ -s /var/run/travelcat/state.json ] && echo yes || echo no)" yes
 s=$(REQUEST_METHOD=GET QUERY_STRING=op=state /www/cgi-bin/tc-api 2>/dev/null | tail -n 1)
 ck "walkthrough_done survives reboot (fresh tmpfs)" "$(echo "$s" | jq -r .walkthrough_done)" true
-ck "flag lives in /etc/config (flash), not tmpfs" "$(grep -c "walkthrough_done '1'" /etc/config/travelcat)" 1
 eval "$(sed -n '/^uci_apply_defaults() {/,/^}/p' /etc/init.d/boot)"
 uci_apply_defaults 2>/dev/null; cd /
-ck "second uci_apply_defaults finds nothing of ours" "$([ -e /etc/uci-defaults/60-travelcat-identity ] && echo present || echo removed)" removed
+ck "second uci_apply_defaults finds nothing of ours" "$([ -e /etc/uci-defaults/60-travelcat-identity ] || [ -e /etc/uci-defaults/70-travelcat-migrate ] && echo present || echo removed)" removed
 s=$(REQUEST_METHOD=GET QUERY_STRING=op=state /www/cgi-bin/tc-api 2>/dev/null | tail -n 1)
 ck "walkthrough_done still true" "$(echo "$s" | jq -r .walkthrough_done)" true
 echo "RESULT reboot: pass=$PASS fail=$FAIL"
