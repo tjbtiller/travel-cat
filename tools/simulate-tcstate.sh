@@ -332,6 +332,7 @@ done
 name=${dev##*/}
 printf '%s\n' '11111111-2222-3333-4444-555555555555' > "$M/block-uuid-$name"
 printf '%s\n' "${label:-ext4}" > "$M/block-label-$name"
+: > "$M/mke2fs-done"
 exit 0
 EOF
   cat > "$B/pristine/tc-sim/shims/mount" <<'EOF'
@@ -340,6 +341,7 @@ M=/tc-sim/mock
 echo "mount $*" >> "$M/log"
 [ -f "$M/mount-fail" ] && exit 1
 case "$*" in *jffs2*) exit 1 ;; esac
+if [ -f "$M/slow-mount" ]; then sleep "$(cat "$M/slow-mount" 2>/dev/null || echo 3)"; fi
 exit 0
 EOF
   cat > "$B/pristine/tc-sim/shims/umount" <<'EOF'
@@ -1564,8 +1566,89 @@ scenario_extras() {   # Tailscale install/connect/login-URL/reconnect, whitelist
   ck "extras.install was not refused because of the stale VPN flag" "$(log_count 'action refused: extras.install while VPN is active')" "$nref"
 }
 
+scenario_storage_race() {   # two storage.enable actions drained in ONE pass must not race the lock
+  boot_engine
+  stick_on
+  at_state "offer before the enable race" 10 '.storage.present == true and .storage.extroot.state == "offer"'
+  touch "$B/tmp/run/travelcat/admin.token"
+  echo 4 > "$MOCK/slow-format"
+  stop_engine
+  drop_action storage.enable '{"device":"sda","confirm":"erase","size":64000000000}'
+  drop_action storage.enable '{"device":"sda","confirm":"erase","size":64000000000}'
+  ck "two enable actions queued before one drain pass" "$(spool_count)" 2
+  boot_engine
+  at_state "first action starts formatting" 10 '.storage.extroot.state == "formatting" and .storage.extroot.busy == "format"'
+  ck "second spooled enable is requeued, not dropped" "$(spool_count)" 1
+  has "requeue logged for the second same-pass action" 5 grep -q 'action requeued: storage.enable waiting for storage lock' "$LOG"
+  sleep 1
+  ck "only one format worker started (one sfdisk, one mke2fs)" "$(grep -c 'log: -t tc-storage formatting USB' "$LOG" || true) $(grep -c '^sfdisk ' "$LOG" || true) $(grep -c '^mke2fs ' "$LOG" || true)" "1 1 1"
+  ck "no busy worker error clobbered storage.status" "$(grep -c 'USB storage is busy' "$LOG" || true)" 0
+  at_state "race resolves to reboot_required" 15 '.storage.extroot.state == "reboot_required" and .storage.extroot.configured == true'
+  has "requeued action is consumed and refused after format" 8 grep -q 'action refused: storage.enable state is reboot_required' "$LOG"
+  has "spool empties after the requeued action resolves" 8 spool_empties
+  ck "exactly one partition/format happened" "$(grep -c '^sfdisk ' "$LOG" || true) $(grep -c '^mke2fs ' "$LOG" || true)" "1 1"
+  ck "format lock released" "$([ -d "$B/tmp/run/travelcat/storage.lock" ] && echo yes || echo no)" no
+}
+
+scenario_storage_lock() {   # lock liveness, requeue, stale reclaim, signal safety
+  boot_engine
+  stick_on
+  at_state "offer before lock-holder cases" 10 '.storage.present == true and .storage.extroot.state == "offer"'
+  # A live holder whose /proc/<pid>/cmdline mentions tc-storage (not a format worker)
+  console hold 'mkdir -p /var/run/travelcat/storage.lock; /bin/sh -c "sleep 60; true" tc-storage >/dev/null 2>&1 & echo $! > /var/run/travelcat/storage.lock/pid; sleep 1; pid=$(cat /var/run/travelcat/storage.lock/pid); kill -0 $pid 2>/dev/null && echo alive; grep -q tc-storage /proc/$pid/cmdline 2>/dev/null && echo cmd-ok'
+  ck "precondition: live lock holder with tc-storage cmdline" "$(echo "$OUT" | tr '\n' ' ' | sed 's/ $//')" "alive cmd-ok"
+  touch "$B/tmp/run/travelcat/admin.token"
+  drop_action storage.enable '{"device":"sda","confirm":"erase","size":64000000000}'
+  has "queued enable requeues while the live lock is held" 6 grep -q 'action requeued: storage.enable waiting for storage lock' "$LOG"
+  ck "queued enable stays in the spool (not dropped or bypassed)" "$(spool_count)" 1
+  ck "no format started against the live lock" "$(grep -cE '^(sfdisk|mke2fs) ' "$LOG" || true)" 0
+  ck "live lock directory preserved" "$([ -d "$B/tmp/run/travelcat/storage.lock" ] && echo yes || echo no)" yes
+  ck "no busy error status written while waiting" "$([ -e "$B/tmp/run/travelcat/storage.status" ] && echo yes || echo no)" no
+  console direct '/usr/bin/tc-storage format sda --confirm erase --size 64000000000 >/dev/null 2>&1; echo rc=$?'
+  ck "a direct second worker exits nonzero on a live lock" "$(echo "$OUT" | tail -n 1)" "rc=75"
+  ck "direct worker did not remove the live lock" "$([ -d "$B/tmp/run/travelcat/storage.lock" ] && echo yes || echo no)" yes
+  ck "direct worker did not start a format" "$(grep -cE '^(sfdisk|mke2fs) ' "$LOG" || true)" 0
+
+  # Kill the holder: its dead pid leaves a stale lock; the requeued action must reclaim it.
+  console killh 'kill $(cat /var/run/travelcat/storage.lock/pid) 2>/dev/null || true; echo killed'
+  has "dead-pid stale lock reclaimed" 8 grep -q 'lock storage: reclaimed stale holder pid' "$LOG"
+  at_state "requeued enable proceeds once the holder dies" 15 '.storage.extroot.state == "reboot_required" and .storage.extroot.configured == true'
+  has "requeued action consumed after format" 8 spool_empties
+  ck "format lock released after success" "$([ -d "$B/tmp/run/travelcat/storage.lock" ] && echo yes || echo no)" no
+
+  # Live pid reuse: an unrelated live process's pid in lock/pid must not be treated as a live holder.
+  stop_engine; reset_world; boot_engine; stick_on
+  at_state "offer before pid-reuse case" 10 '.storage.present == true and .storage.extroot.state == "offer"'
+  console hold2 'mkdir -p /var/run/travelcat/storage.lock; sleep 60 >/dev/null 2>&1 & echo $! > /var/run/travelcat/storage.lock/pid; sleep 1; pid=$(cat /var/run/travelcat/storage.lock/pid); kill -0 $pid 2>/dev/null && echo alive'
+  ck "precondition: unrelated live pid in lock/pid" "$OUT" alive
+  touch "$B/tmp/run/travelcat/admin.token"
+  drop_action storage.enable '{"device":"sda","confirm":"erase","size":64000000000}'
+  has "stale lock with unrelated live pid is reclaimed" 8 grep -q 'lock storage: reclaimed stale holder pid' "$LOG"
+  at_state "enable succeeds despite the reused pid in lock/pid" 15 '.storage.extroot.state == "reboot_required" and .storage.extroot.configured == true'
+  ck "reused-pid lock was not treated as live (no requeue)" "$(grep -c 'action requeued: storage.enable' "$LOG" || true)" 0
+
+  # Mid-format TERM must not drop the lock while the destructive section runs.
+  stop_engine; reset_world; boot_engine; stick_on
+  at_state "offer before mid-format TERM case" 10 '.storage.present == true and .storage.extroot.state == "offer"'
+  echo 2 > "$MOCK/slow-format"
+  echo 4 > "$MOCK/slow-mount"
+  rm -f "$MOCK/mke2fs-done"
+  touch "$B/tmp/run/travelcat/admin.token"
+  cgi t1 storage.enable '{"device":"sda","confirm":"erase","size":64000000000}'
+  ck "TERM-case enable queued" "$OUT" '{"ok":true,"queued":true}'
+  at_state "TERM-case formatting started" 10 '.storage.extroot.state == "formatting" and .storage.extroot.busy == "format"'
+  has "worker holds storage lock before TERM" 6 test -s "$B/tmp/run/travelcat/storage.lock/pid"
+  console term 'kill -TERM $(cat /var/run/travelcat/storage.lock/pid) 2>/dev/null || true; echo sent'
+  ck "TERM sent to the worker shell" "$(echo "$OUT" | tail -n 1)" sent
+  has "mke2fs shim finished its destructive step" 8 test -f "$MOCK/mke2fs-done"
+  sleep 1
+  ck "lock still present while the worker continues after TERM" "$([ -d "$B/tmp/run/travelcat/storage.lock" ] && echo yes || echo no)" yes
+  at_state "TERM ignored through destructive section: format completes" 15 '.storage.extroot.state == "reboot_required" and .storage.extroot.configured == true'
+  ck "lock released only after worker completion" "$([ -d "$B/tmp/run/travelcat/storage.lock" ] && echo yes || echo no)" no
+}
+
 # ---- main -------------------------------------------------------------------------------------------------
-SCENARIOS=(walk adopt dns portal_dance degraded actions led update init api generic restart drain connect trust vpn vpn_timeout wifi_password admin storage storage_safety extras)
+SCENARIOS=(walk adopt dns portal_dance degraded actions led update init api generic restart drain connect trust vpn vpn_timeout wifi_password admin storage storage_safety extras storage_race storage_lock)
 if [[ ${1:-} == list ]]; then printf '%s\n' "${SCENARIOS[@]}"; exit 0; fi
 if [[ ${1:-} == bench ]]; then   # bench '<command>' — one command on a fresh device (engine off), for writing scenarios
   [[ $# -eq 2 ]] || { echo "usage: $0 bench '<command>'" >&2; exit 2; }
