@@ -1,8 +1,7 @@
-/* Travel Cat — app.js (scaffold)
- * Vanilla ES2020, no deps, no build step.
- * Talks to the router CGI bridge (/cgi-bin/tc-api). Falls back to MOCK state
- * when the bridge is absent (dev on a laptop / pre-hardware review) — a subtle
- * "demo data" chip makes that honest.
+/* Travel Cat — app.js
+ * Vanilla ES2020, no dependencies, no build step.
+ * Talks to the router's CGI bridge (/cgi-bin/tc-api). Falls back to demo data
+ * only when the bridge is absent on a dev machine (never on travel.cat).
  *
  * State machine mirrors docs/DESIGN.md §2.3: OFFLINE → ASSOCIATED → PORTAL → ONLINE.
  */
@@ -11,338 +10,1293 @@
 /* ---------- config ---------- */
 const API = '/cgi-bin/tc-api';
 const POLL_MS = 3000;
+const REAL_HOST = location.hostname === 'travel.cat';
+
 const DNS_PROFILES = [
-  { id: 'adguard',   label: 'AdGuard',     blurb: 'Blocks ads & trackers',   default: true },
-  { id: 'cloudflare',label: 'Cloudflare',  blurb: 'Fast, privacy-focused' },
-  { id: 'google',    label: 'Google',      blurb: 'Reliable, big network' },
-  { id: 'quad9',     label: 'Quad9',       blurb: 'Blocks malware sites' },
-  { id: 'router',    label: "Router's own",blurb: 'Whatever the network gives us' },
+  { id: 'adguard',    label: 'AdGuard',      blurb: 'Blocks ads & trackers',     recommended: true },
+  { id: 'cloudflare', label: 'Cloudflare',   blurb: 'Fast, privacy-focused' },
+  { id: 'google',     label: 'Google',       blurb: 'Reliable, big network' },
+  { id: 'quad9',      label: 'Quad9',        blurb: 'Blocks malware sites' },
+  { id: 'router',     label: "Router's own", blurb: 'Whatever the network gives us' },
 ];
 
-/* ---------- state ---------- */
+const TIERS = [
+  ['simple',   'Simple',   'The everyday essentials'],
+  ['basic',    'Basic',    'Adds the status light & updates'],
+  ['advanced', 'Advanced', 'LuCI workshop — needs the side switch'],
+];
+
+function freshState() {
+  return {
+    state: 'OFFLINE', uplink_ssid: null, portal_url: null,
+    dns_profile: 'adguard', dns_degraded: false, uptime: 0, cat: null,
+    display_name: null, hostname: null, tier: 'simple', led_night: false,
+    family_name: null, walkthrough_done: false, networks: [],
+    update: { available: false, count: 0, running: false },
+  };
+}
+
+/* ---------- app state ---------- */
 const S = {
   demo: false,
-  state: {
-    state: 'OFFLINE',          // OFFLINE | ASSOCIATED | PORTAL | ONLINE
-    uplink_ssid: null,
-    portal_url: null,
-    dns_profile: 'adguard',
-    dns_degraded: false,
-    tier: 'simple',
-    led_night: false,
-    cat: 'mochi',
-    display_name: 'Mochi',
-    family_name: null,
-    walkthrough_done: false,
-    networks: [],
-    update: { available: false, running: false },
-  },
+  loaded: false,
+  connLost: false,
+  state: freshState(),
+};
+
+/* UI-only state (kept apart from the router's truth) */
+const U = {
+  sheet: null, lastFocus: null, sheetError: '',
+  installing: false, installed: false, installReady: false,
+  joining: false, pendingJoin: null, pendingUntil: 0, scanningUntil: 0,
+  netSig: '', wtOpen: false, wtStep: 0, wtResume: false, lastWtFocus: null,
+  rebooting: false, rebootAt: 0, uptimeBefore: 0, sawOffline: false,
+  autoChecked: false,
+  updateSig: '', updateChecking: false, updateChecked: false, updateErr: '',
+  updateCheckToken: 0, adminToken: 0, adminWaiting: false, updateStarting: false,
+  sawUpdateRunning: false, checkTimer: 0,
 };
 
 /* ---------- mock (pre-hardware demo) ---------- */
 const MOCK = {
   state: 'ONLINE', uplink_ssid: 'HomeNet', portal_url: 'https://portal.example.com/login',
-  dns_profile: 'adguard', dns_degraded: false, tier: 'simple', led_night: false,
-  cat: 'mochi', display_name: 'Mochi', family_name: null, walkthrough_done: false,
+  dns_profile: 'adguard', dns_degraded: false, uptime: 14400,
+  cat: 'Mochi', display_name: 'Mochi', hostname: 'mochi',
+  tier: 'simple', led_night: false, family_name: null, walkthrough_done: false,
   networks: [
     { ssid: 'HomeNet', bars: 4, locked: true, current: true },
     { ssid: 'Hilton Honors', bars: 3, locked: true },
     { ssid: 'CoffeeShop_Free', bars: 2, locked: false },
     { ssid: 'Airport_WiFi', bars: 1, locked: true },
   ],
-  update: { available: false, running: false },
+  update: { available: false, count: 0, running: false },
 };
 
-function api(op, body) {
-  const opts = op === 'state'
-    ? { method: 'GET' }
-    : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) };
-  return fetch(`${API}?op=${encodeURIComponent(op)}`, opts).then((r) => {
-    if (!r.ok) throw new Error(`api ${op}: HTTP ${r.status}`);
-    return r.json();
-  }).catch((err) => {
-    if (!S.demo) {
-      S.demo = true;
-      document.getElementById('demo-chip').hidden = false;
+function mockApi(op, body) {
+  const m = MOCK;
+  const b = body || {};
+  if (op === 'state') return JSON.parse(JSON.stringify(m));
+  if (op === 'dns.set') { if (DNS_PROFILES.some((p) => p.id === b.profile)) m.dns_profile = b.profile; }
+  else if (op === 'network.join') {
+    m.uplink_ssid = b.ssid; m.state = 'ONLINE';
+    for (const n of m.networks) n.current = n.ssid === b.ssid;
+  } else if (op === 'network.forget') {
+    m.networks = m.networks.filter((n) => n.ssid !== b.ssid);
+    if (m.uplink_ssid === b.ssid) { m.uplink_ssid = null; m.state = 'OFFLINE'; }
+  } else if (op === 'network.scan') {
+    const extra = { ssid: 'Cafe_Free', bars: 2, locked: false };
+    if (!m.networks.some((n) => n.ssid === extra.ssid)) m.networks.push(extra);
+  } else if (op === 'walkthrough.done') m.walkthrough_done = true;
+  else if (op === 'rename') m.family_name = b.family_name || null;
+  else if (op === 'tier.set') m.tier = b.tier;
+  else if (op === 'led.set') m.led_night = !!b.night;
+  else if (op === 'admin.request') return { granted: true };
+  else if (op === 'update.check') return { ok: true, queued: true };
+  else if (op === 'update.install') {
+    m.update.running = true; m.update.available = false;
+    setTimeout(() => { m.update.running = false; }, 2500);
+    return { ok: true, queued: true };
+  } else if (op === 'reboot') {
+    setTimeout(() => { m.uptime = 1; }, 1500);
+  }
+  return { ok: true, queued: true };
+}
+
+/* ---------- DOM helpers ---------- */
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+function setText(node, text) { if (node && node.textContent !== text) node.textContent = text; }
+function setHidden(node, hidden) {
+  if (!node) return;
+  const on = !!hidden;
+  if (node.hasAttribute('hidden') !== on) {
+    if (on) node.setAttribute('hidden', '');
+    else node.removeAttribute('hidden');
+  }
+}
+function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
+
+function el(tag, attrs, ...kids) {
+  const n = document.createElement(tag);
+  if (attrs) {
+    for (const [k, v] of Object.entries(attrs)) {
+      if (v == null || v === false) continue;
+      if (k === 'class') n.className = v;
+      else if (v === true) n.setAttribute(k, '');
+      else n.setAttribute(k, String(v));
     }
-    // mock answers for reads and simple writes
-    if (op === 'state') return structuredClone(MOCK);
-    if (body && body.ssid) MOCK.uplink_ssid = body.ssid;
-    if (op === 'dns.set') MOCK.dns_profile = body.profile;
-    if (op === 'walkthrough.done') MOCK.walkthrough_done = true;
-    if (op === 'rename') MOCK.family_name = body.family_name;
-    if (op === 'tier.set') MOCK.tier = body.tier;
-    if (op === 'led.set') MOCK.led_night = body.night;
-    return { ok: true };
-  });
+  }
+  for (const kid of kids.flat()) {
+    if (kid == null || kid === false) continue;
+    n.append(kid.nodeType ? kid : document.createTextNode(String(kid)));
+  }
+  return n;
 }
 
-/* ---------- helpers ---------- */
-const $ = (sel) => document.querySelector(sel);
-const $$ = (sel) => Array.from(document.querySelectorAll(sel));
-const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-
-function go(hash) {
-  location.hash = hash;
+function icon(id, cls) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('class', cls || 'icon');
+  svg.setAttribute('aria-hidden', 'true');
+  const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+  use.setAttribute('href', '#' + id);
+  svg.append(use);
+  return svg;
 }
-function renderRoute() {
-  const route = (location.hash || '#home').replace(/^#/, '');
-  $$('.screen').forEach((sc) => { sc.hidden = sc.id !== `screen-${route}`; });
-}
-window.addEventListener('hashchange', renderRoute);
 
-/* ---------- status pill + home card ---------- */
-const STATUS_META = {
-  OFFLINE:    { pill: 'pill-offline', text: 'No network',   icon: 'cat-offline',    title: 'Not connected',      sub: 'Pick a network to get started.' },
-  ASSOCIATED: { pill: 'pill-assoc',   text: 'No internet', icon: 'cat-associated', title: 'Connected, but quiet', sub: `Joined “{ssid}” — waiting for the internet.` },
-  PORTAL:     { pill: 'pill-portal',  text: 'Sign in needed', icon: 'cat-portal',  title: 'One more step',      sub: 'This network wants a quick sign-in.' },
-  ONLINE:     { pill: 'pill-online',  text: 'Online',      icon: 'cat-online',     title: 'Online',             sub: 'Sharing “{ssid}” with everyone here.' },
+const isIOS = () => /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const isAndroid = () => /Android/i.test(navigator.userAgent);
+const isStandalone = () => {
+  try {
+    if (window.matchMedia('(display-mode: standalone)').matches) return true;
+    if (window.matchMedia('(display-mode: fullscreen)').matches) return true;
+  } catch (err) { /* older browsers */ }
+  return navigator.standalone === true;
 };
+
+/* ---------- API bridge ---------- */
+function enterDemo() {
+  if (S.demo) return;
+  S.demo = true;
+  setHidden($('#demo-chip'), false);
+  toast('No router here — showing demo data.', 3200);
+}
+
+async function api(op, body) {
+  if (S.demo) return mockApi(op, body);
+  const opts = op === 'state'
+    ? { method: 'GET', cache: 'no-store' }
+    : { method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) };
+  let res, text;
+  try {
+    res = await fetch(`${API}?op=${encodeURIComponent(op)}`, opts);
+    text = await res.text();
+  } catch (err) {
+    if (!S.loaded && location.protocol === 'file:') { enterDemo(); return mockApi(op, body); }
+    const e = new Error('offline'); e.offline = true; throw e;
+  }
+  let data = null;
+  try { data = JSON.parse(text); } catch (err) { data = null; }
+  if (!data) {
+    if (op === 'state' && !S.loaded && !REAL_HOST) { enterDemo(); return mockApi('state'); }
+    const e = new Error('unreachable'); e.offline = true; throw e;
+  }
+  if (data.error) {
+    const e = new Error(data.error); e.code = data.error; e.data = data; throw e;
+  }
+  return data;
+}
+
+function applyState(st) {
+  S.state = { ...S.state, ...st };
+  S.loaded = true;
+  S.connLost = false;
+  if (U.rebooting) {
+    const elapsed = Date.now() - U.rebootAt;
+    const reset = typeof st.uptime === 'number' && st.uptime < (U.uptimeBefore || 0);
+    if ((U.sawOffline && elapsed > 2500) || (reset && elapsed > 1500) || elapsed > 45000) {
+      U.rebooting = false;
+      toast('Mochi is back.', 2200);
+    }
+  }
+  if (U.pendingJoin && S.state.uplink_ssid === U.pendingJoin) U.pendingJoin = null;
+  if (U.pendingJoin && Date.now() > U.pendingUntil) U.pendingJoin = null;
+  if (U.scanningUntil && Date.now() > U.scanningUntil) U.scanningUntil = 0;
+}
+
+/* ---------- polling ---------- */
+let pollTimer = 0;
+let ticking = false;
+function schedulePoll(ms) {
+  clearTimeout(pollTimer);
+  pollTimer = setTimeout(tick, ms == null ? POLL_MS : ms);
+}
+
+async function tick() {
+  if (ticking) return;
+  if (document.hidden) { schedulePoll(); return; }
+  ticking = true;
+  try {
+    const st = await api('state');
+    const wasLost = S.connLost;
+    applyState(st);
+    if (wasLost && !U.rebooting) toast('Back in touch with Mochi.', 1800);
+    if (S.state.state === 'ONLINE' && !U.autoChecked) {
+      // DESIGN §4.1: release check on PWA open, cached; never auto-installs.
+      U.autoChecked = true;
+      api('update.check', {}).catch(() => {});
+    }
+    render();
+    maybeOpenWalkthrough();
+  } catch (err) {
+    if (err && err.offline) {
+      S.connLost = true;
+      U.sawOffline = true;
+      render();
+    }
+  } finally {
+    ticking = false;
+    schedulePoll();
+  }
+}
+
+/* ---------- toast ---------- */
+let toastTimer = 0;
+function toast(msg, ms) {
+  const t = $('#toast');
+  setText(t, msg);
+  t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.hidden = true; }, ms || 2600);
+}
+
+/* ---------- rendering ---------- */
+function tierLabel(tier) {
+  const t = TIERS.find((x) => x[0] === tier);
+  return t ? t[1] : 'Simple';
+}
+function dnsLabel(id) {
+  const p = DNS_PROFILES.find((x) => x.id === id);
+  return p ? p.label : 'AdGuard';
+}
+
+function render() {
+  const st = S.state;
+  renderStatus(st);
+  renderHome(st);
+  renderNetworks(st);
+  renderDns(st);
+  renderSettings(st);
+  renderInstall();
+  renderUpdateBanner(st);
+  renderConn();
+  renderUpdateSheet();
+}
 
 function renderStatus(st) {
-  const meta = STATUS_META[st.state] || STATUS_META.OFFLINE;
-  const pill = $('#status-pill');
-  pill.className = `pill ${meta.pill}`;
-  $('#pill-text').textContent = meta.text;
-  $('#mascot-use').setAttribute('href', `#${meta.icon}`);
   const card = $('#status-card');
-  card.classList.toggle('online', st.state === 'ONLINE');
-  $('#status-title').textContent = meta.title;
-  $('#status-sub').textContent = meta.sub.replace('{ssid}', st.uplink_ssid || 'a network');
-
+  const pill = $('#status-pill');
   const action = $('#status-action');
-  action.hidden = true;
-  if (st.state === 'PORTAL') {
-    action.textContent = 'Finish sign-in';
-    action.hidden = false;
-    action.onclick = () => openPortal(st.portal_url);
-  } else if (st.state === 'OFFLINE') {
-    action.textContent = 'Pick a network';
-    action.hidden = false;
-    action.onclick = () => go('#networks');
+  const recheck = $('#portal-recheck');
+  const actions = $('#status-actions');
+  let cls = 'pill pill-offline', pillText = 'Starting…', tone = 'loading';
+  let mascot = 'cat-offline', title = 'Waking up…', sub = 'Talking to your cat…';
+
+  if (!S.loaded && !S.demo && !S.connLost && !U.rebooting) {
+    // loading defaults
+  } else if (U.rebooting) {
+    tone = 'assoc'; cls = 'pill pill-assoc'; pillText = 'Restarting…'; mascot = 'cat-associated';
+    title = 'Back in a moment'; sub = 'Mochi is restarting — this usually takes about 30 seconds.';
+  } else if (S.connLost) {
+    tone = 'offline'; cls = 'pill pill-offline'; pillText = 'Reconnecting…'; mascot = 'cat-offline';
+    title = "Can't reach Mochi"; sub = 'Checking again automatically — hang tight.';
+  } else if (st.state === 'ONLINE') {
+    tone = 'online'; cls = 'pill pill-online'; pillText = 'Online'; mascot = 'cat-happy'; title = 'Online';
+    const who = st.family_name ? `the ${st.family_name}` : 'everyone here';
+    sub = st.uplink_ssid ? `Sharing “${st.uplink_ssid}” with ${who}.` : 'Connected and sharing the internet.';
+  } else if (st.state === 'PORTAL') {
+    tone = 'portal'; cls = 'pill pill-portal'; pillText = 'Sign in needed'; mascot = 'cat-portal';
+    title = 'Almost there'; sub = 'This network wants a quick sign-in.';
+  } else if (st.state === 'ASSOCIATED') {
+    tone = 'assoc'; cls = 'pill pill-assoc'; pillText = 'No internet yet'; mascot = 'cat-associated';
+    title = 'Connected, but quiet'; sub = `Joined “${st.uplink_ssid || 'a network'}” — waiting for the internet.`;
+  } else {
+    tone = 'offline'; cls = 'pill pill-offline'; pillText = 'No network'; mascot = 'cat-offline';
+    title = 'Not connected'; sub = 'Pick a network to get Mochi online.';
+  }
+
+  if (pill.className !== cls) pill.className = cls;
+  setText($('#pill-text'), pillText);
+  const use = $('#mascot-use');
+  const href = `#${mascot}`;
+  if (use.getAttribute('href') !== href) use.setAttribute('href', href);
+  if (card.dataset.state !== tone) card.dataset.state = tone;
+  setText($('#status-title'), title);
+  setText($('#status-sub'), sub);
+
+  const ready = S.loaded && !U.rebooting && !S.connLost;
+  const isPortal = ready && st.state === 'PORTAL';
+  const isOffline = ready && st.state === 'OFFLINE';
+  setHidden(action, !(isPortal || isOffline));
+  if (isPortal) {
+    setText(action, 'Finish sign-in');
+    action.dataset.act = 'portal';
+  } else if (isOffline) {
+    setText(action, 'Pick a network');
+    action.dataset.act = 'networks';
+  }
+  setHidden(recheck, !isPortal);
+  setHidden(actions, action.hidden && recheck.hidden);
+
+  const joinNote = $('#join-note');
+  const pending = !!U.pendingJoin && !U.rebooting && !S.connLost && st.uplink_ssid !== U.pendingJoin;
+  setHidden(joinNote, !pending);
+  if (pending) setText(joinNote, `Trying “${U.pendingJoin}”…`);
+}
+
+function renderHome(st) {
+  setText($('#unit-name'), st.display_name || 'Travel Cat');
+  setText($('#unit-fineprint'), `${st.display_name || 'Travel Cat'} · travel.cat`);
+  setText($('#row-net-value'), st.uplink_ssid || 'None');
+  setText($('#row-set-value'), tierLabel(st.tier));
+}
+
+function renderUpdateBanner(st) {
+  const upd = st.update || {};
+  const b = $('#update-banner');
+  const show = !!(upd.available || upd.running);
+  setHidden(b, !show);
+  if (!show) return;
+  if (upd.running) {
+    setText($('#update-banner-title'), 'Updating Mochi…');
+    setText($('#update-banner-sub'), 'Tap to watch — keep it plugged in');
+  } else {
+    const n = Number(upd.count) || 0;
+    setText($('#update-banner-title'), 'Update available');
+    setText($('#update-banner-sub'), n ? `${n} package${n === 1 ? '' : 's'} ready — tap to review` : 'Tap to review');
   }
 }
 
-function openPortal(url) {
-  // User-initiated by design (DESIGN §2.2) — never auto-redirect.
-  window.open(url || 'about:blank', '_blank', 'noopener');
-}
-
-function renderChips(st) {
-  const prof = DNS_PROFILES.find((p) => p.id === st.dns_profile) || DNS_PROFILES[0];
-  $('#chip-dns-value').textContent = prof.label;
-  const chip = $('#chip-dns');
-  chip.classList.toggle('warn', !!st.dns_degraded);
-  $('#dns-degraded').hidden = !st.dns_degraded;
-  $('#chip-speed-value').textContent = st.state === 'ONLINE' ? 'tap to test' : '—';
-}
-
-/* ---------- DNS screens (settings + walkthrough share it) ---------- */
-function dnsRows(container, onPick, selectedId) {
-  container.innerHTML = '';
-  for (const p of DNS_PROFILES) {
-    const row = document.createElement('button');
-    row.className = 'row';
-    row.innerHTML = `<input type="radio" name="dns-${container.id}" ${p.id === selectedId ? 'checked' : ''}>
-      <span>${esc(p.label)}<br><small class="row-sub" style="margin:0">${esc(p.blurb)}</small></span>`;
-    row.onclick = () => { onPick(p.id); };
-    container.appendChild(row);
+function renderConn() {
+  const b = $('#conn-banner');
+  const show = S.connLost || U.rebooting;
+  setHidden(b, !show);
+  if (show) {
+    setText(b, U.rebooting
+      ? (S.connLost ? 'Mochi is restarting — back in about 30 seconds…' : 'Restarting Mochi — back in about 30 seconds…')
+      : 'Mochi went quiet — trying again…');
   }
-}
-
-async function pickDns(profile) {
-  await api('dns.set', { profile });
-  S.state.dns_profile = profile;
-  renderChips(S.state);
-  dnsRows($('#dns-list'), pickDns, profile);
 }
 
 /* ---------- networks ---------- */
-const BARS = ['▁', '▃', '▅', '▇']; // quiet, monotone; strength shown by position
-function barsHtml(n) {
-  const idx = Math.max(1, Math.min(4, n | 0));
-  return `<span class="bars">${BARS.slice(0, idx).join('')}</span><span class="bars dim">${BARS.slice(idx).join('')}</span>`;
+function renderNetworks(st) {
+  const nets = Array.isArray(st.networks) ? st.networks : [];
+  const scanning = U.scanningUntil > Date.now();
+  const rescan = $('#btn-rescan');
+  setText(rescan, scanning ? 'Scanning…' : 'Scan again');
+  rescan.disabled = scanning;
+  setHidden($('#net-list'), nets.length === 0);
+  setHidden($('#net-empty'), nets.length > 0);
+  if (nets.length === 0) {
+    setText($('#net-empty-text'), scanning ? 'Looking for networks around you…' : 'No networks in range yet. Tap Scan again in a moment.');
+  }
+  const status = $('#net-status');
+  setHidden(status, !U.joining);
+  if (U.joining) setText(status, `Trying “${U.pendingJoin || ''}”…`);
+
+  const sig = JSON.stringify(nets.map((n) => [n.ssid, n.bars, n.locked, n.current])) + (U.joining ? U.pendingJoin || '' : '');
+  if (U.netSig === sig) return;
+  U.netSig = sig;
+  const list = $('#net-list');
+  list.replaceChildren();
+  for (let i = 0; i < nets.length; i++) {
+    const n = nets[i];
+    const frag = $('#tpl-net-row').content.cloneNode(true);
+    const row = frag.querySelector('button');
+    const bars = Number(n.bars) || 1;
+    row.dataset.idx = String(i);
+    row.querySelector('.bars').dataset.bars = String(Math.max(1, Math.min(4, bars)));
+    setText(row.querySelector('.net-name'), String(n.ssid == null ? '' : n.ssid));
+    setHidden(row.querySelector('.lock'), !n.locked);
+    setHidden(row.querySelector('.current-tag'), !n.current);
+    setHidden(row.querySelector('.chev'), !!n.current);
+    row.classList.toggle('current', !!n.current);
+    row.setAttribute('aria-label', `${n.ssid}, ${bars} of 4 bars, ${n.locked ? 'password protected' : 'open'}${n.current ? ', connected' : ''}`);
+    if (n.current) row.setAttribute('aria-current', 'true');
+    list.append(frag);
+  }
 }
 
-function renderNetworks(st) {
-  const list = $('#net-list');
-  list.innerHTML = '';
-  const nets = st.networks || [];
-  if (!nets.length) {
-    list.innerHTML = '<div class="row row-static"><span>No networks found yet.</span></div>';
+async function rescan() {
+  if (U.scanningUntil > Date.now()) return;
+  U.scanningUntil = Date.now() + 6000;
+  renderNetworks(S.state);
+  try {
+    await api('network.scan', {});
+  } catch (err) {
+    U.scanningUntil = 0;
+    renderNetworks(S.state);
+    toast(err.code === 'offline' ? 'Can’t reach Mochi right now.' : 'Couldn’t scan — try again in a moment.');
     return;
   }
-  for (const n of nets) {
-    const row = document.createElement('button');
-    row.className = 'row' + (n.current ? ' current' : '');
-    row.innerHTML = `${barsHtml(n.bars)}
-      <span>${esc(n.ssid)}</span>
-      ${n.locked ? '<span class="lock">🔒</span>' : ''}
-      ${n.current ? '<span class="row-sub">connected</span>' : '<span class="chev">›</span>'}`;
-    row.onclick = () => joinNetwork(n);
-    list.appendChild(row);
-  }
+  setTimeout(() => {
+    U.scanningUntil = 0;
+    renderNetworks(S.state);
+    tick();
+  }, 6000);
+}
+
+function validatePsk(psk) {
+  if (psk.length < 8 || psk.length > 63) return 'Wi-Fi passwords are 8–63 characters.';
+  if (/[\x00-\x1f\x7f]/.test(psk)) return 'That password has a character Wi-Fi can’t use.';
+  return '';
 }
 
 async function joinNetwork(n) {
   if (n.current) { go('#home'); return; }
-  if (n.locked) {
-    // Simple tier: PSK prompt only on first join of a locked net.
-    const psk = prompt(`Password for “${n.ssid}”:`); // TODO(bench): replace with in-page sheet, prompt() is placeholder-grade
-    if (!psk) return;
-    await api('network.join', { ssid: n.ssid, psk });
-  } else {
-    await api('network.join', { ssid: n.ssid });
+  if (n.locked) { openPskSheet(n); return; }
+  await startJoin(n.ssid, '');
+}
+
+async function startJoin(ssid, psk) {
+  if (U.joining) return;
+  U.joining = true;
+  U.pendingJoin = ssid;
+  U.pendingUntil = Date.now() + 25000;
+  renderNetworks(S.state);
+  try {
+    await api('network.join', psk ? { ssid, psk } : { ssid });
+    U.joining = false;
+    closeSheet();
+    toast(`Trying “${ssid}”…`, 2200);
+    go('#home');
+    tick();
+  } catch (err) {
+    U.joining = false;
+    U.pendingJoin = null;
+    renderNetworks(S.state);
+    const msg = err.code === 'offline' ? 'Can’t reach Mochi right now.'
+      : err.code === 'admin' ? 'The unlock expired — try again.'
+      : 'Couldn’t start that connection — try again.';
+    if (U.sheet) setSheetError(msg); else toast(msg);
   }
-  go('#home'); // status card + pill take over from here
+}
+
+function openPskSheet(n) {
+  const input = el('input', {
+    class: 'input', id: 'psk-input', type: 'password', maxlength: '63',
+    autocomplete: 'off', autocapitalize: 'none', autocorrect: 'off', spellcheck: 'false',
+    enterkeyhint: 'go', placeholder: 'Password', 'aria-describedby': 'psk-error',
+  });
+  const showBtn = el('button', { class: 'link-btn', type: 'button', 'aria-label': 'Show password' }, 'Show');
+  showBtn.addEventListener('click', () => {
+    const show = input.type === 'password';
+    input.type = show ? 'text' : 'password';
+    showBtn.textContent = show ? 'Hide' : 'Show';
+    showBtn.setAttribute('aria-label', show ? 'Hide password' : 'Show password');
+    input.focus();
+  });
+  const err = el('p', { class: 'field-error', id: 'psk-error', role: 'alert', hidden: true });
+  const form = el('form', { class: 'sheet-form', novalidate: true },
+    el('label', { class: 'field-label', for: 'psk-input' }, 'Password'),
+    el('div', { class: 'field-row' }, input, showBtn),
+    err);
+  const submit = async () => {
+    const msg = validatePsk(input.value);
+    if (msg) { setText(err, msg); setHidden(err, false); input.focus(); return; }
+    setText(err, '');
+    setHidden(err, true);
+    await startJoin(n.ssid, input.value);
+  };
+  form.addEventListener('submit', (e) => { e.preventDefault(); submit(); });
+  openSheet({
+    type: 'psk',
+    title: `Join “${n.ssid}”`,
+    body: [
+      el('p', { class: 'sheet-text' }, 'This network needs a password. Mochi keeps it on the router only — never online.'),
+      form,
+    ],
+    actions: [
+      { label: 'Join network', kind: 'primary', onClick: submit },
+      { label: 'Cancel', kind: 'ghost', onClick: closeSheet },
+    ],
+    focus: input,
+  });
+}
+
+/* ---------- DNS ---------- */
+function buildDnsList(container) {
+  for (const p of DNS_PROFILES) {
+    const input = el('input', { type: 'radio', name: 'dns-' + container.id, value: p.id });
+    const label = el('label', { class: 'row choice' },
+      input,
+      el('span', { class: 'choice-text' },
+        el('span', { class: 'row-label' }, p.label, p.recommended ? el('span', { class: 'tag' }, 'Default') : null),
+        el('span', { class: 'row-sub2' }, p.blurb)));
+    input.addEventListener('change', () => { if (input.checked) pickDns(p.id); });
+    container.append(label);
+  }
+}
+
+function syncChoices(container, name, value) {
+  for (const label of $$('label.choice', container)) {
+    const input = label.querySelector('input');
+    if (!input || input.name !== name) continue;
+    const on = input.value === value;
+    if (input.checked !== on) input.checked = on;
+    label.classList.toggle('selected', on);
+  }
+}
+
+function renderDns(st) {
+  const profile = DNS_PROFILES.some((p) => p.id === st.dns_profile) ? st.dns_profile : 'adguard';
+  for (const id of ['dns-list', 'wt-dns-list']) {
+    const box = document.getElementById(id);
+    if (!box) continue;
+    if (!box.children.length) buildDnsList(box);
+    syncChoices(box, 'dns-' + id, profile);
+  }
+  const label = dnsLabel(profile);
+  setText($('#row-dns-value'), label);
+  setText($('#row-settings-dns-value'), label);
+  setHidden($('#dns-degraded'), !st.dns_degraded);
+}
+
+async function pickDns(profile) {
+  if (profile === S.state.dns_profile) return;
+  const prev = S.state.dns_profile;
+  S.state.dns_profile = profile;
+  renderDns(S.state);
+  try {
+    await api('dns.set', { profile });
+    toast(`${dnsLabel(profile)} is now your internet helper.`, 2000);
+  } catch (err) {
+    S.state.dns_profile = prev;
+    renderDns(S.state);
+    toast(err.code === 'offline' ? 'Can’t reach Mochi right now.' : 'Couldn’t save that — try again.');
+  }
 }
 
 /* ---------- settings ---------- */
-async function renderSettings(st) {
-  $$('#tier-list .row').forEach((r) => r.remove());
-  const tiers = [['simple', 'Simple'], ['basic', 'Basic'], ['advanced', 'Advanced']];
-  for (const [id, label] of tiers) {
-    const row = document.createElement('button');
-    row.className = 'row';
-    row.innerHTML = `<input type="radio" name="tier" ${st.tier === id ? 'checked' : ''}>
-      <span>${label}</span>${id === 'advanced' ? '<span class="row-sub">needs the side switch</span>' : ''}`;
-    row.onclick = () => setTier(id);
-    $('#tier-list').appendChild(row);
+function buildTierList() {
+  const box = $('#tier-list');
+  for (const [id, label, blurb] of TIERS) {
+    const input = el('input', { type: 'radio', name: 'tier', value: id });
+    const lab = el('label', { class: 'row choice' },
+      input,
+      el('span', { class: 'choice-text' },
+        el('span', { class: 'row-label' }, label),
+        el('span', { class: 'row-sub2' }, blurb)));
+    input.addEventListener('change', () => { if (input.checked) setTier(id); });
+    box.append(lab);
   }
-  $('#settings-basic').hidden = st.tier === 'simple';
-  $('#settings-advanced').hidden = st.tier !== 'advanced';
-  $('#row-set-sub').textContent = tiers.find((t) => t[0] === st.tier)[1];
-  $('#led-state').textContent = st.led_night ? 'Night (off)' : 'On';
+}
+
+function renderSettings(st) {
+  if (!$('#tier-list').children.length) buildTierList();
+  const tier = TIERS.some((t) => t[0] === st.tier) ? st.tier : 'simple';
+  syncChoices($('#tier-list'), 'tier', tier);
+  setText($('#row-set-value'), tierLabel(tier));
+  setHidden($('#settings-basic'), tier === 'simple');
+  setHidden($('#settings-advanced'), tier !== 'advanced');
+
+  const night = !!st.led_night;
+  const led = $('#row-led');
+  if (led.getAttribute('aria-checked') !== String(night)) led.setAttribute('aria-checked', String(night));
+  led.classList.toggle('on', night);
+  setText($('#led-state'), night ? 'Night (off)' : 'On');
+
   const upd = st.update || {};
-  $('#update-state').textContent = upd.running ? 'Updating…'
-    : upd.available ? 'Update available' : 'Up to date';
+  const updText = upd.running ? 'Updating…'
+    : upd.available ? (Number(upd.count) ? `${Number(upd.count)} ready` : 'Update available')
+    : 'Check for updates';
+  setText($('#update-state'), updText);
+
+  const ssid = st.uplink_ssid;
+  setHidden($('#row-forget'), !ssid);
+  if (ssid) setText($('#forget-ssid'), `“${ssid}”`);
 }
 
 async function setTier(tier) {
-  if (tier === 'advanced' && !S.demo) {
-    // Advanced is destructive-capable; require the physical admin grant (DESIGN §4).
-    const ok = await api('admin.request', {});
-    if (!ok || !ok.granted) {
-      alert('Flip the switch on the side of the cat, then try again (60 seconds).');
-      return;
-    }
-  }
-  await api('tier.set', { tier });
+  if (tier === S.state.tier) return;
+  if (tier === 'advanced' && !S.demo) { openAdminTierSheet(tier); return; }
+  const prev = S.state.tier;
   S.state.tier = tier;
   renderSettings(S.state);
+  try {
+    await api('tier.set', { tier });
+    toast(`${tierLabel(tier)} mode is on.`, 2000);
+  } catch (err) {
+    S.state.tier = prev;
+    renderSettings(S.state);
+    toast(err.code === 'offline' ? 'Can’t reach Mochi right now.' : 'Couldn’t change that — try again.');
+  }
+}
+
+function startAdminWait(onGranted, onTimeout) {
+  const token = ++U.adminToken;
+  const until = Date.now() + 60000;
+  (async () => {
+    while (token === U.adminToken && Date.now() < until) {
+      let r = null;
+      try { r = await api('admin.request', {}); } catch (err) { await sleep(1200); continue; }
+      if (token !== U.adminToken) return;
+      if (r && r.granted) { onGranted(); return; }
+      await sleep(1200);
+    }
+    if (token === U.adminToken) onTimeout();
+  })();
+}
+
+function openAdminTierSheet(tier) {
+  renderSettings(S.state); // radio snaps back until the switch unlocks
+  openSheet({
+    type: 'admin',
+    title: 'Unlock Advanced',
+    body: [
+      el('p', { class: 'sheet-text' }, 'Flip the switch on the side of Mochi. It unlocks Advanced for 60 seconds — you can always switch back.'),
+      el('p', { class: 'sheet-status', id: 'admin-wait' }, 'Waiting for the switch…'),
+    ],
+    actions: [{ label: 'Cancel', kind: 'ghost', onClick: closeSheet }],
+  });
+  startAdminWait(async () => {
+    if (!U.sheet || U.sheet.type !== 'admin') return;
+    closeSheet();
+    const prev = S.state.tier;
+    S.state.tier = tier;
+    renderSettings(S.state);
+    try {
+      await api('tier.set', { tier });
+      toast('Advanced unlocked.', 2200);
+    } catch (err) {
+      S.state.tier = prev;
+      renderSettings(S.state);
+      toast(err.code === 'offline' ? 'Can’t reach Mochi right now.' : 'Couldn’t switch — try again.');
+    }
+  }, () => {
+    if (U.sheet && U.sheet.type === 'admin') setText($('#admin-wait'), 'Didn’t feel the switch. Close this and try again when you’re ready.');
+  });
+}
+
+async function toggleLed() {
+  const night = !S.state.led_night;
+  S.state.led_night = night;
+  renderSettings(S.state);
+  try {
+    await api('led.set', { night });
+    toast(night ? 'Status light off for the night.' : 'Status light on.', 1800);
+  } catch (err) {
+    S.state.led_night = !night;
+    renderSettings(S.state);
+    toast('Couldn’t change the light — try again.');
+  }
+}
+
+/* ---------- update flow ---------- */
+function openUpdateSheet() {
+  if (U.sheet && U.sheet.type === 'update') return;
+  U.updateSig = '';
+  U.sawUpdateRunning = !!(S.state.update && S.state.update.running);
+  U.updateChecking = false; U.updateChecked = false; U.updateErr = '';
+  U.updateStarting = false; U.adminWaiting = false;
+  openSheet({
+    type: 'update',
+    title: 'Software update',
+    body: [el('div', { id: 'update-body', class: 'sheet-stack' })],
+    actions: [],
+  });
+  renderUpdateSheet();
+}
+
+async function checkUpdates() {
+  const token = ++U.updateCheckToken;
+  U.updateChecking = true; U.updateChecked = false; U.updateErr = ''; U.updateSig = '';
+  renderUpdateSheet();
+  try {
+    await api('update.check', {});
+  } catch (err) {
+    if (token !== U.updateCheckToken) return;
+    U.updateChecking = false;
+    U.updateErr = err.code === 'offline' ? 'Can’t reach Mochi right now.' : 'Couldn’t ask for updates — try again.';
+    U.updateSig = '';
+    renderUpdateSheet();
+    return;
+  }
+  if (S.demo) {
+    await sleep(700);
+    if (token !== U.updateCheckToken) return;
+    U.updateChecking = false; U.updateChecked = true; U.updateSig = '';
+    renderUpdateSheet();
+    return;
+  }
+  const until = Date.now() + 13000;
+  while (token === U.updateCheckToken && Date.now() < until) {
+    await sleep(1500);
+    if (token !== U.updateCheckToken) return;
+    try { applyState(await api('state')); } catch (err) { /* router busy; keep waiting */ }
+    if (S.state.update && (S.state.update.available || S.state.update.running)) break;
+    render();
+  }
+  if (token !== U.updateCheckToken) return;
+  U.updateChecking = false; U.updateChecked = true; U.updateSig = '';
+  render();
+  renderUpdateSheet();
+}
+
+async function startInstallUpdate() {
+  if (U.adminWaiting) return;
+  U.sheetError = '';
+  U.adminWaiting = true; U.updateSig = '';
+  renderUpdateSheet();
+  const token = U.adminToken;
+  const until = Date.now() + 60000;
+  while (token === U.adminToken && Date.now() < until) {
+    let r = null;
+    try {
+      r = await api('admin.request', {});
+    } catch (err) {
+      if (token !== U.adminToken) return;
+      U.adminWaiting = false;
+      U.sheetError = err.code === 'offline' ? 'Can’t reach Mochi right now.' : 'Couldn’t unlock the update.';
+      U.updateSig = '';
+      renderUpdateSheet();
+      return;
+    }
+    if (token !== U.adminToken) return;
+    if (r && r.granted) {
+      U.adminWaiting = false; U.updateStarting = true; U.updateSig = '';
+      renderUpdateSheet();
+      try {
+        await api('update.install', {});
+        toast('Update started.', 2000);
+        tick();
+        setTimeout(() => {
+          if (U.updateStarting && !(S.state.update && S.state.update.running)) {
+            U.updateStarting = false;
+            U.sheetError = 'The update didn’t start — tap Update now to try again.';
+            U.updateSig = '';
+            renderUpdateSheet();
+          }
+        }, 20000);
+      } catch (err) {
+        U.updateStarting = false;
+        U.sheetError = err.code === 'admin' ? 'The unlock timed out — tap Update now again.'
+          : err.code === 'offline' ? 'Can’t reach Mochi right now.' : 'Couldn’t start the update — try again.';
+        U.updateSig = '';
+        renderUpdateSheet();
+      }
+      return;
+    }
+    await sleep(1200);
+  }
+  if (token !== U.adminToken) return;
+  U.adminWaiting = false;
+  U.sheetError = 'The switch unlock timed out. Tap Update now when you’re ready.';
+  U.updateSig = '';
+  renderUpdateSheet();
+}
+
+function renderUpdateSheet() {
+  if (!U.sheet || U.sheet.type !== 'update') return;
+  const st = S.state;
+  const upd = st.update || {};
+  if (upd.running) { U.sawUpdateRunning = true; U.updateStarting = false; }
+  const sig = JSON.stringify([upd.available, upd.count, upd.running, U.updateChecking, U.updateChecked, U.updateErr, U.adminWaiting, U.updateStarting, U.sawUpdateRunning, U.sheetError, S.connLost]);
+  if (U.updateSig === sig) return;
+  U.updateSig = sig;
+  const body = $('#update-body');
+  const actionsEl = $('#sheet-actions');
+  if (!body || !actionsEl) return;
+  setHidden($('#sheet-error'), !U.sheetError);
+  if (U.sheetError) setText($('#sheet-error'), U.sheetError);
+  const setTitle = (t) => setText($('#sheet-title'), t);
+  const act = (label, kind, fn) => {
+    const kindClass = kind === 'primary' ? 'btn-primary' : kind === 'danger' ? 'btn-danger' : kind === 'ghost' ? 'btn-ghost' : '';
+    const b = el('button', { type: 'button', class: `btn ${kindClass}`.trim() }, label);
+    b.addEventListener('click', fn);
+    actionsEl.append(b);
+  };
+  body.replaceChildren();
+  actionsEl.replaceChildren();
+  const spinner = () => el('div', { class: 'spinner', 'aria-hidden': 'true' });
+
+  if (upd.running) {
+    setTitle('Updating Mochi…');
+    body.append(spinner(), el('p', { class: 'sheet-text' }, 'Keep Mochi plugged in. It restarts itself when it’s done — about a minute. Your networks and settings stay.'));
+    act('Close', 'ghost', closeSheet);
+  } else if (U.sawUpdateRunning && !upd.running && !S.connLost) {
+    setTitle(upd.available ? 'Mochi is back' : 'All done!');
+    body.append(el('p', { class: 'sheet-text' }, upd.available
+      ? 'Mochi restarted. It still offers an update — tap Check again to refresh.'
+      : 'Mochi is updated and back online.'));
+    if (upd.available) act('Check again', 'plain', () => { checkUpdates(); });
+    act(upd.available ? 'Close' : 'Done', upd.available ? 'ghost' : 'primary', closeSheet);
+  } else if (U.adminWaiting) {
+    setTitle('One quick switch');
+    body.append(
+      el('p', { class: 'sheet-text' }, 'Flip the switch on the side of Mochi to allow the update. This unlocks it for 60 seconds.'),
+      el('p', { class: 'sheet-status' }, 'Waiting for the side switch…'));
+    act('Cancel', 'ghost', () => {
+      U.adminWaiting = false;
+      U.adminToken++;
+      U.updateSig = '';
+      renderUpdateSheet();
+    });
+  } else if (U.updateStarting) {
+    setTitle('Starting the update…');
+    body.append(spinner(), el('p', { class: 'sheet-text' }, 'Mochi is getting ready to install the updates. Keep it plugged in.'));
+    act('Close', 'ghost', closeSheet);
+  } else if (upd.available) {
+    const n = Number(upd.count) || 0;
+    setTitle('Update ready');
+    body.append(
+      el('p', { class: 'sheet-text' }, n ? `${n} package update${n === 1 ? '' : 's'} ${n === 1 ? 'is' : 'are'} ready.` : 'A package update is ready.'),
+      el('p', { class: 'sheet-text' }, 'It takes about a minute and Mochi restarts itself when it’s done. Your Wi-Fi networks and settings stay put. Nothing ever installs on its own — only when you tap.'));
+    act('Update now', 'primary', startInstallUpdate);
+    act('Not now', 'ghost', closeSheet);
+  } else if (U.updateChecking) {
+    setTitle('Checking for updates…');
+    body.append(spinner(), el('p', { class: 'sheet-text' }, 'Asking OpenWrt what’s new.'));
+    act('Close', 'ghost', closeSheet);
+  } else if (U.updateErr) {
+    setTitle('Couldn’t check');
+    body.append(el('p', { class: 'sheet-text' }, U.updateErr));
+    act('Try again', 'primary', () => { U.sheetError = ''; checkUpdates(); });
+    act('Close', 'ghost', closeSheet);
+  } else if (U.updateChecked) {
+    setTitle('No updates waiting');
+    body.append(el('p', { class: 'sheet-text' }, 'Nothing new to install right now. Check again whenever you like.'));
+    act('Check again', 'plain', () => { U.sheetError = ''; checkUpdates(); });
+    act('Close', 'ghost', closeSheet);
+  } else {
+    setTitle('Software update');
+    body.append(el('p', { class: 'sheet-text' }, 'Check whether OpenWrt has new packages for Mochi. Nothing installs until you tap.'));
+    act('Check now', 'primary', () => { U.sheetError = ''; checkUpdates(); });
+    act('Close', 'ghost', closeSheet);
+  }
+}
+
+/* ---------- reboot / forget ---------- */
+function openRebootSheet() {
+  openSheet({
+    type: 'reboot',
+    title: 'Restart Mochi?',
+    body: [el('p', { class: 'sheet-text' }, 'Everything pauses for about 30 seconds, then Mochi comes back on its own. Your networks and settings stay put.')],
+    actions: [
+      { label: 'Restart now', kind: 'primary', onClick: async () => {
+        closeSheet();
+        U.uptimeBefore = Number(S.state.uptime) || 0;
+        U.rebootAt = Date.now();
+        U.rebooting = true;
+        U.sawOffline = false;
+        go('#home');
+        render();
+        try {
+          await api('reboot', {});
+        } catch (err) {
+          U.rebooting = false;
+          render();
+          toast('Couldn’t restart Mochi — try again.');
+        }
+      } },
+      { label: 'Cancel', kind: 'ghost', onClick: closeSheet },
+    ],
+  });
+}
+
+function openForgetSheet(ssid) {
+  openSheet({
+    type: 'forget',
+    title: `Forget “${ssid}”?`,
+    body: [el('p', { class: 'sheet-text' }, 'Mochi will stop joining this network automatically. You can pick it again any time — you’ll just need the password.')],
+    actions: [
+      { label: 'Forget network', kind: 'danger', onClick: async () => {
+        try {
+          await api('network.forget', { ssid });
+          closeSheet();
+          toast(`Forgot “${ssid}”.`, 2200);
+          tick();
+        } catch (err) {
+          setSheetError(err.code === 'offline' ? 'Can’t reach Mochi right now.' : 'Couldn’t forget that network — try again.');
+        }
+      } },
+      { label: 'Cancel', kind: 'ghost', onClick: closeSheet },
+    ],
+  });
+}
+
+/* ---------- install as app ---------- */
+let deferredPrompt = null;
+
+function installHow(compact) {
+  const wrap = el('div', { class: 'install-how' });
+  if (isStandalone()) {
+    wrap.append(el('p', { class: 'install-note' }, 'Mochi is already on your home screen.'));
+    return wrap;
+  }
+  if (isIOS()) {
+    wrap.append(el('ol', { class: 'steps' },
+      el('li', null, 'Tap the ', el('b', null, 'Share'), ' button ', icon('ic-share', 'icon inline-icon'), ' in your browser toolbar.'),
+      el('li', null, 'Scroll down and tap ', el('b', null, 'Add to Home Screen'), '.'),
+      el('li', null, 'Tap ', el('b', null, 'Add'), ' — Mochi’s face appears on your home screen.')));
+    if (!compact) wrap.append(el('p', { class: 'install-note' }, 'Works right now over your own Wi-Fi — no app store needed.'));
+    return wrap;
+  }
+  if (isAndroid()) {
+    wrap.append(el('ol', { class: 'steps' },
+      el('li', null, 'Open your browser menu ', el('b', null, '⋮'), '.'),
+      el('li', null, 'Tap ', el('b', null, 'Add to Home screen'), '.'),
+      el('li', null, 'Confirm ', el('b', null, 'Add'), ' — Mochi’s face appears on your home screen.')));
+    if (!compact) {
+      wrap.append(el('p', { class: 'install-note' }, window.isSecureContext
+        ? 'For one-tap install from the browser, open this page on a secure (https) address.'
+        : 'One-tap app install needs a secure (https) address. The home-screen shortcut works today.'));
+    }
+    return wrap;
+  }
+  wrap.append(el('p', { class: 'install-note' }, window.isSecureContext
+    ? 'Use the install icon in your browser’s address bar, or the browser menu → Install.'
+    : 'Browsers only offer one-tap app install on secure (https) addresses. Today: browser menu → Cast, save and share → Create shortcut… to pin Mochi on your desktop.'));
+  if (!compact) {
+    wrap.append(el('p', { class: 'install-note muted' }, 'On iPhone, open this page in Safari and tap Share → Add to Home Screen — that works right now.'));
+  }
+  return wrap;
+}
+
+function renderInstall() {
+  const installed = isStandalone() || U.installed;
+  setHidden($('#row-install'), installed);
+  setText($('#install-sub'), U.installReady ? 'One tap — right here'
+    : isIOS() ? 'Share → Add to Home Screen'
+    : window.isSecureContext ? 'Install from your browser' : 'Add to Home Screen');
+  if (U.wtOpen) renderWtDone();
+}
+
+function renderWtDone() {
+  const copy = $('#wt-done-copy');
+  if (!copy || !U.wtOpen) return;
+  const standalone = isStandalone() || U.installed;
+  const fam = S.state.family_name ? `, ${S.state.family_name}` : '';
+  setText(copy, standalone
+    ? `You’re all set${fam}. Mochi is ready whenever you are.`
+    : `One last thing${fam} — put Mochi on your home screen so it opens like an app.`);
+  const how = $('#wt-install-how');
+  how.replaceChildren();
+  if (!standalone) how.append(installHow(true));
+  const showInstallBtn = !standalone && !!deferredPrompt;
+  setHidden($('#wt-install'), !showInstallBtn);
+  const done = $('#wt-done');
+  done.className = showInstallBtn ? 'btn' : 'btn btn-primary';
+  setText(done, 'Done');
+}
+
+function openInstallSheet() {
+  openSheet({
+    type: 'install',
+    title: isIOS() ? 'Add Mochi to your home screen' : 'Install Travel Cat',
+    body: [
+      el('p', { class: 'sheet-text' }, isIOS()
+        ? 'Travel Cat lives on your home screen like a real app — full screen, its own icon, no app store.'
+        : 'Put Mochi on your home screen so it opens like an app.'),
+      installHow(false),
+    ],
+    actions: [{ label: 'Got it', kind: 'primary', onClick: closeSheet }],
+  });
+}
+
+async function installClick() {
+  if (deferredPrompt) {
+    const ev = deferredPrompt;
+    deferredPrompt = null;
+    U.installReady = false;
+    renderInstall();
+    try {
+      ev.prompt();
+      const choice = await ev.userChoice;
+      if (choice && choice.outcome === 'accepted') {
+        U.installed = true;
+        toast('Installing Travel Cat…', 2200);
+      } else {
+        toast('No problem — you can install any time.', 2000);
+      }
+    } catch (err) {
+      openInstallSheet();
+    }
+    renderInstall();
+    return;
+  }
+  openInstallSheet();
 }
 
 /* ---------- walkthrough ---------- */
-const WT = { step: 0 };
-function wtShow(n) {
-  WT.step = n;
-  $$('.wt-step').forEach((el) => { el.hidden = Number(el.dataset.step) !== n; });
+function openWalkthrough(step) {
+  U.wtOpen = true;
+  U.lastWtFocus = document.activeElement;
+  const w = $('#walkthrough');
+  w.hidden = false;
+  document.body.classList.add('modal-open');
+  setText($('#wt-name'), S.state.display_name || 'Mochi');
+  const fam = $('#wt-family');
+  if (fam) fam.value = S.state.family_name || '';
+  showWtStep(step);
+}
+
+function showWtStep(n) {
+  U.wtStep = n;
+  for (const s of $$('.wt-step')) s.hidden = Number(s.dataset.step) !== n;
   $$('#wt-dots span').forEach((d, i) => d.classList.toggle('on', i === n));
+  const active = $(`.wt-step[data-step="${n}"]`);
+  if (!active) return;
+  const h = active.querySelector('h1');
+  if (h) $('#walkthrough').setAttribute('aria-labelledby', h.id);
+  if (n === 4) renderWtDone();
+  const focusable = active.querySelector('input:not([type="radio"])')
+    || active.querySelector('button.btn-primary')
+    || active.querySelector('button');
+  if (focusable) focusable.focus({ preventScroll: true });
 }
-function wtInit() {
-  const dots = $('#wt-dots');
-  dots.innerHTML = '<span></span>'.repeat(5);
-  $('#wt-begin').onclick = () => wtShow(1);
-  $('#wt-skip').onclick = wtFinish;
-  $('#wt-name-next').onclick = async () => {
-    const name = $('#wt-family').value.trim();
-    if (name) { await api('rename', { family_name: name }); S.state.family_name = name; }
-    wtShow(2);
-  };
-  $('#wt-name-skip').onclick = () => wtShow(2);
-  $('#wt-dns-next').onclick = () => wtShow(3);
-  $('#wt-net-now').onclick = () => { $('#walkthrough').hidden = true; go('#networks'); };
-  $('#wt-net-later').onclick = () => wtShow(4);
-  $('#wt-done').onclick = wtFinish;
-  dnsRows($('#wt-dns-list'), pickDns, S.state.dns_profile);
-  wtShow(0);
-}
-async function wtFinish() {
-  await api('walkthrough.done', {});
-  S.state.walkthrough_done = true;
+
+function closeWalkthrough() {
+  if (!U.wtOpen) return;
+  U.wtOpen = false;
   $('#walkthrough').hidden = true;
+  if (!U.sheet) document.body.classList.remove('modal-open');
+  const f = U.lastWtFocus;
+  U.lastWtFocus = null;
+  if (f && f.isConnected && f.focus && !U.wtResume) f.focus({ preventScroll: true });
 }
 
-/* ---------- speed chip (v1 extra, DESIGN §8) ---------- */
-async function runSpeedTest() {
-  if (S.state.state !== 'ONLINE') return;
-  const el = $('#chip-speed-value');
-  el.textContent = 'checking…';
-  const t0 = performance.now();
+function skipWalkthrough() {
+  sessionStorage.setItem('tc-wt-dismissed', '1');
+  closeWalkthrough();
+}
+
+async function finishWalkthrough() {
+  sessionStorage.removeItem('tc-wt-dismissed');
+  S.state.walkthrough_done = true;
+  closeWalkthrough();
+  render();
   try {
-    await api('speedtest', {});
-    el.textContent = `${Math.max(1, Math.round((performance.now() - t0) / 100) / 10)}s`;
-  } catch { el.textContent = '—'; }
-}
-
-/* ---------- top-level poll ---------- */
-async function tick() {
-  if (document.hidden) return;
-  const st = await api('state');
-  S.state = { ...S.state, ...st };
-  $('#unit-name').textContent = S.state.display_name || 'Travel Cat';
-  $('#wt-name').textContent = S.state.display_name || 'your cat';
-  $('#unit-fineprint').textContent = `${S.state.display_name || 'Travel Cat'} · travel.cat`;
-  $('#row-net-sub').textContent = S.state.uplink_ssid || 'not connected';
-  renderStatus(S.state);
-  renderChips(S.state);
-  renderNetworks(S.state);
-  renderSettings(S.state);
-  if (location.hash === '#dns') dnsRows($('#dns-list'), pickDns, S.state.dns_profile);
-
-  const wt = $('#walkthrough');
-  if (!S.state.walkthrough_done && wt.hidden && !sessionStorage.getItem('tc-wt-dismissed')) {
-    wt.hidden = false;
-    wtInit();
+    await api('walkthrough.done', {});
+  } catch (err) {
+    toast(err.code === 'offline' ? 'Couldn’t save that just now — it’ll show again next time.' : 'Couldn’t save that — try again.');
   }
 }
 
-/* ---------- wiring ---------- */
-$$('[data-go]').forEach((el) => { el.addEventListener('click', () => go(el.dataset.go)); });
-$('#chip-dns').onclick = () => go('#dns');
-$('#chip-speed').onclick = runSpeedTest;
-$('#btn-rescan').onclick = () => { api('network.scan', {}); tick(); };   // the answer lands with the next polls
-$('#btn-open-portal').onclick = () => openPortal(S.state.portal_url);
-$('#btn-portal-check').onclick = () => { api('portal.check', {}); tick(); };
-$('#row-led').onclick = async () => {
-  const night = !S.state.led_night;
-  await api('led.set', { night });
-  S.state.led_night = night;
-  renderSettings(S.state);
-};
-$('#row-update').onclick = async () => {
-  const r = await api('update.check', {});
-  S.state.update = r.update || S.state.update;
-  if (S.state.update.available && confirm('Install the update now? The cat restarts itself — about 2 minutes.')) {
-    await api('update.install', {});
+async function wtNameNext() {
+  const input = $('#wt-family');
+  const name = (input.value || '').trim().slice(0, 24);
+  if (name) {
+    S.state.family_name = name;
+    renderStatus(S.state);
+    api('rename', { family_name: name }).catch(() => toast('Couldn’t save that name — you can try again later.', 2600));
   }
-  renderSettings(S.state);
-};
-$('#row-reset').onclick = async () => {
-  const ok = await api('admin.request', {});
-  if (!ok || !ok.granted) {
-    alert('Flip the switch on the side of the cat first — it unlocks this for 60 seconds.');
+  showWtStep(2);
+}
+
+function maybeOpenWalkthrough() {
+  if (U.wtOpen || U.wtResume || U.sheet || !S.loaded || S.connLost || U.rebooting) return;
+  if (S.state.walkthrough_done) return;
+  if (sessionStorage.getItem('tc-wt-dismissed') === '1') return;
+  openWalkthrough(0);
+}
+
+/* ---------- portal ---------- */
+function openPortal(url) {
+  let safe = null;
+  if (url) {
+    try {
+      const u = new URL(url, location.href);
+      if (u.protocol === 'http:' || u.protocol === 'https:') safe = u.href;
+    } catch (err) { safe = null; }
+  }
+  if (!safe) {
+    toast('Open your browser and follow the sign-in page, then come back.');
     return;
   }
-  if (confirm('Start over? Your Wi-Fi name and password stay the same, everything else resets.')) {
-    await api('reset.armed', {});
-  }
-};
-$('#btn-replay').onclick = () => { sessionStorage.removeItem('tc-wt-dismissed'); $('#walkthrough').hidden = false; wtInit(); };
-$('#wt-skip').addEventListener('click', () => sessionStorage.setItem('tc-wt-dismissed', '1'));
-// Back from the hotel's sign-in page (DESIGN §2.2): probe now, so the card flips within seconds.
-document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) {
-    if (S.state.state === 'PORTAL') api('portal.check', {});
+  window.open(safe, '_blank', 'noopener');
+  toast('Sign in on the page that opened, then come back.', 3200);
+}
+
+async function checkPortal() {
+  const btn = $('#portal-recheck');
+  if (btn.disabled) return;
+  btn.disabled = true;
+  setText(btn, 'Checking…');
+  try {
+    await api('portal.check', {});
+    toast('Checking the sign-in…', 1800);
     tick();
+  } catch (err) {
+    toast('Couldn’t check right now — try again.');
+  } finally {
+    btn.disabled = false;
+    setText(btn, 'I’ve signed in — check again');
+  }
+}
+
+/* ---------- sheet engine ---------- */
+function openSheet({ type, title, body, actions, focus }) {
+  U.lastFocus = document.activeElement;
+  U.sheet = { type: type || 'generic' };
+  U.adminToken = (U.adminToken || 0) + 1;
+  U.updateCheckToken = (U.updateCheckToken || 0) + 1;
+  U.updateChecking = false;
+  U.adminWaiting = false;
+  U.updateStarting = false;
+  U.sheetError = '';
+  setText($('#sheet-title'), title || '');
+  const bodyEl = $('#sheet-body');
+  bodyEl.replaceChildren(...(Array.isArray(body) ? body : body ? [body] : []));
+  const actionsEl = $('#sheet-actions');
+  actionsEl.replaceChildren();
+  for (const a of actions || []) {
+    const kindClass = a.kind === 'primary' ? 'btn-primary' : a.kind === 'danger' ? 'btn-danger' : a.kind === 'ghost' ? 'btn-ghost' : '';
+    const b = el('button', { type: 'button', class: `btn ${kindClass}`.trim(), id: a.id || null, disabled: !!a.disabled }, a.label);
+    b.addEventListener('click', a.onClick);
+    actionsEl.append(b);
+  }
+  setHidden($('#sheet-error'), true);
+  setText($('#sheet-error'), '');
+  $('#sheet-backdrop').hidden = false;
+  document.body.classList.add('modal-open');
+  const target = focus || bodyEl.querySelector('input:not([type="radio"]), textarea, select') || $('#sheet');
+  requestAnimationFrame(() => { target.focus({ preventScroll: true }); });
+}
+
+function closeSheet() {
+  if (!U.sheet) return;
+  const type = U.sheet.type;
+  U.sheet = null;
+  U.adminToken = (U.adminToken || 0) + 1;
+  U.updateCheckToken = (U.updateCheckToken || 0) + 1;
+  U.updateChecking = false;
+  U.adminWaiting = false;
+  U.updateStarting = false;
+  if (type === 'update') U.sawUpdateRunning = false;
+  U.sheetError = '';
+  $('#sheet-backdrop').hidden = true;
+  if (!U.wtOpen) document.body.classList.remove('modal-open');
+  const f = U.lastFocus;
+  U.lastFocus = null;
+  if (f && f.isConnected && f.focus) requestAnimationFrame(() => f.focus({ preventScroll: true }));
+}
+
+function setSheetError(msg) {
+  const e = $('#sheet-error');
+  setText(e, msg || '');
+  setHidden(e, !msg);
+}
+
+/* ---------- routing ---------- */
+const SCREENS = ['home', 'networks', 'dns', 'settings'];
+function route() {
+  let name = (location.hash || '#home').replace(/^#\/?/, '');
+  if (!SCREENS.includes(name)) name = 'home';
+  U.route = name;
+  for (const sec of $$('.screen')) sec.hidden = sec.id !== `screen-${name}`;
+  window.scrollTo(0, 0);
+}
+function go(hash) {
+  if (location.hash === hash) { route(); return; }
+  location.hash = hash;
+}
+window.addEventListener('hashchange', () => {
+  route();
+  if (U.route === 'home' && U.wtResume) {
+    U.wtResume = false;
+    openWalkthrough(4);
   }
 });
 
-renderRoute();
-tick();
-setInterval(tick, POLL_MS);
+/* ---------- wiring ---------- */
+function wire() {
+  $$('[data-go]').forEach((b) => b.addEventListener('click', () => go(b.dataset.go)));
+  $('#row-dns').addEventListener('click', () => go('#dns'));
+  $('#row-settings-dns').addEventListener('click', () => go('#dns'));
+  $('#row-networks').addEventListener('click', () => go('#networks'));
+  $('#row-settings').addEventListener('click', () => go('#settings'));
+  $('#row-install').addEventListener('click', installClick);
+  $('#update-banner').addEventListener('click', openUpdateSheet);
 
-/* Secure-context-only SW registration (DESIGN §7): inert on http://travel.cat. */
-if ('serviceWorker' in navigator && window.isSecureContext) {
-  navigator.serviceWorker.register('sw.js').catch(() => {});
+  $('#status-action').addEventListener('click', () => {
+    const act = $('#status-action').dataset.act;
+    if (act === 'portal') openPortal(S.state.portal_url);
+    else go('#networks');
+  });
+  $('#portal-recheck').addEventListener('click', checkPortal);
+
+  $('#net-list').addEventListener('click', (e) => {
+    const row = e.target.closest('button[data-idx]');
+    if (!row) return;
+    const n = (S.state.networks || [])[Number(row.dataset.idx)];
+    if (n) joinNetwork(n);
+  });
+  $('#btn-rescan').addEventListener('click', rescan);
+
+  $('#row-led').addEventListener('click', toggleLed);
+  $('#row-update').addEventListener('click', openUpdateSheet);
+  $('#row-reboot').addEventListener('click', openRebootSheet);
+  $('#row-forget').addEventListener('click', () => {
+    if (S.state.uplink_ssid) openForgetSheet(S.state.uplink_ssid);
+  });
+  $('#btn-replay').addEventListener('click', () => {
+    sessionStorage.removeItem('tc-wt-dismissed');
+    openWalkthrough(0);
+  });
+
+  $('#wt-begin').addEventListener('click', () => showWtStep(1));
+  $('#wt-skip').addEventListener('click', skipWalkthrough);
+  $('#wt-name-next').addEventListener('click', wtNameNext);
+  $('#wt-name-skip').addEventListener('click', () => showWtStep(2));
+  $('#wt-family').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); wtNameNext(); }
+  });
+  $('#wt-dns-next').addEventListener('click', () => showWtStep(3));
+  $('#wt-net-now').addEventListener('click', () => {
+    U.wtResume = true;
+    closeWalkthrough();
+    go('#networks');
+  });
+  $('#wt-net-later').addEventListener('click', () => showWtStep(4));
+  $('#wt-done').addEventListener('click', finishWalkthrough);
+  $('#wt-install').addEventListener('click', installClick);
+
+  $('#sheet-backdrop').addEventListener('click', (e) => {
+    if (e.target === e.currentTarget) closeSheet();
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      if (U.sheet) { closeSheet(); return; }
+      if (U.wtOpen) { skipWalkthrough(); return; }
+    }
+    if (e.key === 'Tab') {
+      const trap = U.sheet ? $('#sheet') : (U.wtOpen ? $('#walkthrough') : null);
+      if (!trap) return;
+      const nodes = $$('button, a[href], input, select, textarea, [tabindex]:not([tabindex="-1"])', trap)
+        .filter((n) => !n.disabled && !n.hidden && n.offsetParent !== null);
+      if (!nodes.length) return;
+      const first = nodes[0];
+      const last = nodes[nodes.length - 1];
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+    }
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) return;
+    if (S.state.state === 'PORTAL') api('portal.check', {}).catch(() => {});
+    tick();
+  });
+
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    deferredPrompt = e;
+    U.installReady = true;
+    renderInstall();
+  });
+  window.addEventListener('appinstalled', () => {
+    deferredPrompt = null;
+    U.installReady = false;
+    U.installed = true;
+    toast('Travel Cat is on your home screen.', 2400);
+    renderInstall();
+  });
+  try {
+    const mq = window.matchMedia('(display-mode: standalone)');
+    if (mq.addEventListener) mq.addEventListener('change', () => renderInstall());
+  } catch (err) { /* older browsers */ }
 }
+
+/* ---------- boot ---------- */
+if ('serviceWorker' in navigator && window.isSecureContext) {
+  // DESIGN §7: inert on http://travel.cat; functional when fronted by TLS / on localhost.
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('sw.js').catch(() => {});
+  });
+}
+
+wire();
+route();
+render();
+tick();
