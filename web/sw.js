@@ -1,8 +1,8 @@
-/* Travel Cat service worker — shell cache.
- * NOTE: service workers require a secure context. Served over http://travel.cat
- * this file never registers (see app.js); it exists so the app is install-grade
- * if ever fronted by TLS. Design decision — see docs/DESIGN.md §7. */
-const CACHE = 'travelcat-shell-v1';
+/* Travel Cat service worker — offline shell cache.
+ * NOTE: service workers require a secure context. Served over plain http://travel.cat
+ * this file never registers (see app.js); it exists so the app is install-grade when
+ * fronted by TLS (or on localhost for testing). See docs/DESIGN.md §7. */
+const CACHE = 'travelcat-shell-v2';
 const SHELL = [
   './',
   'index.html',
@@ -10,11 +10,19 @@ const SHELL = [
   'js/app.js',
   'manifest.webmanifest',
   'icons/icon.svg',
+  'icons/icon-192.png',
+  'icons/icon-512.png',
+  'icons/maskable-192.png',
+  'icons/maskable-512.png',
   'icons/apple-touch-icon.png'
 ];
 
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
+  e.waitUntil(
+    caches.open(CACHE)
+      .then((c) => c.addAll(SHELL))
+      .then(() => self.skipWaiting())
+  );
 });
 
 self.addEventListener('activate', (e) => {
@@ -25,12 +33,36 @@ self.addEventListener('activate', (e) => {
   );
 });
 
-/* State API must always hit the network (it's the router's live truth);
- * the static shell is cache-first. */
+function cachePut(req, res) {
+  if (!res || !res.ok) return;
+  let copy;
+  try { copy = res.clone(); } catch (err) { return; }
+  caches.open(CACHE).then((c) => c.put(req, copy)).catch(() => {});
+}
+
 self.addEventListener('fetch', (e) => {
-  const url = new URL(e.request.url);
-  if (url.pathname.startsWith('/cgi-bin/')) return; // network only
+  const req = e.request;
+  if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin) return;
+  // The router's state API is live truth: always network, never cached.
+  if (url.pathname.includes('/cgi-bin/')) return;
+
+  if (req.mode === 'navigate') {
+    // Network-first for pages so app updates land; cached shell only as a fallback.
+    e.respondWith(
+      fetch(req)
+        .then((res) => { cachePut(req, res); return res; })
+        .catch(() => caches.match(new URL('./', self.location).href, { ignoreSearch: true })
+          .then((hit) => hit || caches.match(new URL('index.html', self.location).href, { ignoreSearch: true })))
+    );
+    return;
+  }
+
   e.respondWith(
-    caches.match(e.request, { ignoreSearch: true }).then((hit) => hit || fetch(e.request))
+    caches.match(req, { ignoreSearch: true }).then((hit) => hit || fetch(req).then((res) => {
+      cachePut(req, res);
+      return res;
+    }))
   );
 });
