@@ -1526,6 +1526,19 @@ scenario_extras() {   # Tailscale install/connect/login-URL/reconnect, whitelist
   at_state "pending extra from storage.enable auto-installs when ONLINE+active" 12 '.storage.extras.tailscale.installed == true and .storage.extras.tailscale.state == "installed"'
   console ep2 'echo "pending=$(uci -q get travelcat.config.storage_extras)"'
   ck "pending extra option is consumed once" "$OUT" "pending="
+
+  # same-tick VPN->Tailscale handoff: the PWA posts vpn.disconnect then extras.install
+  # immediately; even if spool filename order puts extras.install first, the engine must
+  # clear the VPN before validating the extras action (no intermittent refusal).
+  cgi e5 extras.remove '{"name":"tailscale"}'
+  at_state "tailscale removed before conflict-order test" 10 '.storage.extras.tailscale.installed == false'
+  drop_action vpn.connect '{"id":"test"}'
+  at_state "VPN active before conflict-order test" 6 '.vpn.active == "test"'
+  local nref; nref=$(log_count 'action refused: extras.install while VPN is active')
+  (umask 077; printf '{"op":"extras.install","body":{"name":"tailscale"},"ts":%s}\n' "$(date +%s)" > "$SPOOL/1-1-extras.install.json")
+  (umask 077; printf '{"op":"vpn.disconnect","body":{},"ts":%s}\n' "$(date +%s)" > "$SPOOL/2-1-vpn.disconnect.json")
+  at_state "same-tick vpn.disconnect + extras.install succeeds (Tailscale installed, VPN off)" 15 '.storage.extras.tailscale.installed == true and .vpn.active == null'
+  ck "extras.install was not refused because of the stale VPN flag" "$(log_count 'action refused: extras.install while VPN is active')" "$nref"
 }
 
 # ---- main -------------------------------------------------------------------------------------------------

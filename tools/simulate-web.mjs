@@ -89,6 +89,7 @@ const dev = {
   lastStorageEnable: null, lastExtrasInstall: null, lastExtrasRemove: null,
   storageAdminRequired: true, storageEnableError: '', storageDisableError: '',
   storageDelayMs: 700, extrasInstallError: '', extrasRemoveError: '', extrasDelayMs: 600,
+  extrasInstallInstalledOnly: false,
   extrasAuthUrl: 'https://login.tailscale.com/a/sim-login',
   timers: [],
 };
@@ -112,6 +113,7 @@ function resetDev(over = {}) {
     lastStorageEnable: null, lastExtrasInstall: null, lastExtrasRemove: null,
     storageAdminRequired: true, storageEnableError: '', storageDisableError: '',
     storageDelayMs: 700, extrasInstallError: '', extrasRemoveError: '', extrasDelayMs: 600,
+    extrasInstallInstalledOnly: false,
     extrasAuthUrl: 'https://login.tailscale.com/a/sim-login',
     timers: [],
   });
@@ -296,6 +298,9 @@ const server = http.createServer((req, res) => {
           if (dev.extrasInstallError) {
             t2.installed = false; t2.connected = false; t2.enabled = false;
             t2.state = 'error'; t2.auth_url = null; t2.error = dev.extrasInstallError;
+          } else if (dev.extrasInstallInstalledOnly) {
+            t2.installed = true; t2.enabled = true; t2.connected = false;
+            t2.state = 'installed'; t2.auth_url = null; t2.error = null;
           } else {
             t2.installed = true; t2.enabled = true; t2.connected = false;
             t2.state = 'needs_login'; t2.auth_url = dev.extrasAuthUrl; t2.error = null;
@@ -1355,6 +1360,25 @@ try {
   ck('VPN connect while Tailscale is on asks to turn off Tailscale first', await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-title').textContent === 'Turn off Tailscale first?' && document.querySelector('#sheet-body').innerText.includes('Tailscale and a VPN can’t run at the same time') && document.querySelector('#sheet-body').innerText.includes('Home') && document.querySelector('#vpn-conflict-btn').textContent === 'Turn off Tailscale & connect'`, 2500), await chrome.ev(`document.querySelector('#sheet-body').innerText`));
   await chrome.ev(`document.querySelector('#vpn-conflict-btn').click()`);
   ck('Confirming conflict removes Tailscale then connects the VPN', await chrome.waitFor(`document.querySelector('#sheet-backdrop').hidden && document.querySelector('#vpn-headline').textContent === 'VPN is on' && document.querySelector('#vpn-summary').textContent.includes('Connected via Home')`, 6000) && dev.extrasRemovePosts === 1 && dev.vpnConnectPosts === 1 && dev.state.vpn.connected === true && dev.state.storage.extras.tailscale.installed === false, JSON.stringify({ rem: dev.extrasRemovePosts, conn: dev.vpnConnectPosts, vpn: dev.state.vpn.connected, ts: dev.state.storage.extras.tailscale }));
+  /* ===== O: real-engine contract states (install step separate from connect; error text) ===== */
+  resetDev({ walkthrough_done: true, state: 'ONLINE', uplink_ssid: 'HomeNet', storage: activeStorage() });
+  dev.extrasInstallInstalledOnly = true;
+  await chrome.goto('/travelcat/#settings');
+  await chrome.waitFor(`document.querySelector('#storage-label').textContent === 'Extra storage active'`, 3000);
+  await chrome.ev(`document.querySelector('#row-storage').click()`);
+  await chrome.waitFor(`!!document.querySelector('#storage-add-tailscale')`, 2000);
+  await chrome.ev(`document.querySelector('#storage-add-tailscale').click()`);
+  await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-title').textContent === 'Add Tailscale' && !document.querySelector('#tailscale-install-btn').disabled`, 2500);
+  await chrome.ev(`document.querySelector('#tailscale-install-btn').click()`);
+  ck('engine-style install (installed, no auth_url yet) shows Added + Connect Tailscale without a 15s spinner lock', await chrome.waitFor(`!!document.querySelector('#storage-connect-tailscale') && document.querySelector('#storage-tailscale-status').textContent === 'Added' && !document.querySelector('#storage-connect-tailscale').disabled && !document.querySelector('#storage-tailscale-busy')`, 4000), await chrome.ev(`document.querySelector('#storage-tailscale').innerText`));
+
+  resetDev({ walkthrough_done: true, state: 'ONLINE', uplink_ssid: 'HomeNet',
+    storage: activeStorage({ installed: true, connected: false, enabled: true, state: 'error', auth_url: null,
+      error: 'Tailscale sign-in timed out — try again.' }) });
+  await chrome.goto('/travelcat/#settings');
+  await chrome.waitFor(`document.querySelector('#storage-label').textContent === 'Extra storage active'`, 3000);
+  await chrome.ev(`document.querySelector('#row-storage').click()`);
+  ck('engine Tailscale timeout error maps to sign-in timeout (not install failure)', await chrome.waitFor(`!!document.querySelector('#storage-tailscale-error') && document.querySelector('#storage-tailscale-error').textContent === 'Tailscale sign-in timed out — try again.'`, 3000), await chrome.ev(`document.querySelector('#storage-tailscale').innerText`));
 } finally {
   const errs = chrome.errors.filter((e) => !/Failed to load resource|ERR_EMPTY_RESPONSE|ERR_CONNECTION/.test(e));
   ck('no JS exceptions / CSP errors', errs.length === 0, errs.join(' || '));

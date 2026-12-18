@@ -2485,6 +2485,21 @@ function storageErrorText(raw, code) {
   if (/too small|\bsize\b|1 ?gib/i.test(s)) {
     return 'That USB stick is too small — use one with at least 1 GB of storage.';
   }
+  if (/tailscale sign-in timed out|sign-in timed out/i.test(s)) {
+    return 'Tailscale sign-in timed out — try again.';
+  }
+  if (/tailscale could not connect/i.test(s)) {
+    return 'Tailscale could not connect — try again.';
+  }
+  if (/tailscale/i.test(s) && /busy/i.test(s)) {
+    return 'Tailscale is busy — try again in a moment.';
+  }
+  if (/disconnect the vpn/i.test(s)) {
+    return 'Disconnect the VPN before turning on Tailscale.';
+  }
+  if (/set up the usb stick first/i.test(s)) {
+    return /[.!?]$/.test(s) ? s : `${s}.`;
+  }
   if (/too big|not a usb|not usb|removable|computer|refus/i.test(s)) {
     return 'Travel Cat can’t use that device as a USB stick — try another USB stick.';
   }
@@ -2541,9 +2556,13 @@ function tailscaleInfo(st) {
   const extras = s.extras || {};
   const t = extras.tailscale || {};
   const state = t.state || (t.connected ? 'connected' : t.installed ? 'installed' : 'not_installed');
+  // The engine installs Tailscale as its own step (installed:true, auth_url:null) and
+  // waits for an explicit Connect Tailscale; do not keep the optimistic pending spinner
+  // locked for 15 s after that installed state arrives.
+  const settledInstalled = t.installed && state === 'installed' && ex.busy !== 'install';
   const pending = !!(U.tailscalePendingAt && Date.now() - U.tailscalePendingAt < 15000
-    && !t.error && !t.connected && !t.auth_url && !(t.installed && state === 'needs_login'));
-  if (t.error || t.connected || t.auth_url || (t.installed && state === 'needs_login')) U.tailscalePendingAt = 0;
+    && !t.error && !t.connected && !t.auth_url && !settledInstalled && !(t.installed && state === 'needs_login'));
+  if (t.error || t.connected || t.auth_url || settledInstalled || (t.installed && state === 'needs_login')) U.tailscalePendingAt = 0;
   const busy = ex.busy === 'install' || state === 'connecting' || pending;
   return {
     installed: !!t.installed, connected: !!t.connected, enabled: !!t.enabled,
@@ -3045,6 +3064,22 @@ async function disconnectTailscale() {
   schedulePoll(350);
 }
 
+async function waitTailscaleOff(timeoutMs) {
+  const end = Date.now() + (timeoutMs || 15000);
+  while (Date.now() < end) {
+    try {
+      applyState(await api('state'));
+    } catch (err) {
+      if (err && (err.offline || err.code === 'offline' || err.code === 'unreachable')) return false;
+    }
+    const t = tailscaleInfo(S.state);
+    if (t.error) return false;
+    if (!t.installed && !t.connected && !t.enabled) return true;
+    await sleep(350);
+  }
+  return false;
+}
+
 function openTailscaleVpnConflictSheet(p) {
   openSheet({
     type: 'vpn-tailscale-conflict',
@@ -3063,6 +3098,13 @@ function openTailscaleVpnConflictSheet(p) {
           } catch (err) {
             if (btn) btn.disabled = false;
             setSheetError(storageErrMessage(err) || 'Couldn’t turn off Tailscale — try again.');
+            return;
+          }
+          if (btn) setText(btn, 'Turning off Tailscale…');
+          const off = await waitTailscaleOff(15000);
+          if (!off) {
+            if (btn) { btn.disabled = false; setText(btn, 'Turn off Tailscale & connect'); }
+            setSheetError('Couldn’t turn off Tailscale — try again.');
             return;
           }
           U.tailscalePendingAt = 0;

@@ -543,6 +543,25 @@ Shipped in this branch (simulator-proven; hardware items remain bench-pending):
   - `extras` selected in `storage.enable` are persisted as
     `travelcat.config.storage_extras` and auto-installed once the extroot is active
     and ONLINE (consumed once).
+- **UI integration (`feat/extroot-ui` merged) and contract fixes**: the PWA posts
+  `storage.enable` with `{device,size,confirm:"erase"}`, `storage.disable {}`,
+  `extras.install/connect/disconnect/remove {name:"tailscale"}`, and `reboot {}`;
+  it reads `storage.extras.tailscale.{installed,enabled,connected,state,auth_url,error}`.
+  Real-engine mismatches found against the UI branch's mock and fixed:
+  (1) install and connect are separate steps (engine publishes `installed` with
+  `auth_url:null`; the UI now drops its optimistic pending spinner on that settled
+  state and shows `Added` + `Connect Tailscale`, instead of locking it for 15 s);
+  (2) the UI error text map now keeps Tailscale-specific failures (sign-in timeout,
+  connect failure, busy, VPN conflict, stick-first) instead of collapsing every
+  `tailscale` error to "didn’t install";
+  (3) the UI's "turn off VPN & add/connect Tailscale" flow posts `vpn.disconnect`
+  then `extras.install` immediately: `tc-state` now drains `vpn.disconnect` first
+  in the spool and `act_vpn_disconnect` clears the cached VPN flags, so a
+  same-second pair cannot refuse the extras action on a stale flag;
+  (4) the UI's "turn off Tailscale & connect VPN" flow now waits for the engine's
+  async `extras.remove` to report Tailscale gone before posting `vpn.connect`
+  (previously the engine correctly refused `vpn.connect` while the worker still
+  had Tailscale enabled).
 - **Read-only probe, test hooks**: `TC_SIM_SYSFS` and `TC_SIM_MOUNTS` let
   `tools/simulate-tcstate.sh` supply a fake `/sys` block tree and `/proc/mounts`;
   the probe uses only reads, `readlink`, `df`, `block info`, and never mounts or

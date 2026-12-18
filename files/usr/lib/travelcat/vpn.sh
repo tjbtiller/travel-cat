@@ -565,6 +565,7 @@ act_vpn_disconnect() {
 	vpn_firewall_set 0
 	vpn_bring_id=""
 	vpn_connect_at=0 vpn_connect_id=""
+	vpn_active_id_cur="" vpn_connected=0 vpn_up=0
 	vpn_log "vpn disconnected"
 }
 

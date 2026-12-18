@@ -1117,6 +1117,18 @@ act_ota_auto() {   # the auto-update switch (PWA): persists in uci
 
 drain_actions() {
 	local f op
+	# Conflict-clearing ops first: the PWA posts vpn.disconnect before extras.install
+	# when turning off a VPN to add Tailscale. Spool names are second-granular, so a
+	# same-second pair could otherwise be consumed in either order and the extras
+	# action would see the stale VPN flag.
+	for f in "$SPOOL"/*.json; do
+		[ -f "$f" ] || continue
+		op=${f##*/}; op=${op#*-*-}; op=${op%.json}
+		[ "$op" = vpn.disconnect ] || continue
+		command -v act_vpn_disconnect >/dev/null 2>&1 || continue
+		act_vpn_disconnect "$f"
+		rm -f "$f"
+	done
 	for f in "$SPOOL"/*.json; do
 		[ -f "$f" ] || continue
 		op=${f##*/}; op=${op#*-*-}; op=${op%.json}   # <ts>-<pid>-<op>.json, named by tc-api
