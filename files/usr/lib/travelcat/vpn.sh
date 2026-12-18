@@ -258,7 +258,7 @@ vpn_mullvad_start() { # account country(or empty); result lands in $RUN/mullvad.
 		printf '%s' "$account" > "$w/account"
 		printf '%s' "$pub" > "$w/pubkey"
 		resp=$(curl -fsS -m 25 -X POST 'https://api.mullvad.net/wg' \
-			--data "account@$w/account" --data-urlencode "pubkey@$w/pubkey" 2>/dev/null) || resp=""
+			--data-urlencode "account@$w/account" --data-urlencode "pubkey@$w/pubkey" 2>/dev/null) || resp=""
 		resp=$(printf '%s' "$resp" | tr -d '\r\n')
 		case $resp in
 		*[!0-9a-fA-F:.,/]*|'') fail "Mullvad account number was not accepted" ;;

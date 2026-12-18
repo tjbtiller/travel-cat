@@ -116,12 +116,27 @@ EOF
 # Scripted curl. captive/DoH from $M/captive, $M/doh; Mullvad from $M/mullvad-wg and $M/relays.json;
 # blocklist downloads fail (the live list is staged by tests in /tmp/run/travelcat). Same -o/-w contract.
 M=/tc-sim/mock
-out='' w='' url='' fixture=0
+out='' w='' url='' fixture=0 post='' post_ok=1
 while [ $# -gt 0 ]; do
 	case $1 in
 	-o) out=$2; shift 2 ;;
 	-w) w=$2; shift 2 ;;
-	-X|--data|--data-urlencode|--max-filesize|--retry|--resolve|-H|-m|--connect-timeout) shift 2 ;;
+	-X) shift 2 ;;
+	--data) post="${post}${post:+&}$2"; shift 2 ;;
+	--data-urlencode)
+		case $2 in
+		*@*)
+			name=${2%%@*}; file=${2#*@}
+			if [ -r "$file" ]; then
+				enc=$(jq -Rrj '@uri' "$file" 2>/dev/null) || { enc=''; post_ok=0; }
+				post="${post}${post:+&}${name}=${enc}"
+			else
+				post="${post}${post:+&}$2"; post_ok=0
+			fi ;;
+		*) post="${post}${post:+&}$2" ;;
+		esac
+		shift 2 ;;
+	--max-filesize|--retry|--resolve|-H|-m|--connect-timeout) shift 2 ;;
 	-f|-fsS|-fsSL|--compressed|-s|-S|-L) shift ;;
 	http://*|https://*) url=$1; shift ;;
 	*) shift ;;
@@ -140,7 +155,9 @@ case $url in
 	code=200 loc='' body='' ;;
 *api.mullvad.net/wg*)
 	[ -f "$M/mullvad-fail" ] && exit 28
-	if [ -f "$M/mullvad-wg" ]; then code=200 loc='' body=$(cat "$M/mullvad-wg"); else code=400 loc='' body='Account does not exist'; fi ;;
+	[ -n "$post" ] && printf '%s' "$post" > "$M/mullvad-body"
+	if [ "$post_ok" = 1 ] && printf '%s' "$post" | grep -q '^account=[0-9][0-9]*&pubkey='; then :; else post_ok=0; echo 'curl mullvad malformed POST body' >> "$M/log"; fi
+	if [ "$post_ok" = 1 ] && [ -f "$M/mullvad-wg" ]; then code=200 loc='' body=$(cat "$M/mullvad-wg"); else code=400 loc='' body='Account does not exist'; fi ;;
 *api.mullvad.net/public/relays*)
 	[ -f "$M/mullvad-fail" ] && exit 28
 	[ -f "$M/relays.json" ] || exit 6
@@ -1176,6 +1193,11 @@ PersistentKeepalive = 25
   console m2 'echo "$(uci -q get network.wg_mullvad.proto)|$(uci -q get network.wg_mullvad.private_key)|$(uci -q get network.wg_mullvad.addresses)|$(uci -q get network.wg_mullvad_peer.endpoint_host)|$(uci -q get network.wg_mullvad_peer.public_key)"'
   ck "mullvad profile stored as netifd wireguard" "$OUT" "wireguard|$key|10.67.0.2/32 fc00:bbbb::2/128|185.65.134.2|$(printf 'B%.0s' {1..43})="
   ck "mullvad account number never logged" "$(grep -c '1234567890123456' "$LOG" || true)" 0
+  ck "mullvad POST body sends account + pubkey form fields (not literal @path)" "$(cat "$MOCK/mullvad-body" 2>/dev/null)" "account=1234567890123456&pubkey=$(printf 'A%.0s' {1..43})%3D"
+  rm -f "$MOCK/mullvad-wg"
+  cgi m2b vpn.mullvad.setup '{"account":"1234567890123456"}'
+  at_state "non-200 API response → account not accepted" 20 '.vpn.error | test("not accepted")'
+  mullvad_fixture
   cgi m3 vpn.mullvad.setup '{"account":"123"}'
   at_state "short account number → error" 6 '.vpn.error | test("16-digit")'
   cgi m4 vpn.mullvad.setup '{"account":"1234567890123456"}'
