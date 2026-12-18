@@ -55,6 +55,9 @@ stage() {
   extract_rootfs "$IMG" "$B/pristine"   # (which starts from an empty directory)
   mkdir -p "$B/pristine/tc-sim/shims" "$B/pristine/tc-sim/mock"
   cp -a files/. "$B/pristine/"   # what the next build ships in place of the image's copies
+  # the unit's identity is gitignored (whatever the builder baked): read it from the image
+  ID_HOST=$(jq -r .hostname "$B/pristine/etc/travelcat/unit.json")
+  ID_SSID=$(jq -r .ssid "$B/pristine/etc/travelcat/unit.json")
   ln -sf ../init.d/tc-ota "$B/pristine/etc/rc.d/S11tc-ota"   # what the ImageBuilder does for an overlay init script
   if [ ! -s "$TC_OTA_KEY" ]; then   # no release key here (another host): a throwaway pair, trusted by this sandbox only
     TC_OTA_KEY=$B/test.sec; export TC_OTA_KEY
@@ -147,7 +150,7 @@ reboot() {   # a reboot: tmpfs is gone, the flash (root) is not. $1 = the build 
 }
 logged() { grep -q -F -- "$1" "$B/mock/log"; }
 ap_up() {   # netifd's answer: one radio, its AP interface up
-  echo '{"radio0":{"up":true,"pending":false,"interfaces":[{"section":"default_radio0","ifname":"phy0-ap0","up":true,"config":{"mode":"ap","ssid":"Unit A express"}}]}}' > "$B/mock/ubus/wireless.json"
+  printf '{"radio0":{"up":true,"pending":false,"interfaces":[{"section":"default_radio0","ifname":"phy0-ap0","up":true,"config":{"mode":"ap","ssid":"%s"}}]}}\n' "$ID_SSID" > "$B/mock/ubus/wireless.json"
 }
 ap_down() { echo '{"radio0":{"up":false,"interfaces":[]}}' > "$B/mock/ubus/wireless.json"; }
 guestscript() {   # guestscript <tag> <script-text|@file>: what procd hands a booting box, then the script
@@ -521,7 +524,7 @@ EOF
   newrom $(( mine + 100 )) NEW-ROM-KEY
   tar -xzf "$B/mock/sysupgrade.tgz" -C "$B/rom"   # what preinit does with sysupgrade.tgz after the flash
   run_script "$B/rom" "$B/reboot.sh" --ro-bind "$WORK/radios.json" /inputs-radios.json
-  ck "identity" "$(ev host)/$(ev ssid)/$(ev enc)" "unit-a/Unit A express/Unit A express/none"
+  ck "identity" "$(ev host)/$(ev ssid)/$(ev enc)" "$ID_HOST/$ID_SSID/$ID_SSID/none"
   ck "the user's settings" "$(ev profile)" "quad9 basic The Smiths 1 0 1"
   ck "the joined network, key included" "$(ev sta)/$(ev uplink)" "Hilton Honors/hotel-psk-123/Hilton Honors/1"
   ck "the root password" "$(ev shadow)" 1

@@ -40,6 +40,10 @@ stage() {   # pristine: the image with this repo's files/ overlaid, first-booted
   rm -rf "$B/pristine"; mkdir -p "$B"
   extract_rootfs "$IMG" "$B/pristine"
   cp -a files/. "$B/pristine/"   # what the next build ships in place of the image's copies
+  # the unit's identity is gitignored (whatever the builder baked): read it from the image
+  ID_CAT=$(jq -r .cat_name "$B/pristine/etc/travelcat/unit.json")
+  ID_HOST=$(jq -r .hostname "$B/pristine/etc/travelcat/unit.json")
+  ID_SSID=$(jq -r .ssid "$B/pristine/etc/travelcat/unit.json")
   ln -sf ../init.d/tc-state "$B/pristine/etc/rc.d/S97tc-state"   # what the ImageBuilder does for an overlay init script
   prepare_inputs; guest_boot "" > "$B/guest-boot.sh"
   out=$(run_guest "$B/pristine" "$B/guest-boot.sh") || true
@@ -319,7 +323,7 @@ wifi() {   # wifi none | nosig | assoc [ssid] — what network.wireless status a
     sta='{"section":"trm_uplink1","ifname":"phy1-sta0","config":{"mode":"sta","ssid":"'"$ssid"'","network":["trm_wwan"]}}'
     if [[ $1 == assoc ]]; then echo '{"phyname":"phy1","signal":-52}' > "$MOCK/ubus/info.json"; else echo '{"phyname":"phy1","signal":-256}' > "$MOCK/ubus/info.json"; fi
   fi
-  printf '{"radio0":{"up":true,"pending":false,"interfaces":[{"section":"default_radio0","ifname":"phy0-ap0","config":{"mode":"ap","ssid":"Unit A express"}}]},"radio1":{"up":true,"pending":false,"interfaces":[%s]}}\n' "$sta" > "$MOCK/ubus/wireless.json"
+  printf '{"radio0":{"up":true,"pending":false,"interfaces":[{"section":"default_radio0","ifname":"phy0-ap0","config":{"mode":"ap","ssid":"%s"}}]},"radio1":{"up":true,"pending":false,"interfaces":[%s]}}\n' "$ID_SSID" "$sta" > "$MOCK/ubus/wireless.json"
 }
 scan_results() {   # two radios' iwinfo scan: same SSID on both bands, one hidden, one open network
   cat > "$MOCK/ubus/scan-radio0.json" <<'EOF'
@@ -401,7 +405,7 @@ scenario_walk() {
   ck "state.json carries the join/settings truth for the PWA" "$(sval '[.joining, .tier, .led_night, .family_name, .walkthrough_done] | map(tostring) | join(" ")')" "null simple false null false"
   ck "state.json carries the net-protect idle shape" "$(sval '[.uplink_trusted, .protection, .saved_networks, .blocklist.active, .blocklist.source, .blocklist.entries, .vpn.connected, .vpn.busy, .vpn.active, (.vpn.profiles|length)] | map(tostring) | join(" ")')" "null paused [] false off 0 false false null 0"
   ck "state.json carries the idle AP security + admin grant shape" "$(sval '[.wifi_password_set, .wifi_password_rev, .admin.unlocked, (.admin.seconds_left == 0)] | map(tostring) | join(" ")')" "false 0 false true"
-  ck "OFFLINE shape" "$(sval '[.uplink_ssid, .portal_url, .dns_profile, .dns_degraded, .update.available, .update.running, .cat] | map(tostring) | join(" ")')" "null null adguard false false false Unit A"
+  ck "OFFLINE shape" "$(sval '[.uplink_ssid, .portal_url, .dns_profile, .dns_degraded, .update.available, .update.running, .cat] | map(tostring) | join(" ")')" "null null adguard false false false $ID_CAT"
   ck "uptime is seconds since boot" "$(sval '(.uptime | type) + " " + (.uptime > 10 | tostring)')" "number true"
   has "engine start logged" 5 grep -q 'log: -t tc-state engine started' "$LOG"
 
@@ -582,7 +586,7 @@ scenario_actions() {
   ck "update.install without the slider: refused, nothing queued" "$OUT" '{"error":"admin","hint":"flip the side switch (60s)"}'
   cgi a10 speedtest '{}'; ck "an op no engine implements is not queued" "$OUT" '{"error":"unknown op"}'
   cgi a12 state '{}' GET
-  ck "GET state before any engine ran still answers a complete shape" "$(echo "$OUT" | jq -c '[.state, .walkthrough_done, .dns_profile, .cat, (.networks | length)]')" '["OFFLINE",false,"adguard","Unit A",2]'
+  ck "GET state before any engine ran still answers a complete shape" "$(echo "$OUT" | jq -c '[.state, .walkthrough_done, .dns_profile, .cat, (.networks | length)]')" "$(jq -cn --arg cat "$ID_CAT" '["OFFLINE",false,"adguard",$cat,2]')"
   ck "ten actions wait in the spool" "$(spool_count)" 10
   ck "spool files are private (a join carries a PSK)" "$(find "$SPOOL" -name '*.json' -perm /044 | wc -l)" 0
   ck "spool file is the JSON tc-state parses" "$(cat "$SPOOL"/*-walkthrough.done.json | jq -c '[.op, .body, (.ts | type)]')" '["walkthrough.done",{},"number"]'
@@ -749,7 +753,7 @@ scenario_api() {   # web/js/app.js is the contract: every field it reads and op 
   ck "…with the shapes it assumes: update flags, network rows, booleans" "$(echo "$body" | jq -c '[(.update | has("available") and has("running")), (.networks | map(has("ssid") and has("bars") and has("locked") and has("current")) | all), (.dns_degraded | type), (.walkthrough_done | type), (.led_night | type)]')" '[true,true,"boolean","boolean","boolean"]'
   ck "the engine's own values came through untouched" "$(echo "$body" | jq -c '{state, uplink_ssid, dns_profile, dns_degraded, cat}')" "$(jq -c '{state, uplink_ssid, dns_profile, dns_degraded, cat}' "$STATE")"
   ck "the uci the engine wrote came through" "$(echo "$body" | jq -c '{tier, family_name, walkthrough_done, led_night}')" '{"tier":"basic","family_name":"Miller","walkthrough_done":true,"led_night":false}'
-  ck "unit info came through" "$(echo "$body" | jq -c '{cat, display_name, hostname}')" '{"cat":"Unit A","display_name":"Unit A","hostname":"unit-a"}'
+  ck "unit info came through" "$(echo "$body" | jq -c '{cat, display_name, hostname}')" "$(jq -cn --arg cat "$ID_CAT" --arg host "$ID_HOST" '{cat:$cat, display_name:$cat, hostname:$host}')"
   ck "the connected network is marked" "$(echo "$body" | jq -c '.networks | map({ssid, current})')" '[{"ssid":"Hilton Honors","current":true},{"ssid":"Cafe Free","current":false}]'
   local op bad=''
   while IFS= read -r op; do
