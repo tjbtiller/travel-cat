@@ -37,7 +37,40 @@ const DEFAULTS = {
   vpn: { connected: false, busy: false, error: null, active: null, state: 'off', failed_id: null,
     action: { id: null, type: null, status: 'idle', profile_id: null, error: null }, profiles: [] },
   update: { available: false, count: 0, running: false },
+  storage: {
+    present: false, device: null, model: null, size: 0,
+    extroot: { configured: false, active: false, state: 'none', label: 'travelcat-extroot',
+      uuid: null, free: 0, error: null, busy: null },
+    extras: {
+      tailscale: { installed: false, connected: false, enabled: false, state: 'not_installed',
+        auth_url: null, error: null },
+      adguardhome: { installed: false, running: false },
+    },
+  },
 };
+function storageState(over = {}) {
+  const s = structuredClone(DEFAULTS.storage);
+  const { extroot, extras, ...rest } = over;
+  Object.assign(s, rest);
+  if (extroot) s.extroot = { ...s.extroot, ...extroot };
+  if (extras) {
+    s.extras = { ...s.extras, ...extras };
+    s.extras.tailscale = { ...structuredClone(DEFAULTS.storage.extras.tailscale), ...(extras.tailscale || {}) };
+    s.extras.adguardhome = { ...structuredClone(DEFAULTS.storage.extras.adguardhome), ...(extras.adguardhome || {}) };
+  }
+  return s;
+}
+function activeStorage(tsOver = {}, exOver = {}) {
+  return storageState({
+    present: true, device: 'sda', model: 'PNY USB 3.0 FD', size: 64000000000,
+    extroot: { configured: true, active: true, state: 'active', label: 'travelcat-extroot',
+      uuid: 'u-1', free: 63900000000, error: null, busy: null, ...exOver },
+    extras: {
+      tailscale: { installed: false, connected: false, enabled: false, state: 'not_installed',
+        auth_url: null, error: null, ...tsOver },
+    },
+  });
+}
 const dev = {
   state: structuredClone(DEFAULTS),
   doneDelayMs: 0, doneFailures: 0, joinDelayMs: 0, joinFailures: 0, stateFailures: 0,
@@ -51,6 +84,12 @@ const dev = {
   wifiPasswordPosts: 0, wifiClearPosts: 0, wifiFailures: 0, wifiEngineDelayMs: 500,
   lastWifiPassword: '',
   lastVpnSetup: null, lastImport: null, lastImportRid: '', importSeq: 0,
+  storageEnablePosts: 0, storageDisablePosts: 0, extrasInstallPosts: 0, extrasConnectPosts: 0,
+  extrasDisconnectPosts: 0, extrasRemovePosts: 0, rebootPosts: 0,
+  lastStorageEnable: null, lastExtrasInstall: null, lastExtrasRemove: null,
+  storageAdminRequired: true, storageEnableError: '', storageDisableError: '',
+  storageDelayMs: 700, extrasInstallError: '', extrasRemoveError: '', extrasDelayMs: 600,
+  extrasAuthUrl: 'https://login.tailscale.com/a/sim-login',
   timers: [],
 };
 function resetDev(over = {}) {
@@ -68,6 +107,12 @@ function resetDev(over = {}) {
     wifiPasswordPosts: 0, wifiClearPosts: 0, wifiFailures: 0, wifiEngineDelayMs: 500,
     lastWifiPassword: '',
     lastVpnSetup: null, lastImport: null, lastImportRid: '', importSeq: 0,
+    storageEnablePosts: 0, storageDisablePosts: 0, extrasInstallPosts: 0, extrasConnectPosts: 0,
+    extrasDisconnectPosts: 0, extrasRemovePosts: 0, rebootPosts: 0,
+    lastStorageEnable: null, lastExtrasInstall: null, lastExtrasRemove: null,
+    storageAdminRequired: true, storageEnableError: '', storageDisableError: '',
+    storageDelayMs: 700, extrasInstallError: '', extrasRemoveError: '', extrasDelayMs: 600,
+    extrasAuthUrl: 'https://login.tailscale.com/a/sim-login',
     timers: [],
   });
 }
@@ -152,7 +197,176 @@ const server = http.createServer((req, res) => {
         });
         return;
       }
-      if (op === 'network.scan' || op === 'portal.check' || op === 'update.check' || op === 'reboot') {
+      if (op === 'reboot') {
+        dev.rebootPosts++;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{"ok":true,"queued":true}');
+        return;
+      }
+      if (op === 'network.scan' || op === 'portal.check' || op === 'update.check') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{"ok":true,"queued":true}');
+        return;
+      }
+      if (op === 'storage.enable') {
+        dev.storageEnablePosts++;
+        dev.lastStorageEnable = body;
+        const st = dev.state.storage;
+        if (dev.storageAdminRequired && !dev.adminGranted) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end('{"error":"admin","hint":"flip the side switch (60s)"}');
+          return;
+        }
+        if (!st || body.confirm !== 'erase' || !/^sd[a-z]$/.test(String(body.device || ''))
+          || body.device !== st.device
+          || (body.size != null && Number(body.size) !== Number(st.size))) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end('{"error":"storage","hint":"That USB stick changed — close this and try again."}');
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{"ok":true,"queued":true}');
+        st.extroot.state = 'formatting'; st.extroot.busy = 'format'; st.extroot.error = null;
+        st.extroot.configured = false; st.extroot.active = false;
+        later(dev.storageDelayMs, () => {
+          const s2 = dev.state.storage;
+          if (!s2 || !s2.extroot) return;
+          s2.extroot.busy = null;
+          if (dev.storageEnableError) {
+            s2.extroot.state = 'error'; s2.extroot.error = dev.storageEnableError;
+            s2.extroot.configured = false; s2.extroot.active = false;
+          } else {
+            s2.extroot.state = 'reboot_required';
+            s2.extroot.configured = true; s2.extroot.active = false;
+          }
+        });
+        return;
+      }
+      if (op === 'storage.disable') {
+        dev.storageDisablePosts++;
+        if (dev.storageDisableError) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'storage', hint: dev.storageDisableError }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{"ok":true,"queued":true}');
+        const st = dev.state.storage;
+        if (st && st.extroot) {
+          st.extroot.error = null; st.extroot.busy = null;
+          if (st.extroot.active) {
+            st.extroot.state = 'reboot_required';
+          } else {
+            st.extroot.configured = false; st.extroot.active = false;
+            st.extroot.free = 0;
+            st.extroot.state = st.present ? 'offer' : 'none';
+          }
+        }
+        return;
+      }
+      if (op === 'extras.install') {
+        dev.extrasInstallPosts++;
+        dev.lastExtrasInstall = body;
+        const st = dev.state.storage;
+        const t = st && st.extras && st.extras.tailscale;
+        if (body.name !== 'tailscale') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'storage', hint: 'That extra isn’t available.' }));
+          return;
+        }
+        if (dev.state.state !== 'ONLINE') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'online', hint: 'No internet — connect Travel Cat to Wi-Fi first to download Tailscale (10 MB).' }));
+          return;
+        }
+        if (!st || !st.extroot || !st.extroot.active) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'storage', hint: 'Extra storage isn’t active yet — restart Travel Cat first.' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{"ok":true,"queued":true}');
+        st.extroot.busy = 'install';
+        t.error = null; t.state = 'connecting';
+        later(dev.extrasDelayMs, () => {
+          const s2 = dev.state.storage;
+          if (!s2 || !s2.extroot) return;
+          s2.extroot.busy = null;
+          const t2 = s2.extras.tailscale;
+          if (dev.extrasInstallError) {
+            t2.installed = false; t2.connected = false; t2.enabled = false;
+            t2.state = 'error'; t2.auth_url = null; t2.error = dev.extrasInstallError;
+          } else {
+            t2.installed = true; t2.enabled = true; t2.connected = false;
+            t2.state = 'needs_login'; t2.auth_url = dev.extrasAuthUrl; t2.error = null;
+          }
+        });
+        return;
+      }
+      if (op === 'extras.connect') {
+        dev.extrasConnectPosts++;
+        const st = dev.state.storage;
+        const t = st && st.extras && st.extras.tailscale;
+        if (body.name !== 'tailscale') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'storage', hint: 'That extra isn’t available.' }));
+          return;
+        }
+        if (dev.state.state !== 'ONLINE') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'online', hint: 'No internet — connect Travel Cat to Wi-Fi first to download Tailscale (10 MB).' }));
+          return;
+        }
+        if (!t || (!t.installed && t.state === 'not_installed')) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'storage', hint: 'Tailscale isn’t added yet.' }));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{"ok":true,"queued":true}');
+        t.error = null; t.state = 'connecting'; t.auth_url = null;
+        later(dev.extrasDelayMs, () => {
+          const t2 = dev.state.storage && dev.state.storage.extras && dev.state.storage.extras.tailscale;
+          if (!t2) return;
+          t2.state = 'needs_login'; t2.auth_url = dev.extrasAuthUrl;
+        });
+        return;
+      }
+      if (op === 'extras.disconnect') {
+        dev.extrasDisconnectPosts++;
+        const st = dev.state.storage;
+        const t = st && st.extras && st.extras.tailscale;
+        if (body.name !== 'tailscale' || !t) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'storage', hint: 'That extra isn’t available.' }));
+          return;
+        }
+        t.connected = false; t.enabled = false;
+        t.state = t.installed ? 'installed' : 'not_installed';
+        t.auth_url = null; t.error = null;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{"ok":true,"queued":true}');
+        return;
+      }
+      if (op === 'extras.remove') {
+        dev.extrasRemovePosts++;
+        dev.lastExtrasRemove = body;
+        if (dev.extrasRemoveError) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'storage', hint: dev.extrasRemoveError }));
+          return;
+        }
+        if (body.name !== 'tailscale') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'storage', hint: 'That extra isn’t available.' }));
+          return;
+        }
+        const st = dev.state.storage;
+        if (st) {
+          if (st.extroot) st.extroot.busy = null;
+          st.extras.tailscale = { installed: false, connected: false, enabled: false,
+            state: 'not_installed', auth_url: null, error: null };
+        }
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end('{"ok":true,"queued":true}');
         return;
@@ -952,6 +1166,195 @@ try {
   dev.updateInstallError = 1;
   dev.state.admin = { unlocked: true, seconds_left: 60 };
   ck('update.install admin refusal shows a plain unlock-timeout error', await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && !document.querySelector('#sheet-error').hidden && document.querySelector('#sheet-error').textContent.includes('unlock timed out')`, 6000, 100), await chrome.ev(`document.querySelector('#sheet-error').textContent`));
+
+  /* ===== K: extra storage — none, offer, admin-gated destructive format, busy, reboot ===== */
+  resetDev({ walkthrough_done: true, state: 'ONLINE', uplink_ssid: 'HomeNet', storage: storageState() });
+  await chrome.goto('/travelcat/#settings');
+  ck('storage none: quiet row in Settings, no Home chip', await chrome.waitFor(`document.querySelector('#storage-label').textContent === 'Extra storage' && document.querySelector('#storage-sub').textContent === 'No USB stick plugged in' && document.querySelector('#row-storage').dataset.tone === 'none' && document.querySelector('#storage-banner').hidden`, 3000), await chrome.ev(`document.querySelector('#row-storage').innerText`));
+  await chrome.ev(`document.querySelector('#row-storage').click()`);
+  ck('storage none: info sheet explains USB port and no automatic formatting', await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-title').textContent === 'Extra storage' && document.querySelector('#sheet-body').innerText.includes('No USB stick plugged in') && document.querySelector('#sheet-body').innerText.includes('only USB port') && document.querySelector('#sheet-body').innerText.includes('Nothing happens automatically')`, 2500), await chrome.ev(`document.querySelector('#sheet-body').innerText`));
+  await chrome.ev(`document.querySelector('#storage-close').click()`);
+  ck('storage none: nothing posted automatically', dev.storageEnablePosts === 0 && await chrome.ev(`document.querySelector('#sheet-backdrop').hidden`));
+
+  resetDev({ walkthrough_done: true, state: 'ONLINE', uplink_ssid: 'HomeNet',
+    storage: storageState({ present: true, device: 'sda', model: 'PNY USB 3.0 FD', size: 64000000000,
+      extroot: { state: 'offer' } }) });
+  await chrome.goto('/travelcat/#settings');
+  ck('storage offer: row shows model, size and Add features copy', await chrome.waitFor(`document.querySelector('#storage-label').textContent === 'Add features with this USB stick' && document.querySelector('#storage-sub').textContent === 'PNY USB 3.0 FD · 64 GB' && document.querySelector('#storage-banner').hidden`, 3000), await chrome.ev(`document.querySelector('#row-storage').innerText`));
+  await sleep(450);
+  ck('storage offer: detection alone never formats', dev.storageEnablePosts === 0);
+  await chrome.ev(`document.querySelector('#row-storage').click()`);
+  ck('storage offer: confirm sheet has exact stick, destructive warning and Erase & enable', await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-title').textContent === 'Add features with this USB stick' && document.querySelector('#storage-stick-line').textContent === 'PNY USB 3.0 FD · 64 GB' && document.querySelector('#sheet-body').innerText.includes('Everything on this stick will be erased') && document.querySelector('#sheet-body').innerText.includes('only USB port') && document.querySelector('#sheet-body').innerText.includes('Nothing happens automatically') && document.querySelector('#storage-erase-confirm').textContent === 'Erase & enable' && document.querySelector('#storage-cancel').textContent === 'Cancel'`, 2500), await chrome.ev(`document.querySelector('#sheet-body').innerText`));
+  await chrome.send('Emulation.setDeviceMetricsOverride', { width: 320, height: 300, deviceScaleFactor: 2, mobile: true });
+  await sheetFit('storage confirm');
+  await chrome.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 664, deviceScaleFactor: 2, mobile: true });
+  dev.adminGranted = false;
+  await chrome.ev(`document.querySelector('#storage-erase-confirm').click()`);
+  ck('storage enable requires admin: waits for side switch before posting', await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-title').textContent === 'One quick switch' && document.querySelector('#sheet-body').innerText.includes('Flip the switch on the side of Travel Cat') && document.querySelector('#storage-admin-wait').textContent.includes('Waiting for the side switch') && !!document.querySelector('#storage-admin-cancel')`, 2500) && dev.storageEnablePosts === 0, JSON.stringify({ posts: dev.storageEnablePosts }));
+  await chrome.ev(`document.querySelector('#storage-admin-cancel').click()`);
+  await sleep(250);
+  ck('storage enable cancel: closes sheet, posts nothing, no format', dev.storageEnablePosts === 0 && await chrome.ev(`document.querySelector('#sheet-backdrop').hidden`));
+  await chrome.ev(`document.querySelector('#row-storage').click()`);
+  await chrome.waitFor(`!!document.querySelector('#storage-erase-confirm')`, 2000);
+  await chrome.ev(`document.querySelector('#storage-erase-confirm').click()`);
+  await chrome.waitFor(`document.querySelector('#sheet-title').textContent === 'One quick switch'`, 2500);
+  dev.adminGranted = true;
+  dev.state.admin = { unlocked: true, seconds_left: 60 };
+  ck('storage enable posts device/size/confirm after side-switch grant', await chrome.waitFor(`!!document.querySelector('#storage-busy') && document.querySelector('#sheet-title').textContent === 'Setting up your USB stick' && document.querySelector('#sheet-body').innerText.includes('Setting up your USB stick') && document.querySelector('#sheet-body').innerText.includes('keep the stick plugged in')`, 5000) && dev.storageEnablePosts === 1 && dev.lastStorageEnable.device === 'sda' && dev.lastStorageEnable.size === 64000000000 && dev.lastStorageEnable.confirm === 'erase', JSON.stringify({ posts: dev.storageEnablePosts, body: dev.lastStorageEnable }));
+  ck('storage formatting: busy progress in detail sheet (aria-busy, spinner, no cancel)', await chrome.ev(`document.querySelector('#storage-sheet-body').getAttribute('aria-busy') === 'true' && document.querySelector('#storage-busy').textContent.includes('Setting up your USB stick') && !document.querySelector('#storage-erase-confirm')`));
+  ck('storage formatting → reboot_required: Restart Travel Cat offered', await chrome.waitFor(`document.querySelector('#sheet-title').textContent === 'Restart to turn on extras' && document.querySelector('#sheet-body').innerText.includes('Travel Cat will restart to finish') && document.querySelector('#storage-restart').textContent === 'Restart Travel Cat'`, 5000), await chrome.ev(`document.querySelector('#sheet-title').textContent`));
+  ck('storage reboot_required: settings row and home chip prompt restart', await chrome.ev(`document.querySelector('#storage-label').textContent === 'Restart to turn on extras' && !document.querySelector('#storage-banner').hidden && document.querySelector('#storage-banner-title').textContent === 'Restart to turn on extras'`), await chrome.ev(`document.querySelector('#storage-banner').innerText`));
+  await chrome.ev(`document.querySelector('#storage-restart').click()`);
+  ck('storage restart uses existing reboot op and returns home', await chrome.waitFor(`location.hash === '#home' && document.querySelector('#status-title').textContent === 'Back in a moment' && document.querySelector('#pill-text').textContent === 'Restarting…'`, 4000) && dev.rebootPosts === 1, JSON.stringify({ posts: dev.rebootPosts }));
+
+  /* ===== L: missing / active / stop / error storage states ===== */
+  resetDev({ walkthrough_done: true, state: 'ONLINE', uplink_ssid: 'HomeNet',
+    storage: storageState({ present: false, model: 'PNY USB 3.0 FD', size: 64000000000,
+      extroot: { configured: true, active: false, state: 'missing' } }) });
+  await chrome.goto('/travelcat/#home');
+  ck('storage missing: amber Home chip explains disconnected extras', await chrome.waitFor(`!document.querySelector('#storage-banner').hidden && document.querySelector('#storage-banner-title').textContent.includes('USB stick disconnected') && document.querySelector('#storage-banner-sub').textContent.includes('Plug it back in and restart Travel Cat')`, 3000), await chrome.ev(`document.querySelector('#storage-banner').innerText`));
+  await chrome.ev(`document.querySelector('#storage-banner').click()`);
+  ck('storage missing: sheet says router still works and offers Restart Travel Cat', await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-title').textContent === 'USB stick disconnected' && document.querySelector('#sheet-body').innerText.includes('USB stick disconnected — extras are off') && document.querySelector('#sheet-body').innerText.includes('Plug it back in and restart Travel Cat') && document.querySelector('#sheet-body').innerText.includes('still works normally') && document.querySelector('#storage-restart').textContent === 'Restart Travel Cat'`, 2500), await chrome.ev(`document.querySelector('#sheet-body').innerText`));
+  await chrome.ev(`document.querySelector('#storage-close').click()`);
+  await chrome.goto('/travelcat/#settings');
+  ck('storage missing: settings row is amber with plain copy', await chrome.waitFor(`document.querySelector('#storage-label').textContent === 'USB stick disconnected' && document.querySelector('#storage-sub').textContent.includes('plug it back in') && document.querySelector('#row-storage').dataset.tone === 'warn'`, 3000), await chrome.ev(`document.querySelector('#row-storage').innerText`));
+
+  resetDev({ walkthrough_done: true, state: 'ONLINE', uplink_ssid: 'HomeNet',
+    storage: storageState({ present: true, device: 'sda', model: 'PNY USB 3.0 FD', size: 64000000000,
+      extroot: { configured: true, active: false, state: 'reboot_required' } }) });
+  await chrome.goto('/travelcat/#settings');
+  ck('storage reboot_required (stick inserted after boot): row says Restart to turn on extras', await chrome.waitFor(`document.querySelector('#storage-label').textContent === 'Restart to turn on extras' && !document.querySelector('#storage-banner').hidden && document.querySelector('#storage-banner-sub').textContent.includes('Restart Travel Cat')`, 3000), await chrome.ev(`document.querySelector('#row-storage').innerText`));
+
+  resetDev({ walkthrough_done: true, state: 'ONLINE', uplink_ssid: 'HomeNet', storage: activeStorage() });
+  await chrome.goto('/travelcat/#settings');
+  ck('storage active: row shows active + free space and Home chip is quiet', await chrome.waitFor(`document.querySelector('#storage-label').textContent === 'Extra storage active' && document.querySelector('#storage-sub').textContent === 'PNY USB 3.0 FD · 63.9 GB free' && document.querySelector('#row-storage').dataset.tone === 'on' && document.querySelector('#storage-banner').hidden`, 3000), await chrome.ev(`document.querySelector('#row-storage').innerText`));
+  await chrome.ev(`document.querySelector('#row-storage').click()`);
+  ck('storage active: sheet lists free space, port note, honest experimental Tailscale, restart/stop', await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-title').textContent === 'Extra storage' && document.querySelector('#storage-active-line').textContent === 'Extra storage active · 63.9 GB free' && document.querySelector('#sheet-body').innerText.includes('only USB port') && document.querySelector('#storage-tailscale').innerText.includes('Experimental') && document.querySelector('#storage-tailscale-caveat').textContent.includes('Needs internet (downloads 10 MB)') && document.querySelector('#storage-tailscale-caveat').textContent.includes('This uses a lot of Travel Cat’s memory and may make it slow') && !!document.querySelector('#storage-add-tailscale') && !!document.querySelector('#storage-restart-sheet') && !!document.querySelector('#storage-stop') && !/AdGuard Home|Pi-hole/i.test(document.querySelector('#sheet-body').innerText)`, 3000), await chrome.ev(`document.querySelector('#storage-tailscale').innerText`));
+  await chrome.send('Emulation.setDeviceMetricsOverride', { width: 320, height: 300, deviceScaleFactor: 2, mobile: true });
+  await sleep(320);
+  const activeFit = JSON.parse(await chrome.ev(`(() => { const s = document.querySelector('#sheet'); s.scrollTop = 0; const title = document.querySelector('#sheet-title').getBoundingClientRect(); const sr = s.getBoundingClientRect(); s.scrollTop = s.scrollHeight; const stop = document.querySelector('#storage-stop').getBoundingClientRect(); const close = document.querySelector('#storage-close').getBoundingClientRect(); const small = [...document.querySelectorAll('#sheet button, #sheet a.btn')].filter((e) => e.offsetParent !== null).map((e) => { const r = e.getBoundingClientRect(); return [e.id || e.textContent.trim().slice(0, 12), Math.round(r.width), Math.round(r.height)]; }).filter((x) => x[2] < 44); return JSON.stringify({ sw: document.documentElement.scrollWidth, iw: window.innerWidth, ssw: s.scrollWidth, scw: s.clientWidth, titleTop: Math.round(title.top), stopBottom: Math.round(stop.bottom), closeBottom: Math.round(close.bottom), sheetBottom: Math.round(sr.bottom), vh: window.innerHeight, small }); })()`));
+  ck('storage active sheet fits 320x300: title/actions reachable, no overflow, 44px targets', activeFit.sw <= activeFit.iw + 1 && activeFit.ssw <= activeFit.scw + 1 && activeFit.titleTop >= 0 && activeFit.stopBottom <= activeFit.sheetBottom + 1 && activeFit.closeBottom <= activeFit.sheetBottom + 1 && activeFit.sheetBottom <= activeFit.vh + 1 && activeFit.small.length === 0, JSON.stringify(activeFit));
+  await chrome.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 664, deviceScaleFactor: 2, mobile: true });
+  await chrome.ev(`document.querySelector('#storage-stop').click()`);
+  ck('storage stop confirm explains nothing is erased', await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-title').textContent === 'Stop using this stick?' && document.querySelector('#sheet-body').innerText.includes('Nothing on the USB stick is erased') && document.querySelector('#sheet-body').innerText.includes('Tailscale') && document.querySelector('#storage-disable-btn').textContent === 'Stop using this stick'`, 2500), await chrome.ev(`document.querySelector('#sheet-body').innerText`));
+  dev.storageDisableError = 'That stick is busy — wait a moment and try again.';
+  await chrome.ev(`document.querySelector('#storage-disable-btn').click()`);
+  ck('storage stop failure shows plain error in sheet and allows retry', await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && !document.querySelector('#sheet-error').hidden && document.querySelector('#sheet-error').textContent.includes('busy') && !document.querySelector('#storage-disable-btn').disabled`, 4000), await chrome.ev(`document.querySelector('#sheet-error').textContent`));
+  dev.storageDisableError = '';
+  await chrome.ev(`document.querySelector('#storage-disable-btn').click()`);
+  ck('storage stop posts storage.disable and shows restart-to-finish pending disable', await chrome.waitFor(`document.querySelector('#sheet-backdrop').hidden && document.querySelector('#storage-label').textContent === 'Restart to finish stopping extras' && document.querySelector('#storage-banner-title').textContent === 'Restart to finish stopping extras'`, 5000) && dev.storageDisablePosts === 2, JSON.stringify({ posts: dev.storageDisablePosts, row: await chrome.ev(`document.querySelector('#storage-label').textContent`) }));
+
+  resetDev({ walkthrough_done: true, state: 'ONLINE', uplink_ssid: 'HomeNet',
+    storage: storageState({ present: true, device: 'sda', model: 'PNY USB 3.0 FD', size: 64000000000,
+      extroot: { configured: false, active: false, state: 'error', error: 'mkfs failed: format failed' } }) });
+  await chrome.goto('/travelcat/#settings');
+  ck('storage error: settings row and Home chip show plain message', await chrome.waitFor(`document.querySelector('#storage-label').textContent === 'Extra storage needs attention' && document.querySelector('#storage-sub').textContent === 'That stick could not be formatted — try another USB stick.' && document.querySelector('#row-storage').dataset.tone === 'error' && !document.querySelector('#storage-banner').hidden && document.querySelector('#storage-banner-sub').textContent.includes('could not be formatted')`, 3000), await chrome.ev(`document.querySelector('#row-storage').innerText`));
+  await chrome.ev(`document.querySelector('#row-storage').click()`);
+  ck('storage error: sheet shows plain alert message and offers erase & try again', await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-title').textContent === 'Extra storage needs attention' && document.querySelector('#storage-error-text').textContent === 'That stick could not be formatted — try another USB stick.' && document.querySelector('#storage-error-text').getAttribute('role') === 'alert' && document.querySelector('#storage-retry-enable').textContent === 'Erase & try again'`, 2500), await chrome.ev(`document.querySelector('#sheet-body').innerText`));
+  await chrome.ev(`document.querySelector('#storage-close').click()`);
+
+  resetDev({ walkthrough_done: true, state: 'ONLINE', uplink_ssid: 'HomeNet',
+    storage: storageState({ present: true, device: 'sda', model: 'PNY USB 3.0 FD', size: 64000000000,
+      extroot: { state: 'offer' } }) });
+  dev.adminGranted = true; dev.storageDelayMs = 250; dev.storageEnableError = 'mkfs failed: exit code 1';
+  await chrome.goto('/travelcat/#settings');
+  await chrome.waitFor(`document.querySelector('#storage-label').textContent === 'Add features with this USB stick'`, 3000);
+  await chrome.ev(`document.querySelector('#row-storage').click()`);
+  await chrome.waitFor(`!!document.querySelector('#storage-erase-confirm')`, 2000);
+  await chrome.ev(`document.querySelector('#storage-erase-confirm').click()`);
+  ck('storage format failure after POST lands on plain error sheet with retry', await chrome.waitFor(`document.querySelector('#sheet-title').textContent === 'Extra storage needs attention' && document.querySelector('#storage-error-text').textContent === 'That stick could not be formatted — try another USB stick.' && !!document.querySelector('#storage-retry-enable')`, 5000) && dev.storageEnablePosts === 1, JSON.stringify({ posts: dev.storageEnablePosts, title: await chrome.ev(`document.querySelector('#sheet-title').textContent`) }));
+  await chrome.ev(`document.querySelector('#storage-close').click()`);
+
+  /* ===== M: Tailscale extra — ONLINE gate, install, sign-in URL, connect, disconnect, remove, errors ===== */
+  resetDev({ walkthrough_done: true, state: 'OFFLINE', uplink_ssid: null, storage: activeStorage() });
+  await chrome.goto('/travelcat/#settings');
+  await chrome.waitFor(`document.querySelector('#storage-label').textContent === 'Extra storage active'`, 3000);
+  await chrome.ev(`document.querySelector('#row-storage').click()`);
+  await chrome.waitFor(`!!document.querySelector('#storage-add-tailscale')`, 2000);
+  await chrome.ev(`document.querySelector('#storage-add-tailscale').click()`);
+  ck('Tailscale install sheet (offline): ONLINE gate, 10 MB and memory caveat', await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-title').textContent === 'Add Tailscale' && document.querySelector('#sheet-body').innerText.includes('Needs internet (downloads 10 MB)') && document.querySelector('#sheet-body').innerText.includes('This uses a lot of Travel Cat’s memory and may make it slow') && document.querySelector('#tailscale-offline-note').textContent.includes('No internet — connect Travel Cat to Wi-Fi first to download Tailscale (10 MB)') && document.querySelector('#tailscale-install-btn').disabled && document.querySelector('#tailscale-install-btn').textContent === 'Connect to Wi-Fi first' && !!document.querySelector('#tailscale-goto-wifi')`, 2500), await chrome.ev(`document.querySelector('#sheet-body').innerText`));
+  ck('Tailscale offline: cannot tap to install', dev.extrasInstallPosts === 0);
+  await chrome.ev(`document.querySelector('#tailscale-cancel').click()`);
+  dev.state.state = 'ONLINE'; dev.state.uplink_ssid = 'HomeNet';
+  await chrome.goto('/travelcat/#settings');
+  await chrome.waitFor(`document.querySelector('#storage-label').textContent === 'Extra storage active'`, 3000);
+  await chrome.ev(`document.querySelector('#row-storage').click()`);
+  await chrome.waitFor(`!!document.querySelector('#storage-add-tailscale')`, 2000);
+  await chrome.ev(`document.querySelector('#storage-add-tailscale').click()`);
+  await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-title').textContent === 'Add Tailscale' && !document.querySelector('#tailscale-install-btn').disabled`, 2500);
+  await chrome.send('Emulation.setDeviceMetricsOverride', { width: 320, height: 300, deviceScaleFactor: 2, mobile: true });
+  await sheetFit('Tailscale install');
+  await chrome.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 664, deviceScaleFactor: 2, mobile: true });
+  await chrome.ev(`document.querySelector('#tailscale-install-btn').click()`);
+  ck('Tailscale install posts extras.install {name:tailscale} and shows busy progress in detail sheet', await chrome.waitFor(`document.querySelector('#sheet-title').textContent === 'Extra storage' && !!document.querySelector('#storage-tailscale-busy') && document.querySelector('#storage-tailscale-busy').textContent.includes('Adding Tailscale') && document.querySelector('#storage-tailscale-status').textContent === 'Adding…'`, 3000) && dev.extrasInstallPosts === 1 && dev.lastExtrasInstall.name === 'tailscale' && dev.state.storage.extroot.busy === 'install', JSON.stringify({ posts: dev.extrasInstallPosts, body: dev.lastExtrasInstall }));
+  ck('Tailscale install returns sign-in URL + link with honest caveat', await chrome.waitFor(`!!document.querySelector('#storage-auth-url') && document.querySelector('#storage-auth-url').textContent === 'https://login.tailscale.com/a/sim-login' && !!document.querySelector('#storage-auth-link') && document.querySelector('#storage-auth-link').getAttribute('href') === 'https://login.tailscale.com/a/sim-login' && document.querySelector('#storage-tailscale-status').textContent === 'Needs sign-in' && document.querySelector('#storage-tailscale-caveat').textContent.includes('may make it slow')`, 6000), await chrome.ev(`document.querySelector('#storage-tailscale').innerText`));
+  const tinyQr = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  dev.state.storage.extras.tailscale.qr = tinyQr;
+  ck('Tailscale sign-in QR renders when state carries an optional QR image', await chrome.waitFor(`!!document.querySelector('#storage-auth-qr') && document.querySelector('#storage-auth-qr').getAttribute('src').startsWith('data:image/png') && document.querySelector('#storage-auth-qr').getAttribute('alt') === 'Tailscale sign-in QR code'`, 4000), await chrome.ev(`document.querySelector('#storage-tailscale').innerText`));
+  delete dev.state.storage.extras.tailscale.qr;
+  await chrome.ev(`document.querySelector('#storage-connect-tailscale').click()`);
+  ck('Tailscale connect sheet restates ONLINE/memory caveats', await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-title').textContent === 'Connect Tailscale' && document.querySelector('#tailscale-install-btn').textContent === 'Connect Tailscale' && document.querySelector('#sheet-body').innerText.includes('Needs internet (downloads 10 MB)') && document.querySelector('#sheet-body').innerText.includes('memory')`, 2500), await chrome.ev(`document.querySelector('#sheet-body').innerText`));
+  await chrome.ev(`document.querySelector('#tailscale-install-btn').click()`);
+  ck('Tailscale connect posts extras.connect and shows connecting state', await chrome.waitFor(`document.querySelector('#sheet-title').textContent === 'Extra storage' && !!document.querySelector('#storage-tailscale-busy') && document.querySelector('#storage-tailscale-busy').textContent.includes('Connecting Tailscale')`, 3000) && dev.extrasConnectPosts === 1, JSON.stringify({ posts: dev.extrasConnectPosts }));
+  ck('Tailscale connect returns a fresh sign-in link', await chrome.waitFor(`!!document.querySelector('#storage-auth-url') && document.querySelector('#storage-auth-url').textContent === 'https://login.tailscale.com/a/sim-login'`, 5000), await chrome.ev(`document.querySelector('#sheet-body').innerText`));
+  dev.state.storage.extras.tailscale.connected = true;
+  dev.state.storage.extras.tailscale.enabled = true;
+  dev.state.storage.extras.tailscale.state = 'connected';
+  dev.state.storage.extras.tailscale.auth_url = null;
+  ck('Tailscale connected state shows connected + Disconnect + Remove', await chrome.waitFor(`document.querySelector('#storage-tailscale-status').textContent === 'Connected' && document.querySelector('#storage-tailscale-state').textContent.includes('Tailscale is connected') && !!document.querySelector('#storage-disconnect-tailscale') && !!document.querySelector('#storage-remove-tailscale') && !document.querySelector('#storage-connect-tailscale')`, 4000), await chrome.ev(`document.querySelector('#storage-tailscale').innerText`));
+  await chrome.ev(`document.querySelector('#storage-disconnect-tailscale').click()`);
+  ck('Disconnect Tailscale posts extras.disconnect and returns to Connected/Remove controls as added', await chrome.waitFor(`document.querySelector('#storage-tailscale-status').textContent === 'Added' && !!document.querySelector('#storage-connect-tailscale') && !!document.querySelector('#storage-remove-tailscale')`, 5000) && dev.extrasDisconnectPosts === 1, JSON.stringify({ disc: dev.extrasDisconnectPosts, status: await chrome.ev(`document.querySelector('#storage-tailscale-status').textContent`) }));
+  await chrome.ev(`document.querySelector('#storage-remove-tailscale').click()`);
+  ck('Remove Tailscale opens explicit confirm (nothing posts automatically)', await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-title').textContent === 'Remove Tailscale?' && document.querySelector('#sheet-body').innerText.includes('turned off and removed from the USB stick') && !!document.querySelector('#tailscale-remove-btn')`, 2500) && dev.extrasRemovePosts === 0, await chrome.ev(`document.querySelector('#sheet-body').innerText`));
+  await chrome.send('Emulation.setDeviceMetricsOverride', { width: 320, height: 300, deviceScaleFactor: 2, mobile: true });
+  await sheetFit('Tailscale remove confirm');
+  await chrome.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 664, deviceScaleFactor: 2, mobile: true });
+  await chrome.ev(`document.querySelector('#tailscale-remove-cancel').click()`);
+  ck('Tailscale remove cancel closes without posting', await chrome.ev(`document.querySelector('#sheet-backdrop').hidden`) && dev.extrasRemovePosts === 0);
+  await chrome.ev(`document.querySelector('#row-storage').click()`);
+  await chrome.waitFor(`!!document.querySelector('#storage-remove-tailscale')`, 2500);
+  await chrome.ev(`document.querySelector('#storage-remove-tailscale').click()`);
+  await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-title').textContent === 'Remove Tailscale?'`, 2000);
+  await chrome.ev(`document.querySelector('#tailscale-remove-btn').click()`);
+  ck('Remove Tailscale posts extras.remove and restores Not added', await chrome.waitFor(`document.querySelector('#sheet-title').textContent === 'Extra storage' && document.querySelector('#storage-tailscale-status').textContent === 'Not added' && !!document.querySelector('#storage-add-tailscale') && !document.querySelector('#storage-remove-tailscale')`, 5000) && dev.extrasRemovePosts === 1 && dev.lastExtrasRemove.name === 'tailscale' && dev.state.storage.extras.tailscale.installed === false, JSON.stringify({ rem: dev.extrasRemovePosts, status: await chrome.ev(`document.querySelector('#storage-tailscale-status').textContent`) }));
+  dev.extrasInstallError = 'No internet — connect Travel Cat to Wi-Fi first to download Tailscale (10 MB)';
+  await chrome.ev(`document.querySelector('#storage-add-tailscale').click()`);
+  await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-title').textContent === 'Add Tailscale' && !document.querySelector('#tailscale-install-btn').disabled`, 2500);
+  await chrome.ev(`document.querySelector('#tailscale-install-btn').click()`);
+  ck('Tailscale install engine error surfaces in plain words in the card and allows retry', await chrome.waitFor(`document.querySelector('#sheet-title').textContent === 'Extra storage' && !!document.querySelector('#storage-tailscale-error') && document.querySelector('#storage-tailscale-error').textContent === 'No internet — connect Travel Cat to Wi-Fi first to download Tailscale (10 MB).' && document.querySelector('#storage-tailscale-status').textContent === 'Didn’t work' && !document.querySelector('#storage-add-tailscale').disabled`, 7000), await chrome.ev(`document.querySelector('#storage-tailscale').innerText`));
+  dev.extrasInstallError = '';
+  await chrome.ev(`document.querySelector('#storage-add-tailscale').click()`);
+  await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-title').textContent === 'Add Tailscale'`, 2000);
+  dev.state.state = 'OFFLINE';
+  await chrome.ev(`document.querySelector('#tailscale-install-btn').click()`);
+  ck('Tailscale server refusal (went offline) shows plain error in sheet and keeps retry enabled', await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && !document.querySelector('#sheet-error').hidden && document.querySelector('#sheet-error').textContent === 'No internet — connect Travel Cat to Wi-Fi first to download Tailscale (10 MB).' && !document.querySelector('#tailscale-install-btn').disabled`, 4000), await chrome.ev(`document.querySelector('#sheet-error').textContent`));
+  await chrome.ev(`document.querySelector('#tailscale-cancel').click()`);
+
+  /* ===== N: Tailscale vs WireGuard mutual exclusion both directions ===== */
+  resetDev({ walkthrough_done: true, state: 'ONLINE', uplink_ssid: 'HomeNet', storage: activeStorage(),
+    vpn: { connected: true, busy: false, error: null, active: 'home', state: 'connected', failed_id: null,
+      action: { id: null, type: null, status: 'idle', profile_id: null, error: null },
+      profiles: [{ id: 'home', provider: 'wireguard', name: 'Home', active: true, connected: true, endpoint: 'vpn.example.net:51820', country: null }] } });
+  await chrome.goto('/travelcat/#settings');
+  await chrome.waitFor(`document.querySelector('#storage-label').textContent === 'Extra storage active'`, 3000);
+  await chrome.ev(`document.querySelector('#row-storage').click()`);
+  await chrome.waitFor(`!!document.querySelector('#storage-add-tailscale')`, 2000);
+  await chrome.ev(`document.querySelector('#storage-add-tailscale').click()`);
+  ck('Tailscale install with active VPN warns they are mutually exclusive', await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && !!document.querySelector('#tailscale-vpn-warn') && document.querySelector('#tailscale-vpn-warn').textContent.includes('Home VPN is on') && document.querySelector('#tailscale-vpn-warn').textContent.includes('can’t run at the same time') && document.querySelector('#tailscale-install-btn').textContent === 'Turn off VPN & add Tailscale'`, 2500), await chrome.ev(`document.querySelector('#sheet-body').innerText`));
+  await chrome.ev(`document.querySelector('#tailscale-install-btn').click()`);
+  ck('Confirming Tailscale install turns off WireGuard first, then installs Tailscale', await chrome.waitFor(`document.querySelector('#sheet-title').textContent === 'Extra storage' && document.querySelector('#storage-tailscale-status').textContent === 'Adding…'`, 4000) && dev.vpnDisconnectPosts === 1 && dev.extrasInstallPosts === 1 && dev.state.vpn.connected === false && dev.state.vpn.active === null, JSON.stringify({ disc: dev.vpnDisconnectPosts, inst: dev.extrasInstallPosts, vpn: dev.state.vpn }));
+
+  resetDev({ walkthrough_done: true, state: 'ONLINE', uplink_ssid: 'HomeNet',
+    storage: activeStorage({ installed: true, connected: true, enabled: true, state: 'connected', auth_url: null }),
+    vpn: { connected: false, busy: false, error: null, active: null, state: 'off', failed_id: null,
+      action: { id: null, type: null, status: 'idle', profile_id: null, error: null },
+      profiles: [{ id: 'home', provider: 'wireguard', name: 'Home', active: false, connected: false, endpoint: 'vpn.example.net:51820', country: null }] } });
+  await chrome.goto('/travelcat/#vpn');
+  await chrome.waitFor(`document.querySelectorAll('#vpn-profiles .vpn-profile').length === 1`, 3000);
+  await chrome.ev(`document.querySelector('#vpn-profiles .vpn-actions button[aria-label="Connect Home"]').click()`);
+  ck('VPN connect while Tailscale is on asks to turn off Tailscale first', await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-title').textContent === 'Turn off Tailscale first?' && document.querySelector('#sheet-body').innerText.includes('Tailscale and a VPN can’t run at the same time') && document.querySelector('#sheet-body').innerText.includes('Home') && document.querySelector('#vpn-conflict-btn').textContent === 'Turn off Tailscale & connect'`, 2500), await chrome.ev(`document.querySelector('#sheet-body').innerText`));
+  await chrome.ev(`document.querySelector('#vpn-conflict-btn').click()`);
+  ck('Confirming conflict removes Tailscale then connects the VPN', await chrome.waitFor(`document.querySelector('#sheet-backdrop').hidden && document.querySelector('#vpn-headline').textContent === 'VPN is on' && document.querySelector('#vpn-summary').textContent.includes('Connected via Home')`, 6000) && dev.extrasRemovePosts === 1 && dev.vpnConnectPosts === 1 && dev.state.vpn.connected === true && dev.state.storage.extras.tailscale.installed === false, JSON.stringify({ rem: dev.extrasRemovePosts, conn: dev.vpnConnectPosts, vpn: dev.state.vpn.connected, ts: dev.state.storage.extras.tailscale }));
 } finally {
   const errs = chrome.errors.filter((e) => !/Failed to load resource|ERR_EMPTY_RESPONSE|ERR_CONNECTION/.test(e));
   ck('no JS exceptions / CSP errors', errs.length === 0, errs.join(' || '));
