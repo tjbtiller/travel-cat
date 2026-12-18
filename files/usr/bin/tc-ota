@@ -54,7 +54,7 @@ WORK=/tmp/travelcat-ota
 IMG=$WORK/image.bin
 MEMINFO=${TC_OTA_MEMINFO:-/proc/meminfo}
 
-DEFAULT_URL='https://github.com/tjbtiller/travel-cat-ota/releases/download'
+DEFAULT_URL='https://github.com/tjbtiller/travel-cat/releases/download'
 HOUR=${TC_OTA_HOUR:-$(uci -q get travelcat.config.ota_hour 2>/dev/null)}
 HOUR=${HOUR:-3}                    # quiet hour, local time
 JITTER=${TC_OTA_JITTER:-540}       # random extra seconds inside that hour
