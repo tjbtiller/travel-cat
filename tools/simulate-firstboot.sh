@@ -196,6 +196,11 @@ ck "dnsmasq cache 4096" "$(uci -q get dhcp.@dnsmasq[0].cachesize)" 4096
 ck "wifi legacy 802.11b rates off" "$(uci -q get wireless.radio0.legacy_rates)/$(uci -q get wireless.radio1.legacy_rates)" "0/0"
 ck "AP DTIM period 3" "$(uci -q get wireless.default_radio0.dtim_period)/$(uci -q get wireless.default_radio1.dtim_period)" "3/3"
 ck "/luci/ target exists" "$([ -e /www/luci ] && echo yes || echo no)" yes
+ck "extroot tools baked (block, e2fsprogs, sfdisk)" "$([ -x /sbin/block ] && echo 1 || echo 0)$([ -x /usr/sbin/mke2fs ] && echo 1 || echo 0)$([ -x /usr/sbin/e2fsck ] && echo 1 || echo 0)$([ -x /usr/sbin/sfdisk ] && echo 1 || echo 0)" 1111
+ck "extroot kmods baked (usb-storage, uas, ext4, tun)" "$(ls /lib/modules/*/usb-storage.ko /lib/modules/*/uas.ko /lib/modules/*/ext4.ko /lib/modules/*/tun.ko 2>/dev/null | wc -l | tr -d ' ')" 4
+ck "preinit module lists cover usb-storage + ext4" "$([ -e /etc/modules-boot.d/usb-storage ] && [ -e /etc/modules-boot.d/30-fs-ext4 ] && echo yes || echo no)" yes
+ck "fstab baked option (a): anon_mount 0, delay_root 5, label fallback" "$(uci -q get fstab.global.anon_mount)/$(uci -q get fstab.global.delay_root)/$(uci -q get fstab.extroot.label)/$(uci -q get fstab.extroot.target)/$(uci -q get fstab.extroot.enabled)" "0/5/travelcat-extroot//overlay/1"
+ck "baked /etc/config/fstab entry does not mark storage configured on a stickless boot" "$(uci -q get travelcat.config.storage_enabled)" ""
 ck "sysupgrade keep list: the cat's own state only, never the image's files" "$(grep -v '^#' /lib/upgrade/keep.d/travelcat 2>/dev/null | tr '\n' ' ')" "/etc/config/travelcat /etc/travelcat/ota-state.json "
 
 echo "[5/5] tc-api as CGI"
@@ -208,6 +213,8 @@ if [ "$MODE" = identity ]; then
   ck "state hostname"  "$(echo "$s" | jq -r .hostname)" "$TC_HOSTNAME"
 fi
 ck "state dns/tier defaults" "$(echo "$s" | jq -r '"\(.dns_profile)/\(.tier)"')" adguard/simple
+ck "state storage defaults (no stick, not configured)" "$(echo "$s" | jq -r '"\(.storage.present)/\(.storage.extroot.state)/\(.storage.extroot.configured)/\(.storage.extras.tailscale.state)"')" "false/none/false/not_installed"
+ck "first boot runs no storage action" "$([ -e /var/run/travelcat/storage.status ] && echo yes || echo no)" no
 r=$(REQUEST_METHOD=POST QUERY_STRING=op=walkthrough.done /www/cgi-bin/tc-api 2>/dev/null | tail -n 1)
 ck "POST walkthrough.done queued" "$r" '{"ok":true,"queued":true}'
 /usr/bin/tc-state drain   # the CGI runs unprivileged: only the engine commits uci

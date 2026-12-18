@@ -25,7 +25,7 @@ cd "$(dirname "$0")/.."
 
 IMG=${TRAVELCAT_SIM_IMAGE:-$PWD/images/travelcat-$(sed -n 's/^OPENWRT=//p' tools/build-image.sh)-unit-A-sysupgrade.bin}
 # the design's intervals are 10 s / 60 s / 60 s / 30 s; the engine takes them from the environment
-TICK=1 PROBE_EVERY=3 DOH_EVERY=3 SCAN_EVERY=4 JOIN_TIMEOUT=3 VPN_TIMEOUT=4
+TICK=1 PROBE_EVERY=3 DOH_EVERY=3 SCAN_EVERY=4 JOIN_TIMEOUT=3 VPN_TIMEOUT=4 TAILSCALE_TIMEOUT=4
 
 # The namespace, the qemu registration, the sandbox and the first-boot code are simulate-firstboot.sh's.
 # shellcheck source=tools/simulate-firstboot.sh
@@ -51,7 +51,7 @@ stage() {   # pristine: the image with this repo's files/ overlaid, first-booted
   echo "$out" | grep -E '^  FAIL' || true
   echo "$out" | tail -n 1 | grep -q 'fail=0$' || { echo "first boot failed — fix that first" >&2; exit 1; }
   sed -i "s/^\toption walkthrough_done '1'$/\toption walkthrough_done '0'/" "$B/pristine/etc/config/travelcat"   # re-armed
-  mkdir -p "$B/pristine/tc-sim/shims" "$B/pristine/tc-sim/mock"
+  mkdir -p "$B/pristine/tc-sim/shims" "$B/pristine/tc-sim/mock" "$B/pristine/tc-sim/sys/block"
   for s in dnsmasq https-dns-proxy travelmate firewall; do
     printf '#!/bin/sh\nexec /tc-sim/shims/initd %s "$@"\n' "$s" > "$B/pristine/etc/init.d/$s"; chmod 755 "$B/pristine/etc/init.d/$s"
   done
@@ -234,14 +234,138 @@ EOF
 #!/bin/sh
 # Scripted apk. `update` fails when $M/apk-update says fail; `list --upgradable` and `info` answer
 # from $M/upgradable and $M/installed in apk's own "name-version arch {repo} (licence) [tags]" shape.
+# add/del tailscale installs/removes a stub command + init script (the real apk does the same).
 M=/tc-sim/mock
 case $1 in
 update) echo "apk update" >> "$M/log"; [ "$(cat "$M/apk-update" 2>/dev/null)" != fail ] ;;
 list) echo "apk list $2" >> "$M/log"; cat "$M/upgradable" 2>/dev/null ;;
 info) cat "$M/installed" 2>/dev/null ;;
 upgrade) shift; echo "apk upgrade $*" >> "$M/log"; sleep 4; echo 0 ;;
+	add)
+	shift; echo "apk add $*" >> "$M/log"
+	if [ -f "$M/slow-apk" ]; then sleep "$(cat "$M/slow-apk" 2>/dev/null || echo 3)"; fi
+	[ -f "$M/apk-add-fail" ] && exit 1
+	pkg=''
+	for a in "$@"; do case "$a" in -*) ;; *) pkg=$a ;; esac; done
+	if [ "$pkg" = tailscale ]; then
+		mkdir -p /usr/sbin /etc/init.d /etc/rc.d
+		printf '#!/bin/sh\nexec /tc-sim/shims/tailscale "$@"\n' > /usr/sbin/tailscale
+		cp /usr/sbin/tailscale /usr/sbin/tailscaled
+		chmod 755 /usr/sbin/tailscale /usr/sbin/tailscaled
+		cat > /etc/init.d/tailscale <<'TSEOF'
+#!/bin/sh
+case "$1" in
+enable) ln -sf ../init.d/tailscale /etc/rc.d/S90tailscale ;;
+disable) rm -f /etc/rc.d/S??tailscale ;;
+esac
+exec /tc-sim/shims/initd tailscale "$@"
+TSEOF
+		chmod 755 /etc/init.d/tailscale
+	fi
+	exit 0 ;;
+del)
+	shift; echo "apk del $*" >> "$M/log"
+	rm -f /usr/sbin/tailscale /usr/sbin/tailscaled /etc/init.d/tailscale /etc/rc.d/S??tailscale
+	exit 0 ;;
 *) exit 1 ;;
 esac
+EOF
+  cat > "$B/pristine/tc-sim/shims/block" <<'EOF'
+#!/bin/sh
+# Read-only block info shim: per-partition uuid/label live in $M/block-{uuid,label}-<dev>.
+M=/tc-sim/mock
+echo "block $*" >> "$M/log"
+case $1 in
+info)
+	dev=${2##*/}
+	u=$(cat "$M/block-uuid-$dev" 2>/dev/null || true)
+	l=$(cat "$M/block-label-$dev" 2>/dev/null || true)
+	[ -n "$u$l" ] || exit 1
+	printf '/dev/%s: UUID="%s" LABEL="%s" TYPE="ext4"\n' "$dev" "$u" "$l"
+	exit 0 ;;
+esac
+exit 0
+EOF
+  cat > "$B/pristine/tc-sim/shims/sfdisk" <<'EOF'
+#!/bin/sh
+M=/tc-sim/mock
+echo "sfdisk $*" >> "$M/log"
+[ -f "$M/sfdisk-fail" ] && exit 1
+dev=''
+for a in "$@"; do case "$a" in /dev/sd*) dev=$a ;; esac; done
+cat > "$M/sfdisk.stdin" 2>/dev/null || true
+[ -n "$dev" ] || exit 1
+name=${dev##*/}
+: > "/dev/${name}1" 2>/dev/null || true
+exit 0
+EOF
+  cat > "$B/pristine/tc-sim/shims/mke2fs" <<'EOF'
+#!/bin/sh
+M=/tc-sim/mock
+echo "mke2fs $*" >> "$M/log"
+[ -f "$M/mke2fs-fail" ] && exit 1
+if [ -f "$M/slow-format" ]; then sleep "$(cat "$M/slow-format" 2>/dev/null || echo 3)"; fi
+dev='' label='' prev=''
+for a in "$@"; do
+	case "$prev" in -L) label=$a ;; esac
+	case "$a" in /dev/sd*) dev=$a ;; esac
+	prev=$a
+done
+[ -n "$dev" ] || exit 1
+name=${dev##*/}
+printf '%s\n' '11111111-2222-3333-4444-555555555555' > "$M/block-uuid-$name"
+printf '%s\n' "${label:-ext4}" > "$M/block-label-$name"
+exit 0
+EOF
+  cat > "$B/pristine/tc-sim/shims/mount" <<'EOF'
+#!/bin/sh
+M=/tc-sim/mock
+echo "mount $*" >> "$M/log"
+[ -f "$M/mount-fail" ] && exit 1
+case "$*" in *jffs2*) exit 1 ;; esac
+exit 0
+EOF
+  cat > "$B/pristine/tc-sim/shims/umount" <<'EOF'
+#!/bin/sh
+M=/tc-sim/mock
+echo "umount $*" >> "$M/log"
+[ -f "$M/umount-fail" ] && exit 1
+exit 0
+EOF
+  cat > "$B/pristine/tc-sim/shims/df" <<'EOF'
+#!/bin/sh
+M=/tc-sim/mock
+case "$*" in
+*"/overlay"*)
+	kb=$(cat "$M/overlay-free-kb" 2>/dev/null || echo 123456)
+	printf 'Filesystem     1024-blocks      Used Available Capacity Mounted on\n/dev/sda1        61000000    123000 %s 1%% /overlay\n' "$kb"
+	exit 0 ;;
+esac
+exec /bin/df "$@" 2>/dev/null || exit 0
+EOF
+  cat > "$B/pristine/tc-sim/shims/tailscale" <<'EOF'
+#!/bin/sh
+M=/tc-sim/mock
+echo "tailscale $*" >> "$M/log"
+case "$1" in
+up)
+	echo "To authenticate, visit: https://login.tailscale.com/a/tc-sim" >&2
+	if [ -f "$M/tailscale-hold" ]; then exec sleep 60; fi
+	: > "$M/tailscale-up"
+	exit 0 ;;
+status)
+	if [ -f "$M/tailscale-up" ] || [ -f "$M/tailscale-connected" ]; then
+		echo '{"BackendState":"Running"}'
+	else
+		echo '{"BackendState":"NeedsLogin"}'
+	fi
+	exit 0 ;;
+down)
+	rm -f "$M/tailscale-up" "$M/tailscale-connected"
+	exit 0 ;;
+version) echo 1.106.4 ;;
+esac
+exit 0
 EOF
   printf '#!/bin/sh\necho "reboot" >> /tc-sim/mock/log\n' > "$B/pristine/tc-sim/shims/reboot"
   printf '#!/bin/sh\necho "log: $*" >> /tc-sim/mock/log\n' > "$B/pristine/tc-sim/shims/logger"
@@ -333,6 +457,35 @@ EOF
 {"results":[{"ssid":"Hilton Honors","ssid_hidden":false,"signal":-48,"channel":36,"encryption":{"enabled":true,"wpa":[2,3],"authentication":["PSK","SAE"],"ciphers":["CCMP"]}},{"ssid":"Cafe Free","signal":-77,"channel":40,"encryption":{"enabled":false}}]}
 EOF
 }
+stick_on() {   # stick_on [model] [sectors] [removable] [usb] — fake /sys/block/sda USB stick
+  local model=${1:-"PNY USB 3.0 FD"} sectors=${2:-125000000} removable=${3:-1} usb=${4:-1}
+  local dir="$B/root/tc-sim/sys/block/sda" rel base
+  rm -rf "$dir"
+  if [[ $usb == 1 ]]; then
+    rel="devices/platform/ehci-platform/usb1/1-1/1-1:1.0/host0/target0:0:0/0:0:0:0"
+  else
+    rel="devices/platform/ahci/host0/target0:0:0/0:0:0:0"
+  fi
+  base="$B/root/tc-sim/sys/$rel"
+  mkdir -p "$dir/device" "$base"
+  printf '%s\n' "$removable" > "$dir/removable"
+  printf '%s\n' "$sectors" > "$dir/size"
+  printf '%s\n' "$model" > "$base/model"
+  printf '%s\n' 'PNY' > "$base/vendor"
+  rmdir "$dir/device"
+  ln -s "../../$rel" "$dir/device"
+  printf '%s\n' '11111111-2222-3333-4444-555555555555' > "$MOCK/block-uuid-sda1"
+  printf '%s\n' 'travelcat-extroot' > "$MOCK/block-label-sda1"
+  printf '61000000\n' > "$MOCK/overlay-free-kb"
+}
+stick_off() { rm -rf "$B/root/tc-sim/sys/block/sda"; }
+overlay_extroot() {   # fake /proc/mounts as after a reboot into the USB extroot
+  printf '/dev/sda1 /overlay ext4 rw,noatime 0 0\noverlayfs:/overlay / overlayfs rw,noatime,lowerdir=/rom,upperdir=/overlay/upper 0 0\n' > "$B/root/tc-sim/mounts"
+}
+overlay_internal() {
+  printf '/dev/mtdblock4 /overlay jffs2 rw,noatime 0 0\noverlayfs:/overlay / overlayfs rw,noatime,lowerdir=/rom,upperdir=/overlay/upper 0 0\n' > "$B/root/tc-sim/mounts"
+}
+free_kb() { printf '%s\n' "$1" > "$MOCK/overlay-free-kb"; }
 vpn_up() {   # vpn_up up | down — fake tunnel state for the ifup/ifdown/wg shims
   if [[ $1 == up ]]; then
     printf '{"up":true,"pending":false,"ipv4-address":[]}\n' > "$MOCK/vpn-up.json"; : > "$MOCK/wg-up"
@@ -347,6 +500,9 @@ mullvad_fixture() {   # what api.mullvad.net/wg + the relay list answer in the s
 reset_world() {   # a pristine device: fresh rootfs, empty tmpfs, defaults, LED off
   rm -rf "$B/root" "$B/tmp" "$B/mock" "$B/leds" "$B/noleds"
   cp -a "$B/pristine" "$B/root"
+  mkdir -p "$B/root/tc-sim/sys/block" "$B/root/overlay/upper/etc/travelcat"
+  echo overlay-marker > "$B/root/overlay/upper/etc/travelcat/overlay-marker"
+  printf '/dev/mtdblock4 /overlay jffs2 rw,noatime 0 0\noverlayfs:/overlay / overlayfs rw,noatime,lowerdir=/rom,upperdir=/overlay/upper 0 0\n' > "$B/root/tc-sim/mounts"
   mkdir -p "$B/tmp/run/travelcat/cmd" "$B/mock/ubus" "$B/noleds" "$WHITE"
   mkfifo "$MOCK/console.in"; : > "$LOG"
   printf '0\n' > "$WHITE/brightness"; printf '255\n' > "$WHITE/max_brightness"; printf 'none\n' > "$WHITE/trigger"
@@ -359,7 +515,8 @@ boot_box() {   # a device on the bench: the image's own userland, sealed, with a
     --bind "${LEDS_MOUNT:-$LEDS}" /sys/class/leds --bind "$MOCK" /tc-sim/mock \
     --setenv PATH /tc-sim/shims:/usr/sbin:/usr/bin:/sbin:/bin --setenv LC_ALL C \
     ${CONSOLE_ONLY:+--setenv TC_SIM_CONSOLE_ONLY 1} \
-    --setenv TC_TICK "$TICK" --setenv TC_PROBE_EVERY "$PROBE_EVERY" --setenv TC_DOH_EVERY "$DOH_EVERY" --setenv TC_SCAN_EVERY "$SCAN_EVERY" --setenv TC_JOIN_TIMEOUT "$JOIN_TIMEOUT" --setenv TC_VPN_TIMEOUT "$VPN_TIMEOUT" \
+    --setenv TC_TICK "$TICK" --setenv TC_PROBE_EVERY "$PROBE_EVERY" --setenv TC_DOH_EVERY "$DOH_EVERY" --setenv TC_SCAN_EVERY "$SCAN_EVERY" --setenv TC_JOIN_TIMEOUT "$JOIN_TIMEOUT" --setenv TC_VPN_TIMEOUT "$VPN_TIMEOUT" --setenv TC_TAILSCALE_TIMEOUT "$TAILSCALE_TIMEOUT" \
+    --setenv TC_SIM_SYSFS /tc-sim/sys --setenv TC_SIM_MOUNTS /tc-sim/mounts \
     --chdir / \
     /bin/sh /tc-sim/guest.sh > "$B/engine.out" 2>&1 &
   ENGINE_PID=$!
@@ -401,7 +558,7 @@ scenario_walk() {
   boot_engine
   at_state "no station → OFFLINE" 12 '.state == "OFFLINE"'
   ck "state.json is a single line without newline breaks (tc-api embeds it whole)" "$(tr -cd '\n' < "$STATE" | wc -l | tr -d ' ')" 0
-  ck "state.json carries exactly the law's keys + onboarding/net-protect/update/admin/AP security" "$(sval 'keys | sort | join(",")')" "admin,blocklist,cat,dns_degraded,dns_profile,family_name,joining,led_night,portal_url,protection,saved_networks,state,tier,update,uplink_ssid,uplink_trusted,uptime,vpn,walkthrough_done,wifi_password_rev,wifi_password_set"
+  ck "state.json carries exactly the law's keys + onboarding/net-protect/update/admin/AP security/storage" "$(sval 'keys | sort | join(",")')" "admin,blocklist,cat,dns_degraded,dns_profile,family_name,joining,led_night,portal_url,protection,saved_networks,state,storage,tier,update,uplink_ssid,uplink_trusted,uptime,vpn,walkthrough_done,wifi_password_rev,wifi_password_set"
   ck "state.json carries the join/settings truth for the PWA" "$(sval '[.joining, .tier, .led_night, .family_name, .walkthrough_done] | map(tostring) | join(" ")')" "null simple false null false"
   ck "state.json carries the net-protect idle shape" "$(sval '[.uplink_trusted, .protection, .saved_networks, .blocklist.active, .blocklist.source, .blocklist.entries, .vpn.connected, .vpn.busy, .vpn.active, (.vpn.profiles|length)] | map(tostring) | join(" ")')" "null paused [] false off 0 false false null 0"
   ck "state.json carries the idle AP security + admin grant shape" "$(sval '[.wifi_password_set, .wifi_password_rev, .admin.unlocked, (.admin.seconds_left == 0)] | map(tostring) | join(" ")')" "false 0 false true"
@@ -1168,8 +1325,211 @@ scenario_admin() {   # physical side slider -> 60 s admin.token -> state.admin +
   ck "ota.install is refused again after expiry" "$OUT" '{"error":"admin","hint":"flip the side switch (60s)"}'
 }
 
+scenario_storage() {   # USB extroot detection, safety gates, format worker, state transitions
+  boot_engine
+  at_state "no stick → storage none" 10 '.storage.present == false and .storage.device == null and .storage.size == 0 and .storage.extroot.configured == false and .storage.extroot.active == false and .storage.extroot.state == "none" and .storage.extroot.busy == null'
+  cgi s0 state '{}' GET
+  ck "GET state carries the storage defaults shape" "$(echo "$OUT" | jq -c '[.storage.present, .storage.extroot.state, .storage.extroot.label, .storage.extras.tailscale.installed, .storage.extras.tailscale.state, .storage.extras.adguardhome.running]')" '[false,"none","travelcat-extroot",false,"not_installed",false]'
+  ck "probe on no stick ran no destructive command" "$(grep -cE '^(sfdisk|mke2fs|mount|umount) ' "$LOG" || true)" 0
+
+  stick_on 'SATA disk' 125000000 1 0
+  at_state "a non-USB removable disk is ignored" 4 '.storage.present == false and .storage.extroot.state == "none"'
+  stick_on 'Fixed USB' 125000000 0 1
+  at_state "a non-removable USB disk is ignored" 4 '.storage.present == false and .storage.extroot.state == "none"'
+  stick_off
+  stick_on
+  at_state "removable USB stick → offer with model/size" 6 '.storage.present == true and .storage.device == "sda" and .storage.model == "PNY USB 3.0 FD" and .storage.size == 64000000000 and .storage.extroot.state == "offer" and .storage.extroot.configured == false'
+  sleep 2
+  ck "hotplug never auto-formats/auto-mounts" "$(grep -cE '^(sfdisk|mke2fs|mount|umount) ' "$LOG" || true)" 0
+  ck "stick insert did not silently mark storage configured" "$(sed -n "s/^	option storage_enabled '\(.*\)'$/\1/p" "$B/root/etc/config/travelcat" | wc -l | tr -d ' ')" 0
+
+  cgi a1 storage.enable '{"device":"sda","confirm":"erase"}'
+  ck "storage.enable refused by tc-api without an admin grant" "$OUT" '{"error":"admin","hint":"flip the side switch (60s)"}'
+  touch "$B/tmp/run/travelcat/admin.token"
+  cgi a2 storage.enable '{"device":"sdaa","confirm":"erase","size":64000000000}'
+  ck "tc-api refuses a device that is not sd[a-z]" "$(echo "$OUT" | jq -r .error)" storage
+  cgi a3 storage.enable '{"device":"sda","confirm":"yes","size":64000000000}'
+  ck "tc-api refuses a missing confirm=erase" "$(echo "$OUT" | jq -r .error)" storage
+  cgi a4 storage.enable '{"device":"sda","confirm":"erase","size":64000000000,"extras":["adguardhome"]}'
+  ck "tc-api refuses extras outside the whitelist" "$(echo "$OUT" | jq -r .error)" storage
+  cgi a5 storage.enable '{"device":"sda","confirm":"erase","size":"big"}'
+  ck "tc-api refuses a non-numeric size" "$(echo "$OUT" | jq -r .error)" storage
+  cgi a5b storage.enable '{"device":"sda","confirm":"erase"}'
+  ck "tc-api refuses a request with no size" "$(echo "$OUT" | jq -r .error)" storage
+
+  rm -f "$B/tmp/run/travelcat/admin.token"
+  drop_action storage.enable '{"device":"sda","confirm":"erase","size":64000000000}'
+  has "engine refuses storage.enable without a grant (defence in depth)" 5 grep -q 'action refused: storage.enable without an admin grant' "$LOG"
+  touch "$B/tmp/run/travelcat/admin.token"
+  drop_action storage.enable '{"device":"sda","confirm":"no","size":64000000000}'
+  has "engine refuses a bad confirm" 5 grep -q 'action refused: storage.enable without confirm=erase' "$LOG"
+  drop_action storage.enable '{"device":"sdaa","confirm":"erase","size":64000000000}'
+  has "engine refuses a device name outside sd[a-z]" 5 grep -q 'action refused: storage.enable bad device' "$LOG"
+  drop_action storage.enable '{"device":"sda","confirm":"erase","size":64000000000,"extras":["adguardhome"]}'
+  has "engine refuses non-whitelisted extras" 5 grep -q 'action refused: storage.enable unknown extra' "$LOG"
+  drop_action storage.enable '{"device":"sda","confirm":"erase","size":12345}'
+  has "engine refuses a size that does not match the stick" 5 grep -q 'action refused: storage.enable size does not match the detected stick' "$LOG"
+  ck "no format command from any rejected request" "$(grep -cE '^(sfdisk|mke2fs|mount|umount) ' "$LOG" || true)" 0
+
+  echo 3 > "$MOCK/slow-format"
+  cgi a6 storage.enable '{"device":"sda","confirm":"erase","size":64000000000}'
+  ck "valid storage.enable (grant+confirm+size) is queued" "$OUT" '{"ok":true,"queued":true}'
+  at_state "worker enters formatting/busy=format" 8 '.storage.extroot.state == "formatting" and .storage.extroot.busy == "format" and .storage.present == true'
+  has "sfdisk ran on the whole disk" 8 grep -q '^sfdisk .*/dev/sda' "$LOG"
+  ck "GPT script: one partition at 2048s with 1 MiB tail reservation" "$(tr '\n' '|' < "$MOCK/sfdisk.stdin")" "label: gpt|start=2048, size=$((125000000-4096)), type=linux|"
+  has "mke2fs formatted ext4 with label travelcat-extroot, -m 1" 12 grep -q '^mke2fs .*-t ext4 -L travelcat-extroot -m 1 -F /dev/sda1' "$LOG"
+  at_state "after format: configured, reboot_required, uuid published" 15 '.storage.extroot.configured == true and .storage.extroot.active == false and .storage.extroot.state == "reboot_required" and .storage.extroot.uuid == "11111111-2222-3333-4444-555555555555" and .storage.extroot.busy == null'
+  console f1 'uci -q get fstab.extroot.uuid; uci -q get fstab.extroot.label; uci -q get fstab.extroot.target; uci -q get fstab.extroot.options; uci -q get fstab.extroot.enabled; uci -q get fstab.global.anon_mount; uci -q get travelcat.config.storage_enabled'
+  ck "image uci wrote fstab extroot uuid+label /overlay noatime enabled + anon_mount 0 + storage_enabled" "$(echo "$OUT" | head -n 7 | tr '\n' ' ')" "11111111-2222-3333-4444-555555555555 travelcat-extroot /overlay noatime 1 0 1 "
+  ck "overlay upper was copied and work/ created before unmount" "$([ "$(cat "$B/root/mnt/usb-setup/upper/etc/travelcat/overlay-marker" 2>/dev/null)" = overlay-marker ] && echo yes || echo no) $([ -d "$B/root/mnt/usb-setup/work" ] && echo work || echo nowork)" "yes work"
+  has "fstab mounted under /overlay then unmounted (mount log order)" 4 bash -c "grep -q '^mount -t ext4 /dev/sda1 /mnt/usb-setup' '$LOG' && grep -q '^umount /mnt/usb-setup' '$LOG'"
+  ck "worker did not reboot on its own" "$(grep -c '^reboot$' "$LOG" || true)" 0
+  ck "format lock released" "$([ -d "$B/tmp/run/travelcat/storage.lock" ] && echo yes || echo no)" no
+
+  stick_off
+  at_state "configured stick unplugged → missing" 6 '.storage.present == false and .storage.extroot.configured == true and .storage.extroot.state == "missing"'
+  stick_on
+  at_state "stick back after boot but not mounted → reboot_required" 6 '.storage.extroot.state == "reboot_required" and .storage.extroot.configured == true'
+  printf '99999999-8888-7777-6666-555555555555\n' > "$MOCK/block-uuid-sda1"
+  printf 'other-stick\n' > "$MOCK/block-label-sda1"
+  at_state "a different stick (uuid/label mismatch) → missing" 6 '.storage.extroot.state == "missing"'
+  printf '11111111-2222-3333-4444-555555555555\n' > "$MOCK/block-uuid-sda1"
+  printf 'travelcat-extroot\n' > "$MOCK/block-label-sda1"
+  at_state "the configured stick returns → reboot_required" 6 '.storage.extroot.state == "reboot_required"'
+
+  free_kb 60000000
+  overlay_extroot
+  at_state "active extroot reports state active + free bytes" 6 '.storage.extroot.active == true and .storage.extroot.configured == true and .storage.extroot.state == "active" and .storage.extroot.free == 61440000000'
+
+  rm -f "$B/tmp/run/travelcat/admin.token"
+  cgi d1 storage.disable '{}'
+  ck "storage.disable is queued without an admin grant" "$OUT" '{"ok":true,"queued":true}'
+  at_state "disable on active stick → reboot_required pending restart" 10 '.storage.extroot.active == true and .storage.extroot.configured == false and .storage.extroot.state == "reboot_required"'
+  console f2 'echo "mounts=$(uci -q show fstab | grep -c "=mount$") flag=$(uci -q get travelcat.config.storage_enabled)"'
+  ck "disable removed the extroot mount entry and storage_enabled" "$OUT" "mounts=0 flag="
+  overlay_internal; rm -f "$B/tmp/run/travelcat/storage.pending_disable"
+  at_state "after restart to internal overlay the stick is an offer again" 6 '.storage.extroot.active == false and .storage.extroot.configured == false and .storage.extroot.state == "offer"'
+}
+
+scenario_storage_safety() {   # mounted/system/small disks and formatter failure errors
+  boot_engine
+  stick_on
+  printf '/dev/sda1 /mnt/storage vfat rw 0 0\n' >> "$B/root/tc-sim/mounts"
+  at_state "a mounted stick is reported in use (error, not offer)" 6 '.storage.extroot.state == "error" and (.storage.extroot.error | test("in use"))'
+  touch "$B/tmp/run/travelcat/admin.token"
+  drop_action storage.enable '{"device":"sda","confirm":"erase","size":64000000000}'
+  has "engine refuses enable while the stick is mounted" 5 grep -q 'action refused: storage.enable device is mounted' "$LOG"
+  console w1 '/usr/bin/tc-storage format sda --confirm erase; echo rc=$?'
+  ck "worker itself revalidates mounted disks" "$(echo "$OUT" | tail -n 1)" "rc=1"
+  ck "mounted disk was never partitioned" "$(grep -cE '^(sfdisk|mke2fs) ' "$LOG" || true)" 0
+  overlay_internal
+  at_state "unmounted stick is offer again" 6 '.storage.extroot.state == "offer"'
+
+  stick_on 'Tiny stick' 1000000 1 1
+  at_state "a sub-1 GiB stick is refused (too small)" 6 '.storage.extroot.state == "error" and (.storage.extroot.error | test("too small"))'
+  drop_action storage.enable '{"device":"sda","confirm":"erase","size":64000000000}'
+  has "engine refuses enable for the too-small stick" 5 grep -q 'action refused: storage.enable stick is too small' "$LOG"
+  ck "too-small stick was never partitioned" "$(grep -cE '^(sfdisk|mke2fs) ' "$LOG" || true)" 0
+
+  stick_on
+  echo fail > "$MOCK/mke2fs-fail"
+  cgi f1 storage.enable '{"device":"sda","confirm":"erase","size":64000000000}'
+  ck "enable queued for failure-path test" "$OUT" '{"ok":true,"queued":true}'
+  at_state "format failure → error state with plain sentence" 15 '.storage.extroot.state == "error" and .storage.extroot.error == "That stick could not be formatted — try another USB stick." and .storage.extroot.configured == false and .storage.extroot.busy == null'
+  console f2 'echo "flag=$(uci -q get travelcat.config.storage_enabled) mount=$(uci -q show fstab | grep -c "=mount$")"'
+  ck "failed format left no storage_enabled and no extra mount entry" "$OUT" "flag= mount=1"
+  rm -f "$MOCK/mke2fs-fail"
+  cgi f3 storage.enable '{"device":"sda","confirm":"erase","size":64000000000}'
+  at_state "retry after failure succeeds → reboot_required" 15 '.storage.extroot.state == "reboot_required" and .storage.extroot.configured == true and .storage.extroot.error == null'
+  ck "worker lock is gone after retry" "$([ -d "$B/tmp/run/travelcat/storage.lock" ] && echo yes || echo no)" no
+}
+
+scenario_extras() {   # Tailscale install/connect/login-URL/reconnect, whitelist, VPN exclusivity
+  stick_on
+  overlay_extroot
+  free_kb 50000000
+  boot_bench
+  console setup 'uci set travelcat.config.storage_enabled=1; uci commit travelcat; chmod 644 /etc/config/travelcat; echo ok'
+  stop_engine
+  boot_engine
+  at_state "active extroot published" 10 '.storage.extroot.active == true and .storage.extroot.configured == true and .storage.extroot.state == "active" and .storage.extroot.free == 51200000000'
+  ck "tailscale not installed yet" "$(sval '[.storage.extras.tailscale.installed, .storage.extras.tailscale.connected, .storage.extras.tailscale.state] | map(tostring) | join(" ")')" "false false not_installed"
+
+  drop_action extras.install '{"name":"tailscale"}'
+  at_state "offline install refusal surfaces the ONLINE gate" 8 '.storage.extras.tailscale.error != null and (.storage.extras.tailscale.error | test("No internet")) and .storage.extras.tailscale.state == "error"'
+  has "offline install logged refusal" 4 grep -q 'action refused: extras.install while not ONLINE' "$LOG"
+  ck "no apk call while offline" "$(grep -c '^apk ' "$LOG" || true)" 0
+
+  online
+  cgi e1 extras.install '{"name":"adguardhome"}'
+  ck "tc-api rejects a non-whitelisted extra name" "$(echo "$OUT" | jq -r .error)" extras
+  drop_action extras.install '{"name":"bogus"}'
+  has "engine rejects an unknown extra" 4 grep -q 'action refused: extras.install unknown extra' "$LOG"
+
+  echo 3 > "$MOCK/slow-apk"
+  cgi e2 extras.install '{"name":"tailscale"}'
+  ck "extras.install tailscale queued (no admin needed)" "$OUT" '{"ok":true,"queued":true}'
+  at_state "install in progress publishes extroot.busy=install" 8 '.storage.extroot.busy == "install" and .storage.extroot.state == "active"'
+  at_state "tailscale installed (state installed, busy cleared)" 15 '.storage.extras.tailscale.installed == true and .storage.extras.tailscale.state == "installed" and .storage.extroot.busy == null'
+  has "apk update + apk add tailscale" 5 bash -c "grep -q '^apk update' '$LOG' && grep -q '^apk add .*tailscale' '$LOG'"
+  console x1 'uci -q get network.tailscale.proto; uci -q get network.tailscale.device; uci -q get firewall.zone_tailscale.name; uci -q get firewall.zone_tailscale.masq; uci -q get firewall.zone_tailscale.mtu_fix; uci -q get firewall.ts_lan.src; uci -q get firewall.ts_lan.dest; uci -q get firewall.lan_ts.src; uci -q get firewall.lan_ts.dest; uci -q get travelcat.config.tailscale; ls /etc/rc.d/S??tailscale 2>/dev/null | wc -l'
+  ck "Tailscale uci: tailscale0 interface, zone+masq/MSS, both forwardings, config=1, init link" "$(echo "$OUT" | head -n 11 | tr '\n' ' ')" "none tailscale0 tailscale 1 1 tailscale lan lan tailscale 1 1 "
+  has "firewall reloaded after zone changes" 4 grep -q '^firewall reload' "$LOG"
+
+  : > "$MOCK/tailscale-hold"
+  cgi c1 extras.connect '{"name":"tailscale"}'
+  ck "extras.connect queued" "$OUT" '{"ok":true,"queued":true}'
+  at_state "login flow publishes needs_login + auth_url" 8 '.storage.extras.tailscale.state == "needs_login" and (.storage.extras.tailscale.auth_url | startswith("https://login.tailscale.com/")) and .storage.extras.tailscale.connected == false'
+  at_state "sign-in timeout → plain error, not connected" 12 '.storage.extras.tailscale.state == "error" and (.storage.extras.tailscale.error | test("timed out")) and .storage.extras.tailscale.connected == false'
+  rm -f "$MOCK/tailscale-hold"
+  cgi c2 extras.connect '{"name":"tailscale"}'
+  at_state "connect succeeds → connected=true, auth_url cleared" 10 '.storage.extras.tailscale.connected == true and .storage.extras.tailscale.state == "connected" and .storage.extras.tailscale.auth_url == null'
+  has "tailscale up --accept-dns=false was run" 4 grep -q '^tailscale up --accept-dns=false' "$LOG"
+
+  # reconnect after a clean boot: engine starts with tailscale installed + enabled, tmpfs status gone
+  stop_engine
+  rm -f "$MOCK/tailscale-up" "$MOCK/tailscale-connected"
+  rm -f "$B/tmp/run/travelcat/extras.status" "$B/tmp/run/travelcat/extras.lock"
+  boot_engine
+  online
+  has "engine reconnects Tailscale after boot" 8 grep -q 'extras: reconnecting Tailscale after boot' "$LOG"
+  at_state "reconnected after boot" 10 '.storage.extras.tailscale.connected == true'
+
+  # VPN exclusivity: vpn.connect refused while Tailscale is enabled
+  console v1 'uci set travelcat.vpn_test=vpn; uci set travelcat.vpn_test.provider=wireguard; uci set travelcat.vpn_test.name=Test; uci set travelcat.vpn_test.active=0; uci set travelcat.vpn_test.endpoint=1.2.3.4:51820; uci set network.wg_test=interface; uci set network.wg_test.proto=wireguard; uci commit travelcat; uci commit network; echo ok'
+  drop_action vpn.connect '{"id":"test"}'
+  has "vpn.connect refused while Tailscale is enabled" 5 grep -q 'action refused: vpn.connect while Tailscale is enabled' "$LOG"
+  at_state "vpn state carries the plain exclusivity error" 6 '.vpn.connected == false and (.vpn.error | test("Disconnect Tailscale"))'
+
+  cgi d1 extras.disconnect '{"name":"tailscale"}'
+  at_state "extras.disconnect stops Tailscale without removing it" 8 '.storage.extras.tailscale.installed == true and .storage.extras.tailscale.connected == false and .storage.extras.tailscale.enabled == false'
+  has "tailscale down was called" 4 grep -q '^tailscale down' "$LOG"
+
+  drop_action vpn.connect '{"id":"test"}'
+  at_state "VPN connect is allowed once Tailscale is disabled" 6 '.vpn.active == "test"'
+  cgi c3 extras.connect '{"name":"tailscale"}'
+  has "extras.connect refused while a VPN profile is active" 6 grep -q 'action refused: extras.connect while VPN is active' "$LOG"
+  at_state "refusal surfaces the VPN exclusivity message" 8 '.storage.extras.tailscale.state == "error" and (.storage.extras.tailscale.error | test("Disconnect the VPN"))'
+  drop_action vpn.disconnect '{}'
+  has "vpn disconnected" 4 grep -q 'vpn disconnected' "$LOG"
+
+  cgi r1 extras.remove '{"name":"tailscale"}'
+  at_state "extras.remove uninstalls Tailscale" 10 '.storage.extras.tailscale.installed == false and .storage.extras.tailscale.state == "not_installed" and .storage.extras.tailscale.connected == false'
+  console x2 'echo "net=$(uci -q get network.tailscale) zone=$(uci -q get firewall.zone_tailscale) ts_lan=$(uci -q get firewall.ts_lan) lan_ts=$(uci -q get firewall.lan_ts) cfg=$(uci -q get travelcat.config.tailscale) rc=$(ls /etc/rc.d/S??tailscale 2>/dev/null | wc -l)"'
+  ck "remove cleaned network/firewall/config/init link" "$OUT" "net= zone= ts_lan= lan_ts= cfg= rc=0"
+  has "apk del tailscale ran" 4 grep -q '^apk del .*tailscale' "$LOG"
+
+  # extras selected in storage.enable are stored as a pending option; the engine installs
+  # them automatically once extroot is active (after the reboot) and ONLINE.
+  rm -f "$MOCK/slow-apk"
+  console ep1 'uci set travelcat.config.storage_extras=tailscale; uci commit travelcat; chmod 644 /etc/config/travelcat; echo ok'
+  at_state "pending extra from storage.enable auto-installs when ONLINE+active" 12 '.storage.extras.tailscale.installed == true and .storage.extras.tailscale.state == "installed"'
+  console ep2 'echo "pending=$(uci -q get travelcat.config.storage_extras)"'
+  ck "pending extra option is consumed once" "$OUT" "pending="
+}
+
 # ---- main -------------------------------------------------------------------------------------------------
-SCENARIOS=(walk adopt dns portal_dance degraded actions led update init api generic restart drain connect trust vpn vpn_timeout wifi_password admin)
+SCENARIOS=(walk adopt dns portal_dance degraded actions led update init api generic restart drain connect trust vpn vpn_timeout wifi_password admin storage storage_safety extras)
 if [[ ${1:-} == list ]]; then printf '%s\n' "${SCENARIOS[@]}"; exit 0; fi
 if [[ ${1:-} == bench ]]; then   # bench '<command>' — one command on a fresh device (engine off), for writing scenarios
   [[ $# -eq 2 ]] || { echo "usage: $0 bench '<command>'" >&2; exit 2; }

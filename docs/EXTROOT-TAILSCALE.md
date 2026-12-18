@@ -492,3 +492,74 @@ kmod-usb-storage kmod-usb-storage-uas kmod-fs-ext4 block-mount e2fsprogs sfdisk 
 
 *Package facts verified 2026-12-18 against the official 25.12.6 indexes and package
 files; the USB stick hardware was not touched in this pass (unit A is in OTA testing).*
+
+## 8. Engine implementation notes (feat/extroot-engine)
+
+Shipped in this branch (simulator-proven; hardware items remain bench-pending):
+
+- **Build**: `tools/build-image.sh` bakes `block-mount e2fsprogs kmod-usb-storage
+  kmod-usb-storage-uas kmod-fs-ext4 kmod-tun sfdisk` (the ImageBuilder resolves
+  `block-mount` from the target `ramips/mt76x8` index). `files/etc/config/fstab` ships
+  **option (a)** with `anon_mount 0`, `anon_swap 0`, `auto_mount 1`, `auto_swap 1`,
+  `delay_root 5`, and an extroot mount matched by label `travelcat-extroot`. Every
+  stickless boot pays the `delay_root` wait; bench-measure and tune (3–5 s). Because
+  that baked label entry exists on every unit, `tc-state` counts storage as
+  *configured* only when `/etc/config/travelcat` has `storage_enabled '1'` (written by
+  `tc-storage format`), or the extroot is already active (`/overlay` on `/dev/sd*`).
+  A fresh unit therefore reports `configured:false, state:"none"` with no amber chip.
+- **Engine files**: `files/usr/lib/travelcat/storage.sh` (read-only probe + jshn
+  publisher + fstab writers), `files/usr/bin/tc-storage` (worker: `detect`, `status`,
+  `format`, `install-extra`, `remove-extra`, `connect-extra`, `disconnect-extra`;
+  locks `storage.lock`/`extras.lock`; status files `storage.status`/`extras.status`).
+  `tc-state` publishes `state.storage` every pass and drains `storage.enable`,
+  `storage.disable`, `extras.install`, `extras.connect`, `extras.disconnect`,
+  `extras.remove`; `tc-api` validates bodies and enforces the 60 s admin grant on
+  `storage.enable` only.
+- **API details chosen where the design left them open**:
+  - `storage.enable` body is `{device:"sdX", size:<bytes>, confirm:"erase",
+    extras?:["tailscale"]}`. `size` is required and must equal the live probed
+    capacity (guards a stale UI/race); `tc-api` and `tc-state` both validate device
+    `^sd[a-z]$`, `confirm`, size, and the extras whitelist `["tailscale"]`.
+  - `storage.disable {}` is non-destructive, no admin. When the extroot is active it
+    writes the disable into the running overlay and (best effort) the internal
+    `rootfs_data` fstab, and publishes `active:true, configured:false,
+    state:"reboot_required"` (pending restart); after restarting to internal flash it
+    reports `offer`/`none` again. Disabling never erases the stick. Caveat: the baked
+    label entry is in ROM, so a factory reset with a still-labelled stick inserted
+    would mount it again; a non-destructive disable leaves the label intact.
+  - `extras.connect {name:"tailscale"}` / `extras.disconnect {name:"tailscale"}` were
+    added (names nod to the existing `vpn.*` family). Connect starts the init script
+    and runs `tailscale up --accept-dns=false`, publishing `needs_login` +
+    `auth_url` until approved or timed out; disconnect runs `tailscale down` and
+    clears `travelcat.config.tailscale`. Disconnect during an in-flight sign-in
+    cancels the connect worker. Install is gated on ONLINE + active extroot +
+    no active WireGuard/Bolt VPN; `vpn.connect` is refused while Tailscale is
+    enabled; boot-time reconnect runs once when Tailscale was installed+enabled
+    before the engine started (clean-boot automatic reconnect).
+  - `storage.extras.tailscale` keeps the doc's `installed`/`connected` and adds
+    `enabled`, `state` (`not_installed|installed|connecting|needs_login|connected|error`),
+    `auth_url`, and `error` for the PWA; `storage.extras.adguardhome` stays present
+    (not offered; installed/running are probed read-only).
+  - `extras` selected in `storage.enable` are persisted as
+    `travelcat.config.storage_extras` and auto-installed once the extroot is active
+    and ONLINE (consumed once).
+- **Read-only probe, test hooks**: `TC_SIM_SYSFS` and `TC_SIM_MOUNTS` let
+  `tools/simulate-tcstate.sh` supply a fake `/sys` block tree and `/proc/mounts`;
+  the probe uses only reads, `readlink`, `df`, `block info`, and never mounts or
+  writes. On the device those hooks are unset.
+- **Simulator-proven** (`tools/simulate-tcstate.sh storage storage_safety extras`,
+  plus `tools/simulate-firstboot.sh`): package/tool/module/fstab presence in the
+  built squashfs; no stick / non-USB / non-removable ignored; offer; no auto-format;
+  tc-api + tc-state refusals (admin, device, confirm, size, extras, mounted, <1 GiB);
+  format worker's GPT script, ext4 label/`-m 1`, overlay copy, fstab uuid/label via
+  image uci, formatting/reboot_required/missing/active/error/disabled transitions,
+  free bytes; Tailscale install busy -> installed, login URL/needs_login, timeout,
+  connect/disconnect, boot reconnect, firewall zone/forwardings/interface removal,
+  VPN mutual exclusion, pending-extras auto-install.
+- **Bench-pending (cannot run without hardware)**: a real USB format/mount/reboot
+  into extroot on the TR1200; `block info` real output format and `block extroot`
+  label/UUID matching; `delay_root` timing on stickless boots; disabling while
+  active via the internal `rootfs_data` jffs2 mount path (simulator has no `/proc/mtd`
+  and logs the best-effort skip); sysupgrade keep-config first boot into extroot and
+  stale USB apk DB; Tailscale real RAM/RSS, `tailscale up` auth flow, fw4 zone
+  behavior, and `/dev/net/tun` on the 128 MB box.

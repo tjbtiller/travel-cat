@@ -20,7 +20,13 @@ PROFILE=cudy_tr1200-v1
 # probe/speed chip and the blocklist/VPN fetchers). travelmate pulls neither dnsmasq-full
 # nor coreutils-nohup. wireguard-tools + kmod-wireguard give the VPN profiles their netifd
 # wireguard proto (pulls ip-tiny + crypto/udptunnel kmods: ~215 KB compressed total).
-PACKAGES="travelmate https-dns-proxy jq curl uhttpd uhttpd-mod-ubus luci luci-app-travelmate luci-app-https-dns-proxy wireguard-tools kmod-wireguard"
+# USB extroot + Tailscale prerequisites (docs/EXTROOT-TAILSCALE.md §1/§6, ~1.28 MiB):
+# block-mount lives in the target ramips/mt76x8 index (not mipsel_24kc) — the ImageBuilder
+# resolves all target/feed indexes for PACKAGES. kmod-tun is baked so Tailscale never
+# needs a kernel module on the stick; tailscale/adguardhome stay on extroot (too big for
+# the 15.5 MiB firmware partition). files/etc/config/fstab bakes option (a): a label
+# fallback so the first boot after a keep-config sysupgrade mounts the labelled stick.
+PACKAGES="travelmate https-dns-proxy jq curl uhttpd uhttpd-mod-ubus luci luci-app-travelmate luci-app-https-dns-proxy wireguard-tools kmod-wireguard block-mount e2fsprogs kmod-usb-storage kmod-usb-storage-uas kmod-fs-ext4 kmod-tun sfdisk"
 
 BASE="https://downloads.openwrt.org/releases/$OPENWRT/targets/$TARGET"
 IB_FILE="openwrt-imagebuilder-$OPENWRT-ramips-mt76x8.Linux-x86_64.tar.zst"
