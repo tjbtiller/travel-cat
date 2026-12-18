@@ -220,7 +220,7 @@ nslookup travel.cat 127.0.0.1                         # 192.168.77.1
 ls /etc/uci-defaults                                  # 60-travelcat-identity is gone (it ran)
 ls /etc/travelcat /www/travelcat                      # identity + the PWA
 curl -s 'http://127.0.0.1/cgi-bin/tc-api?op=state'    # JSON: walkthrough_done:false, cat "Mochi"
-crontab -l                                            # 17 4 * * * apk update
+crontab -l                                            # 17 4 * * * apk update + 37 4 * * * /usr/bin/tc-blocklist update
 ls /sys/class/leds                                    # expect red:power and white:status (names per DTS)
 ```
 
@@ -240,8 +240,9 @@ Checklist items (source: FLASH-CHEAT 5):
       and gone from `/etc/uci-defaults` (FLASH-CHEAT 5).
 - [ ] PWA state: `curl ...?op=state` reports `walkthrough_done:false` and cat
       `Mochi`/`Biscuit` (FLASH-CHEAT 5).
-- [ ] Scheduled refresh: `crontab -l` shows `17 4 * * * apk update` (25.12 is `apk`,
-      no `opkg`) (FLASH-CHEAT 5, IMAGE-MANIFEST 6.4).
+- [ ] Scheduled refresh: `crontab -l` shows `17 4 * * * apk update` and
+      `37 4 * * * /usr/bin/tc-blocklist update` (25.12 is `apk`, no `opkg`)
+      (FLASH-CHEAT 5, IMAGE-MANIFEST 6.4, DESIGN 3.3).
 - [ ] LEDs: sysfs has `red:power` and `white:status` per DTS; `red:power` is
       boot/running/upgrade and left alone; `white:status` is ours (FLASH-CHEAT 5,
       IMAGE-MANIFEST 6.8).
@@ -312,6 +313,38 @@ noted per step.
 - The engine probes every 10 s while PORTAL and on `portal.check`, and every 60 s
   while ONLINE; an incomplete probe is believed only on the second consecutive miss
   (DESIGN 2.2 implementation note).
+
+** Net-protect checks (2026-12-18) - DESIGN 2.4, 3.3, 4
+
+- Firewall: `uci show firewall` has `flow_offloading='1'`, `flow_offloading_hw='0'`,
+  `drop_invalid='1'`, `lan_wan.enabled='1'`, `lan_vpn.enabled='0'`, `zone_vpn`
+  (masq=1), `dns_lock_tcp`/`dns_lock_udp` redirect port 53 to 53, `block_dot` rejects
+  LAN 853; `Allow-Ping`/`Allow-IGMP`/`Allow-ICMPv6-Forward`/IPSec rules are absent.
+  With an uplink and traffic, `nft list flowtable inet fw4` / `nft list table inet fw4`
+  shows the flowtable entries populating (2026-12-18 offline bench: flowtable created
+  for br-lan + eth0.2 with 0 entries; benefit still needs an uplink measurement).
+- Blocklist: ONLINE on an untrusted network → `tc-api?op=state` `protection:"strict"`,
+  `blocklist.source:"fallback"` immediately then `"live"` after the background download
+  (entries ≈ 363k for Hagezi PRO + TIF Mini; dnsmasq RSS ≈ 6 MB measured: baseline
+  1,232 kB, 50k 3,908 kB, 150k 5,660 kB, 300k 5,816 kB VmRSS). `nslookup
+  doubleclick.net 192.168.77.1` returns NXDOMAIN; `crontab -l` shows the 04:37 job.
+  Fallback: `/etc/travelcat/blocklist-fallback.domains.gz` (81 KB, 9,927 entries).
+  Status fields: `blocklist.updated` (epoch, 0 = never), `busy`, `error`; manual
+  `blocklist.update` shows busy → done/err.
+- Trust: tap a saved network → Trusted → live `protection:"lenient"`,
+  `blocklist.source:"off"`, `uplink_trusted:true`; Untrusted → strict again, no reboot
+  and no re-join. Portal/ASSOCIATED/OFFLINE → `protection:"paused"`, blocklist off.
+- VPN: `vpn.import` a home WireGuard `.conf` → POST returns `request_id`, state
+  `vpn.action` busy → done(`profile_id`)/error(plain message), profile appears;
+  `vpn.connect` → `vpn.state:"connected"`, `vpn.connected:true`,
+  `lan_wan.enabled=0`/`lan_vpn.enabled=1` (kill switch), `wg show` handshake; no
+  handshake ONLINE after timeout (~45 s) → `vpn.state:"error"`, `vpn.failed_id`,
+  plain `vpn.error`, active cleared, kill switch released, ifdown; retry
+  `vpn.connect` clears error/failed; `vpn.disconnect` resets state off. PORTAL
+  suspends the kill switch (`lan_wan=1`), ONLINE re-arms it; `vpn.disconnect`
+  restores. `vpn.mullvad.setup` with the owner's 16-digit account number (never
+  printed) creates the Mullvad profile; `vpn.forget` removes keys + network sections +
+  zone membership. Tailscale/AGH/Pi-hole do not fit onboard (USB-MODES extroot only).
 
 ** Step 2 - DNS switch - DESIGN section 3, section 3.1, section 3.2; BUILD-PLAN Phase 2
 
@@ -559,7 +592,7 @@ done
    Local `cards/` (gitignored) exists from that branch. Main's `tools/make-cards.sh` at
    `1cae05b` predates the PDF emission (verify with `git log -1 -- tools/make-cards.sh`).
 
-* Decision log - seven owner decisions and current baked values
+* Decision log - eleven owner decisions and current baked values
 
 | # | Decision | Current baked value / implementation | Source |
 |---|---|---|---|
@@ -570,3 +603,7 @@ done
 | 5 | Regulatory country | `US` on both radios, baked by `ucidef_set_country` in `files/etc/board.d/90-travelcat-identity`; confirmed at bench | FLASH-CHEAT 10.1; IMAGE-MANIFEST 6.3, 5 |
 | 6 | Walkthrough once | Shipped default `travelcat.config.walkthrough_done=0`; overlay appears once; after completion persists across reboot in `/etc/config/travelcat`; factory reset drops it to false; PWA reset (`reset.armed`) not yet implemented | DESIGN 6; IMAGE-MANIFEST 5, 8; FLASH-CHEAT 5, 7 |
 | 7 | Wi-Fi security (2026-12-18 owner ruling) | APs open: `encryption=none`, no key, `ieee80211w=0`; no PSK generated/baked; card QR `WIFI:T:nopass;S:<ssid>;;`; giftees set own password on Christmas (PWA path still a gap; open-AP CNA trade-off documented) | DESIGN 1, 6; FLASH-CHEAT; IMAGE-MANIFEST 4, 5 |
+| 8 | Saved-network trust (2026-12-18 owner request) | Saved uplinks get `trusted` in `/etc/config/travelcat` `config saved`, default untrusted; `network.trust.set` toggles live; untrusted = strict (blocklist ON), trusted/home = lenient (blocklist OFF), not ONLINE = paused; firewall baseline unchanged | DESIGN 4; state.json `saved_networks`/`protection`/`uplink_trusted`; sim `trust` |
+| 9 | DNS blocklist (2026-12-18 owner request) | AdGuard Home/Pi-hole do not fit 16 MB flash (extroot only); shipped thin `tc-blocklist` downloads Hagezi Multi PRO + TIF Mini (~363k domains, dnsmasq `local=/` format, ~6 MB RSS) into /tmp daily 04:37 + on demand; 9,927-entry flash fallback; no extra package (`adblock-fast` evaluated, not installed) | DESIGN 3.3, 4; `files/usr/bin/tc-blocklist`; sim `trust`/`vpn` |
+| 10 | VPN (2026-12-18 owner request) | Tailscale 33.3 MB installed cannot fit onboard (extroot only, not faked); WireGuard via `kmod-wireguard` + `wireguard-tools` (~215 KB compressed) shipped: `vpn.import` home `.conf` + Mullvad 16-digit account flow via api.mullvad.net/wg; kill switch via `lan_wan`/`lan_vpn` forwardings (suspended in PORTAL); key only in `/etc/config/network` 0600 | DESIGN 4; `files/usr/lib/travelcat/vpn.sh`; sim `vpn` |
+| 11 | Performance (2026-12-18) | Software flow offloading ON (`flow_offloading=1`, hw=0; supported by kernel/fw4, throughput delta to measure with uplink), SQM/cake skipped (CPU cost), dnsmasq cache 4096, wifi legacy_rates=0/HT20 2.4/VHT80 5/DTIM 3 | DESIGN 2.4; `files/etc/uci-defaults/61-travelcat-net`; sim firstboot |

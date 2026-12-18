@@ -1,6 +1,7 @@
 # Travel Cat — product design
 
-Version 1.0 · 2026-12-14 · design-only phase (no hardware in hand)
+Version 1.1 · 2026-12-18 · adds network hardening, performance tuning, DNS blocklist,
+saved-network trust, WireGuard/Mullvad VPN (owner request; bench measurements on unit A)
 Hardware basis: 2× Cudy TR1200 v1, OpenWrt 25.12.6 (see RESEARCH.md).
 Audience: four non-technical iPhone users (two couples), gift context, zero support calls allowed.
 
@@ -223,6 +224,33 @@ failure); always user-initiated, always one obvious button.
 
 ---
 
+### 2.4 Performance defaults (2026-12-18)
+
+- **Flow offloading:** `firewall.@defaults[0].flow_offloading='1'`,
+  `flow_offloading_hw='0'`. MT7628 has no HNAT/PPE (USB-MODES: no hardware NAT), so
+  only software nftables flow offload exists; `kmod-nft-offload` + `kmod-nf-flow`
+  already ship. Bench on unit A 2026-12-18 (offline): enabling it made fw4 create
+  `flowtable ft { devices = { "br-lan", "eth0.2" } }` (0 entries, no routed traffic
+  without uplink); devices come from zone physdevs. Throughput delta is still
+  [UNVERIFIED] until a unit has an uplink; with 100 Mbit ports one MT7628 core
+  already forwards ~94 Mbit without offload (USB-MODES), and offload frees CPU for
+  USB tether / 5 GHz uplink.
+- **SQM/cake:** deliberately NOT enabled. `kmod-sched-cake` on a 580 MHz single core
+  costs throughput (published ~75-81 Mbit vs 94 on MT7628N, USB-MODES) and conflicts
+  with flow offloading; hotel wifi is not shaped.
+- **dnsmasq:** `cachesize=4096` (from 1000), query logging off (default),
+  `ednspacket_max=1232` (default); one upstream DoH proxy; no `all-servers`.
+- **Wi-fi (25.12 mac80211/hostapd):** 2.4 GHz `HT20` (40 MHz in 2.4 is harmful),
+  5 GHz `VHT80` (unit A bench: phy1 MT7613 5 GHz ch36 VHT80 23 dBm; phy0 2.4 GHz ch1
+  HT20 24 dBm; country US, no DFS). `legacy_rates='0'`, `cell_density='0'` (802.11b
+  rates off, 6/12/24 basic rates; 25.12 already defaulted legacy_rates 0, set
+  explicitly); WMM on by default; AP `dtim_period='3'`; beacon 100 default.
+- **Unused daemons:** none beyond the stack needed (uhttpd, dnsmasq, firewall4,
+  travelmate, https-dns-proxy, tc-state, cron, dropbear, odhcpd); no UPnP, no splash,
+  syslog is a RAM ring buffer.
+
+---
+
 ## 3. DNS one-click selector
 
 Five profiles, nothing exotic:
@@ -268,18 +296,102 @@ consecutive failures → dnsmasq falls back to DHCP-learned DNS **and sets
 endpoint recovers, the proxy is re-asserted and the chip clears. The giftee sees a
 notice, never a dead internet.
 
+### 3.3 DNS blocklist — Hagezi Multi PRO + TIF Mini (2026-12-18 owner request)
+
+Owner request: "build a proper good auto updating blocklist ... protect from spyware,
+malware, ads, theft". Feasibility on TR1200 (128 MB RAM, 16 MB flash, ~7.9 MB overlay
+free, 580 MHz single core; measured on unit A 2026-12-18):
+
+- **AdGuard Home** (33.3 MB installed Go binary + data) and **Pi-hole** (LAMP/Docker
+  stack) cannot ship onboard. AGH's compressed package alone is 10.8 MB on a 15.5 MB
+  firmware partition where ~7.9 MB overlay is free; Pi-hole has no OpenWrt MIPS fit.
+  They are possible only on a **USB extroot** (USB stick + block-mount; USB-MODES). Not
+  shipped; nothing fakes them.
+- OpenWrt 25.12 candidates from the real mipsel_24kc index: `adblock` 31 KB apk but
+  pulls gawk/coreutils-sort/rpcd; `adblock-fast` 31 KB apk (deps curl/ucode already
+  present); `banip` 39 KB (IP lists, gawk/rpcd). We chose a thin in-tree manager
+  (`/usr/bin/tc-blocklist`, shell+curl+awk, no extra package) so one owner
+  (`tc-state`) controls the dnsmasq link, restarts, trust gating and fallback;
+  `adblock-fast` remains the compatible fallback if upstream feeds are wanted later.
+- **Lists chosen:** HaGeZi Multi PRO (236,496 domains: ads, trackers, telemetry,
+  phishing, malware, scams, fakes, cryptojacking) + HaGeZi Threat Intelligence Feeds
+  mini (126,367 domains: live malware/phishing/C2 feeds), both in ready-made dnsmasq
+  `local=/domain/` format. ~363k entries ⇒ ~6 MB dnsmasq RSS measured (baseline
+  1,232 kB; 50k = 3,908 kB; 150k = 5,660 kB; 300k = 5,816 kB VmRSS on the box).
+- **Memory/storage:** live list is downloaded to `/var/run` (= /tmp, RAM) — no flash
+  wear; daily cron `37 4 * * * /usr/bin/tc-blocklist update` (`--compressed`, ~10 MB
+  raw / ~2-3 MB wire) plus on-demand when first ONLINE without a live list. Bundled
+  flash fallback `etc/travelcat/blocklist-fallback.domains.gz` (81 KB, 9,927 sampled
+  threat domains from PRO + TIF Mini, materialized into RAM) protects while offline /
+  while the full download completes.
+- **Gating (trust):** blocklist active only when ONLINE on an **untrusted** uplink
+  (`protection: strict`). Paused (`paused`) in OFFLINE/ASSOCIATED/PORTAL so captive
+  portals can never be blocked; off (`lenient`) on a **trusted** saved network (home)
+  for max speed. `tc-state` owns the `/tmp/dnsmasq.d/travelcat-block` link and the
+  single dnsmasq restart; `/usr/bin/tc-blocklist` only fetches/validates (checks ≥50k
+  PRO entries, ≥30k TIF entries, every line `local=/[A-Za-z0-9._-]+/` or `#`/blank).
+- Live state in state.json: `blocklist: {active, source: live|fallback|off, entries}`.
+
 ---
 
-## 4. Security posture (always-on-untrusted networks, trusted-home aware)
+## 4. Security posture (untrusted by default; trusted home = lenient)
 
-- **Firewall:** WAN-side input default-deny (established/related only); admin + PWA
-  bound to **LAN/br-lan only** (uhttpd listen on br-lan, no WAN listener); dropbear
-  LAN-only. Hotel network = WAN zone always, **including** when the uplink is wifi —
-  there is no "trusted hotel".
-- **Home = trusted zone:** when the active uplink SSID equals the `home` entry,
-  `travelcat home-mode on` applies the stricter posture (uplink is the family LAN:
-  disable the guest-facing DMZ assumptions, enable deeper blocking, allow LAN-side
-  admin from the home network too). Detection = exact SSID match on the active uplink.
+- **Trust model (2026-12-18 owner request):** every saved uplink (travelmate SSID) has
+  a persisted `trusted` flag in `/etc/config/travelcat` (`config saved`), default
+  **untrusted** for new networks; `network.join` keeps an existing choice;
+  `network.forget` removes it. `GET state` exposes `saved_networks[]`
+  (ssid/trusted/current) and marks each scan row `saved`/`trusted`; `POST
+  network.trust.set {ssid,trusted}` changes it live (no reboot). Effect on the
+  connected uplink:
+
+  | uplink | protection | DNS blocklist | DNS lock / firewall |
+  |---|---|---|---|
+  | untrusted (default) | strict | Hagezi PRO + TIF Mini ON | armed |
+  | trusted (home) | lenient | OFF (max speed, fewer false positives) | armed |
+  | not ONLINE (offline/associated/portal) | paused | OFF (portal safety) | baseline |
+
+  The firewall baseline never weakens on trusted networks; trust only relaxes
+  filtering. The earlier "home-mode stricter posture" idea is superseded: home is the
+  *lenient* network, every other network is the hostile one. `uplink_trusted` in
+  state.json is true/false/null.
+- **Firewall hardening (61-travelcat-net, idempotent; also runs after a keep-settings
+  upgrade so an old firewall config is migrated):** wan/wwan zone input REJECT
+  (established/related only; travelmate adds `trm_wwan` to wan), forward DROP, masq;
+  inbound rules only DHCP renew/reply, MLD and essential ICMPv6 (no echo-request);
+  Allow-Ping, Allow-IGMP, Allow-ICMPv6-Forward and IPSec/ISAKMP removed. Defaults:
+  `syn_flood=1`, `drop_invalid=1`, `tcp_syncookies=1`, software `flow_offloading=1`
+  (§2.4). No UPnP (package absent). Admin + PWA stay LAN-only: uhttpd listens on
+  0.0.0.0:80 but the wan zone input REJECTs; dropbear is bound to `lan`.
+- **DNS lock:** `dns_lock_tcp`/`dns_lock_udp` redirects DNAT all LAN port-53 traffic
+  to the router's dnsmasq (nft redirect, both families); `block_dot` rejects LAN
+  TCP/UDP 853 (DNS-over-TLS) to any destination. DNS-over-HTTPS on 443 cannot be
+  blocked without breaking HTTPS; the blocklist covers known DoH domains and the
+  router's own DNS is encrypted (DoH) regardless. Documented limit, not hidden.
+- **VPN WireGuard + kill switch (2026-12-18):**
+  - **Tailscale**: OpenWrt `tailscale` 1.106.4-r2 (mipsel_24kc) is 10.8 MB apk /
+    **33.3 MB installed** (+ `kmod-tun`) vs ~7.9 MB free overlay — **cannot fit
+    onboard**; only on USB extroot with a ≥64 MB stick (USB-MODES). Not shipped, not
+    faked.
+  - **WireGuard**: native kernel `kmod-wireguard` + `wireguard-tools` fits (~215 KB
+    compressed with ip-tiny + chacha20poly1305/curve25519/udptunnel4/6; image grows to
+    ~7.8 MB). Profiles are netifd `wireguard` interfaces (`wg_<id>`, metric 10,
+    auto 0) + metadata in `travelcat` (`config vpn`); keys live only in
+    `/etc/config/network` (0600). Two non-tech flows: import a standard `.conf`
+    (`vpn.import`, home router/app or a downloaded Mullvad file) and Mullvad with
+    only the 16-digit account number (`vpn.mullvad.setup`: router generates keypair,
+    POSTs account+pubkey to `https://api.mullvad.net/wg` → tunnel address, picks a
+    relay from `api.mullvad.net/public/relays/wireguard/v1/`, auto country
+    us/ca/gb/de/nl/se/fr/jp/au). Account number and key are never logged or stored in
+    travelcat.
+  - **Kill switch:** while a profile is active AND ONLINE, firewall forwarding
+    `lan_wan` is disabled and `lan_vpn` enabled (zone `vpn`, masq=1). Disconnect/forget
+    restores `lan_wan`. During PORTAL the kill switch is suspended so the captive
+    portal sign-in page loads; it re-arms on ONLINE. netifd never auto-brings a wg
+    interface; tc-state brings it up only when ONLINE and reconnects the saved active
+    profile after boot. VPN state lives in state.json (`vpn` object).
+  - Router DNS queries ride the tunnel when the default route (metric 10 < trm_wwan
+    100) points into wg; a provider-pushed DNS address in an imported .conf is
+    ignored (router keeps its own DoH profiles/blocklist).
 - **Admin model — "physical presence":** the TR1200's side **mode slider** (EV_SW
   `BTN_0`, see DTS in RESEARCH.md) is the admin grant: flipping it issues a 60-second
   admin token broadcast to the LAN (PWA shows "Admin unlocked by switch — 60 s"), used
@@ -290,8 +402,8 @@ notice, never a dead internet.
   *Emergency support path:* root login password, generated at flash time, printed on
   the **owner's private record only** (never the gift card), for Tyler-driven
   remote-assist via travel.cat → "call Tyler" flow (roadmap: Tailscale, v2).
-- **No UPnP** (miniupnpd absent from the image), **guest isolation off** — one trusted
-  family SSID; `isolate=0`, client-to-client allowed (AirPlay across rooms is a feature).
+- **No UPnP** (miniupnpd absent from the image), **guest isolation off** — one family
+  SSID; `isolate=0`, client-to-client allowed (AirPlay across rooms is a feature).
 - **Station MAC policy:** per-network **stable-random MAC** — seeded by SSID hash
   (`macaddr` override per uplink). Known nets keep a stable identity (portal sessions,
   hotel billing sticks); brand-new networks get a fresh random identity per network,
@@ -333,6 +445,27 @@ and shows a "you can always come back" note).
   show/hide + validation, no `prompt()`)
 - Settings: Experience level picker, Internet helper (5 DNS profiles), Forget current
   network (when connected), Restart Mochi
+- Saved network trust (tap a saved network → Trusted / Untrusted; `network.trust.set`;
+  §4) and the plain-language VPN screen (Home WireGuard `.conf` import + Mullvad
+  account number setup, connect/disconnect, `vpn.*` ops; §4)
+- **Protection & VPN UI (2026-12-18):** Home rows **Protection** and **VPN** open plain-language
+  screens. Protection shows Strict ON / Home · lighter / Paused, live-or-fallback blocklist
+  entries, an explainer (spyware & malware, phishing & scams, ads & trackers) and
+  "Update blocklist now" (`blocklist.update`); onboarding stays short with no protection setup
+  — untrusted networks are protected automatically and trusted home networks are lighter.
+  Saved networks list on the Wi-Fi picker (tap to toggle Home vs Public in a confirmation
+  sheet); saved scan rows carry a `Home`/`Strict` chip. VPN lists saved profiles (provider,
+  name, Connected/Connecting/Off, Connect/Disconnect, Forget); adding Mullvad asks only for
+  the 16-digit account number and optional country, and Home VPN accepts a pasted or uploaded
+  WireGuard `.conf`. The kill-switch note is in plain words, and Tailscale is an honest
+  "needs a USB stick" disclosure (not a toggle). All sheets share the visualViewport-scroll
+  engine, plain error/loading states, and 320×300 scroll reachability. Net-contract pass:
+  Protection shows the last successful blocklist update (`blocklist.updated`), disables
+  Update with "Updating…" while `blocklist.busy`, and surfaces `blocklist.error` in plain
+  words. VPN surfaces terminal connect failure (`vpn.state:error`, `failed_id`) as
+  "Couldn’t connect" with the failed profile marked "Didn’t connect" and a "Try again"
+  action, and Home VPN correlates `vpn.import` via the returned `request_id` /
+  `vpn.action` busy → done/error instead of guessing from profile lists.
 - Show me around again (walkthrough replay)
 
 **Basic** (+):
@@ -490,7 +623,8 @@ single amber note + one retry button; never a red wall of error text. The cat lo
 - **API bridge** (`web/js/app.js` ↔ `/cgi-bin/tc-api`): `GET tc-api?op=state` (state
   JSON), `POST tc-api?op=<action>` (dns.set, network.join, network.forget, network.scan,
   portal.check, reboot, update.check, update.install, walkthrough.done, rename, tier.set,
-  led.set, admin.request).
+  led.set, admin.request, network.trust.set, vpn.import, vpn.mullvad.setup,
+  vpn.connect, vpn.disconnect, vpn.forget, **blocklist.update**).
   The UX pass (2026-12-18) added `joining`, `tier`, `led_night`, `family_name`,
   `walkthrough_done` and `ota` to the state answer, made `GET state` a single jq over cached
   files (~0.15 s on unit A, down from ~0.33 s), and made the PWA durable across a lost or
@@ -498,6 +632,33 @@ single amber note + one retry button; never a red wall of error text. The cat lo
   retried, a lost `network.join` POST is retried while the UI keeps the Connecting… card, and
   a stale state answer can no longer bounce the giftee back to setup. Foreground polling is
   1.5 s (1 s while joining/pending).
+  *Net-protect additions (2026-12-18):* state.json gains `uplink_trusted`,
+  `protection` (strict|lenient|paused), `saved_networks[]` ({ssid,trusted,current}),
+  `blocklist` ({active,source,entries}), `vpn` ({connected,busy,error,active,
+  profiles[{id,provider,name,active,connected,endpoint,country}]}); each scan row in
+  `networks[]` gains `saved`/`trusted`. Ops are enqueued exactly like the existing
+  ones; tc-state validates ssids against travelmate uplinks / profiles. `vpn.import`
+  carries a WireGuard config (private key) in the action spool file (umask 077,
+  consumed and deleted by tc-state; never logged); `vpn.mullvad.setup` carries only
+  the 16-digit account number and performs the API call from a background job.
+  `blocklist.update` bypasses the 10-minute tc-blocklist cron throttle for the PWA's
+  manual "Update blocklist now". DNS/profile work still runs in the `dns_worker`
+  process; the main loop signals blocklist changes through `dns.dirty`.
+  Full contract + plain-language UI spec sent to the UX lane (`agent://travelcat-ux`).
+  *Net-contract follow-up (2026-12-18):* `blocklist` now also carries `updated` (epoch
+  of the last successful live download, 0 = never), `busy` (update running) and
+  `error` (last failure's plain message or null), written by `tc-blocklist` to
+  `/var/run/travelcat/blocklist.status` (`mark-busy` sets `busy` before the manual op's
+  background child starts). `vpn` now carries `state` (`off|connecting|connected|
+  error`), `failed_id` (profile whose connect timed out, else null) and `action`
+  (`{id,type:"import",status:"busy|done|error",profile_id,error}`): `vpn.import` is
+  two-phase (action writes busy + pending files, the next tick commits and publishes
+  done with `profile_id` or error with a plain reason), and the POST response includes
+  `request_id` matching `vpn.action.id` (the spool file also carries top-level `id`).
+  A connect that stays ONLINE without a handshake for `TC_VPN_TIMEOUT` seconds
+  (default 45) becomes a terminal error: active flag cleared, `ifdown`, kill switch
+  released, `vpn.error` plain reason + `failed_id` set; retry via `vpn.connect` clears
+  it, `vpn.disconnect`/`vpn.forget` reset it (the countdown pauses while not ONLINE).
   *Implementation (2026-12-14):* the CGI runs unprivileged and changes nothing itself — each
   POST is one file in `/var/run/travelcat/cmd/` (`<ts>-<pid>-<op>.json`, written hidden and
   renamed whole) and `tc-state` is the single consumer that validates and applies it. The
@@ -543,3 +704,8 @@ v1 = owner spec + speed chip + night mode + PWA reset. Nothing else ships.
 | Open AP first join before uplink (owner ruling 2026-12-18) | iOS CNA probes captive.apple.com; with no uplink dnsmasq has no upstream so the lookup fails and no portal/fake Success is served. Expected: iOS "no internet" notice, not a CNA sheet; travel.cat still resolves locally. Bench-test on iPhone before configuring an uplink (device lane: ask owner to try); §1 |
 | 100 Mbit ethernet + Wi-Fi 5 ceiling | expectation set in help text ("up to ~90 Mbit through the LAN port; wifi uplink usually faster"); speed chip shows reality |
 | DNS profile switch races portal dance | single writer (`tc-state`) owns dnsmasq mutations; PWA actions enqueue, never write uci directly |
+| Blocklist download fails/slow on hotel wifi | bundled flash fallback (9,927 threat domains) is active immediately while `tc-blocklist update` retries; previous live list in RAM survives transient failures; fallback validated (≥50k/≥30k entries, line whitelist) |
+| Kill switch breaks captive portal sign-in | kill switch is suspended while not ONLINE (PORTAL/ASSOCIATED/OFFLINE) and re-armed on ONLINE |
+| VPN throughput on 580 MHz | WireGuard is kernel-space but CPU-bound on a single core; expected well below line rate on 5 GHz [UNVERIFIED — measure on unit A with uplink] |
+| Tailscale/AdGuard Home requested by owner | both exceed the 16 MB flash (~33 MB / ~30 MB installed); only USB extroot path, documented in USB-MODES, not shipped/faked |
+| DoH bypasses DNS lock | port 443 cannot be blocked without breaking HTTPS; blocklist blocks known DoH domains, router DNS itself is DoH; documented limit |

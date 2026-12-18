@@ -137,7 +137,29 @@ copied from a wiki page. Two corrections to hand-me-down knowledge:
 - **5 GHz throughput of the TR1200 itself** (MT7613BE). A sibling MT7613 device on a
   faster MT7621 SoC measured ~290 Mbit at 80 MHz; nothing published for MT7628+MT7613.
 
+## USB extroot — the only path to Tailscale / AdGuard Home / Pi-hole (2026-12-18)
+
+Measured package sizes from the 25.12.6 `mipsel_24kc` + `mt76x8` kmods indexes (2026-12-18)
+and the unit-A overlay (`7.9 MB free of 8.3 MB`, 128 MB RAM, ~58 MB available):
+
+| Software | Installed size (compressed apk) | Onboard 16 MB flash? | Notes |
+|---|---|---|---|
+| **Tailscale** `tailscale-1.106.4-r2` | **33.3 MB** (10.8 MB apk) + `kmod-tun` 45 KB | **No** — apk alone > free overlay | Needs USB extroot + ≥64 MB stick; Go runtime RSS adds ~40–70 MB on a 128 MB box — tight, not shipped/faked |
+| **AdGuard Home** (Go binary, community/static build) | ~30 MB binary + 5–15 MB data | **No** | Extroot USB stick; RAM ~40–70 MB, very tight alongside travelmate/DoH; dnsmasq blocklist is the shipped answer (DESIGN §3.3) |
+| **Pi-hole** | needs full Linux userland (LAMP/Docker); no OpenWrt MIPS package | **No** | Not practical on 128 MB/580 MHz; no Docker in this image |
+| **WireGuard** `wireguard-tools` + `kmod-wireguard` | **~215 KB compressed** total with ip-tiny + chacha20poly1305/curve25519/udptunnel4/6 | **Yes — shipped** | Native netifd proto; home `.conf` import + Mullvad account setup (DESIGN §4) |
+| **Hagezi PRO + TIF Mini blocklist** | ~10 MB raw text in `/tmp` (RAM), **0 flash**; flash fallback 81 KB gz | **Yes — shipped** | `tc-blocklist` cron + tc-state link/restart (DESIGN §3.3); ~6 MB dnsmasq RSS measured |
+
+Extroot recipe (owner-only, not shipped): USB stick ≥1 GB (ext4; 64 MB is too small once
+Tailscale/AGH logs/cache grow) → install `kmod-usb-storage`, `kmod-fs-ext4`, `block-mount`,
+`e2fsprogs` → copy overlay to `/tmp/overlay` on the stick → `uci set fstab.@mount[0].enabled=1`
+with `option target '/overlay'` → reboot and verify `df -h /overlay`. With extroot,
+`apk add tailscale` / a static AdGuard Home binary become possible but remain
+unsupported/untested on this box; nothing in the shipped image depends on it.
+
 ## Rebuild note
 
 Owner variant image = `tools/build-image.sh all` after adding packages to the package
 list in the build script + `PACKAGES=` line; 75 s; re-run simulate-firstboot.
+Net-protect (2026-12-18) already adds `wireguard-tools kmod-wireguard` to the stock
+package list; the DNS blocklist needs no extra package (`tc-blocklist` in files/).

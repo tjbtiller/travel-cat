@@ -11,6 +11,8 @@ start() {
 
   # OpenWrt 25.12 packages with apk; there is no opkg.
   command -v apk >/dev/null 2>&1 && {
-    (crontab -l 2>/dev/null | grep -v 'apk update' ; echo '17 4 * * * apk update') | crontab - || true
+    (crontab -l 2>/dev/null | grep -v -e 'apk update' -e 'tc-blocklist update'
+     echo '17 4 * * * apk update'
+     echo '37 4 * * * /usr/bin/tc-blocklist update') | crontab - || true
   }
 }
