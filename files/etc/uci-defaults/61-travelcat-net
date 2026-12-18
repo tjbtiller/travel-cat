@@ -102,11 +102,22 @@ if [ -f /etc/config/dhcp ]; then
 fi
 
 # ---- wireless: no 802.11b legacy rates, DTIM 3 on the APs ----------------------------------
-if [ -f /etc/config/wireless ]; then
-	for r in $(uci -q show wireless | sed -n 's/^wireless\.\([^.]*\)=wifi-device$/\1/p'); do
-		uci -q set "wireless.$r.legacy_rates"='0'
-		uci -q set "wireless.$r.cell_density"='0'
-	done
+	if [ -f /etc/config/wireless ]; then
+		for r in $(uci -q show wireless | sed -n 's/^wireless\.\([^.]*\)=wifi-device$/\1/p'); do
+			uci -q set "wireless.$r.legacy_rates"='0'
+			uci -q set "wireless.$r.cell_density"='0'
+			# mt7615e 5 GHz VHT80 data-plane stall (bench 2026-12-18, unit A: full-rate
+			# association, then ~74 KB/s bulk and 30-75% packet loss in BOTH directions;
+			# channel survey clean, tx failed=0; VHT20 is loss-free). Cap just that silicon:
+			# config_generate's default VHT80 stays for anything else.
+			ch=$(uci -q get "wireless.$r.channel")
+			case $ch in ''|*[!0-9]*) continue ;; esac
+			[ "$ch" -ge 32 ] || continue
+			p=$(uci -q get "wireless.$r.path")
+			case "$(readlink "/sys/bus/pci/devices/${p##*/}/driver" 2>/dev/null)" in
+			*mt7615e*) uci set "wireless.$r.htmode"='VHT20' ;;
+			esac
+		done
 	for i in $(uci -q show wireless | sed -n 's/^wireless\.\([^.]*\)=wifi-iface$/\1/p'); do
 		[ "$(uci -q get "wireless.$i.mode")" = ap ] && uci -q set "wireless.$i.dtim_period"='3'
 	done
