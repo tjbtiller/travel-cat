@@ -6,16 +6,17 @@ after the engine landed on main; **rebuilt 2026-12-18 for the owner's open-Wi-Fi
 `encryption=none`, no key, `ieee80211w=0`; no PSK generated or shipped; card QR
 `WIFI:T:nopass;S:<ssid>;;` — DESIGN §1), then again the same day with the **UX pass merged**
 (`feat/ux-pass`: install-as-app PWA, manifest scope `/travelcat/`, maskable icons + screenshots)
-and `tc-state`'s first-boot dnsmasq `restart` fix (§6.9). Re-run the proofs with `tools/simulate-firstboot.sh all`
+and `tc-state`'s first-boot dnsmasq `restart` fix (§6.9); rebuilt again with the **iOS overlay fix**
+(walkthrough/sheets follow `window.visualViewport`; DESIGN §7). Re-run the proofs with `tools/simulate-firstboot.sh all`
 (≈35 s) and `tools/simulate-tcstate.sh` (≈2 min), both unprivileged. Bench card: `FLASH-CHEAT.md`.
 
 ## 1. Artifacts (`images/`)
 
 | File | Bytes | sha256 | What it is |
 |---|---|---|---|
-| `travelcat-25.12.6-unit-A-sysupgrade.bin` | 7536915 | `b28736b16c737f73d1fdb9bf00918a3d72e12b50559abc725b8f7790b809d241` | **Unit A (Mochi express)** — identity in ROM, open AP, re-arms after any reset |
-| `travelcat-25.12.6-unit-B-sysupgrade.bin` | 7536915 | `acabd48d43da1d5017fdb841a49752125675859bd40f77ead887a63b7b040a9d` | **Unit B (Biscuit express)** — same |
-| `travelcat-25.12.6-unit-generic-sysupgrade.bin` | 7536915 | `b5a4dab12585e6aaf2194ee567200876b43c9420e2407124fa031870270e3c32` | No identity (stock behaviour). Fallback only |
+| `travelcat-25.12.6-unit-A-sysupgrade.bin` | 7602451 | `6a0de610df6be1b92992d7b434c213974daa97df37c6fe2ed78a783c208ea08f` | **Unit A (Mochi express)** — identity in ROM, open AP, re-arms after any reset |
+| `travelcat-25.12.6-unit-B-sysupgrade.bin` | 7602451 | `ec7f71f7b9bc7a74dd4c066c4f3bd4975b1d56e8bde1ab14bb8bfa7f98be3309` | **Unit B (Biscuit express)** — same |
+| `travelcat-25.12.6-unit-generic-sysupgrade.bin` | 7602451 | `b968f39dcf12b96d647b155839b07b2dd24ddc2c899995cade0566bbf5dfa3d7` | No identity (stock behaviour). Fallback only |
 | `travelcat-identity-A.tar.gz` | 304 | `aa9b3baea6ac51e28e63962286c345f1fcc0d47e81b71decb65d0b9882a5b717` | Identity for `sysupgrade -f` onto the generic image (no PSK) |
 | `travelcat-identity-B.tar.gz` | 303 | `cb3bb7f292dcd8c95336c150f0a1cbf4fb7cdd237004cd4b2f92549e647207b1` | same |
 | `travelcat-25.12.6-unit-{A,B,generic}-sysupgrade.manifest` | 5187 | `5eaa407b798fedfbfd346ffe5a4c8fd326327f8216cc6ebd36bdf1c226e8133f` | Full package list, 161 packages, identical for all three |
@@ -34,9 +35,9 @@ There is **no factory image** for this device: the ImageBuilder emits only `squa
 (`make info`: profile `cudy_tr1200-v1`, SupportedDevices `cudy,tr1200-v1 R46`). Stock firmware accepts only
 Cudy-signed files, hence Cudy's own intermediate image for hop 1.
 
-Image layout (all three): kernel 2,124,003 bytes, squashfs 5,367,568 bytes at byte 2,124,003, padding to
-0x730000, then the JSON metadata (`"version":"25.12.6"`, `"revision":"r33311-981c978eff"`,
-`"board":"cudy_tr1200-v1"`). 7.2 MiB of a 15.5 MiB firmware partition — about 8.3 MiB left for settings and packages.
+Image layout (all three): kernel 2,124,003 bytes, squashfs 5,429,184 bytes at byte 2,124,003, padding to
+0x740000, then the JSON metadata (`"version":"25.12.6"`, `"revision":"r33311-981c978eff"`,
+`"board":"cudy_tr1200-v1"`). 7.3 MiB of a 15.5 MiB firmware partition — about 8.2 MiB left for settings and packages.
 
 ## 2. Recipe
 
@@ -87,20 +88,20 @@ generic image has none):
   -rwxr-xr-x  root/root   25529  /usr/bin/tc-state
   -rwxr-xr-x  root/root    4377  /www/cgi-bin/tc-api
   lrwxrwxrwx  root/root      12  /www/luci -> cgi-bin/luci
-  -rw-r--r--  root/root   17580  /www/travelcat/index.html
+  -rw-r--r--  root/root   17651  /www/travelcat/index.html
   -rw-r--r--  root/root    1586  /www/travelcat/manifest.webmanifest
   -rw-r--r--  root/root    2106  /www/travelcat/sw.js
-  -rw-r--r--  root/root   19838  /www/travelcat/css/app.css
-  -rw-r--r--  root/root   48967  /www/travelcat/js/app.js
+  -rw-r--r--  root/root   21040  /www/travelcat/css/app.css
+  -rw-r--r--  root/root   53724  /www/travelcat/js/app.js
   -rw-r--r--  root/root   16650  /www/travelcat/icons/icon-512.png
   -rw-r--r--  root/root    6097  /www/travelcat/icons/icon-192.png
   -rw-r--r--  root/root    6057  /www/travelcat/icons/apple-touch-icon.png
   -rw-r--r--  root/root    1602  /www/travelcat/icons/icon.svg
   -rw-r--r--  root/root    5442  /www/travelcat/icons/maskable-192.png
   -rw-r--r--  root/root   14756  /www/travelcat/icons/maskable-512.png
-  -rw-r--r--  root/root  101851  /www/travelcat/screenshots/home-phone.png
-  -rw-r--r--  root/root   73072  /www/travelcat/screenshots/home-wide.png
-  -rw-r--r--  root/root  109689  /www/travelcat/screenshots/walkthrough-phone.png
+  -rw-r--r--  root/root  104863  /www/travelcat/screenshots/home-phone.png
+  -rw-r--r--  root/root   89653  /www/travelcat/screenshots/home-wide.png
+  -rw-r--r--  root/root  148915  /www/travelcat/screenshots/walkthrough-phone.png
 ```
 
 ## 4. How identity lands (per-unit = no injection step at flash)
@@ -137,7 +138,7 @@ the real `hotplug-call` chain, `uci_apply_defaults` lifted verbatim from the ima
 | generic + identity-A tar (`sysupgrade -f`) | 41/41 — identity from the overlay, same result as unit-A |
 | unit-A second boot (fresh tmpfs) | 4/4 — walkthrough done persists; applier finds nothing left to do |
 | sysupgrade validator | 4/4 — the **official 25.12.6** `/usr/libexec/validate_firmware_image` (board `cudy,tr1200-v1`): `valid/forceable = true/true` for unit-A, unit-B, generic, and the official image as control. Hop 3 needs no force |
-| http, image's own uhttpd | `/` 200 → `/travelcat/`, `/travelcat/` 200 (17,580 B, iOS meta present), `js/app.js` 200, icon 200, `cgi-bin/tc-api?op=state` 200 `{"walkthrough_done":true,"cat":"Mochi"}`, `/luci/` 200. UX pass files present in the image: manifest pins `start_url`/`scope` `/travelcat/`, maskable 192/512 icons, 3 screenshots |
+| http, image's own uhttpd | `/` 200 → `/travelcat/`, `/travelcat/` 200 (17,651 B, iOS meta present), `js/app.js` 200, icon 200, `cgi-bin/tc-api?op=state` 200 `{"walkthrough_done":true,"cat":"Mochi"}`, `/luci/` 200. UX pass files present in the image: manifest pins `start_url`/`scope` `/travelcat/`, maskable 192/512 icons, 3 screenshots; `js/app.js` binds `window.visualViewport` resize/scroll for iOS overlay reachability |
 
 Also proven by the same run:
 
@@ -219,7 +220,11 @@ this very image; §7 lists what only the bench can show. The merged **UX pass** 
 `Install app` row + iOS A2HS over plain http, manifest `start_url`/`scope` `/travelcat/` with maskable
 icons + screenshots, bottom-sheet password prompt with validation, and honest HTTPS fallback for native
 Chrome install (§7/DESIGN §7). Its `api/report` contract check still passes (every field `app.js` reads
-and every op it posts is served by `tc-api`).
+and every op it posts is served by `tc-api`). The iOS overlay fix (2026-12-18) pins walkthrough/sheet
+overlays to `window.visualViewport` (`--tc-vvh`/`--tc-vvo` CSSOM rule, resize/orientation/scroll
+listeners), uses growing scroll flow instead of vertical centering, skips touch autofocus, and calls
+`scrollIntoView` on field focus so the keyboard can't clip the walkthrough name step; verified by the
+UX lane's overlay/flow/audit/demo suites and grepped in this image's `/www/travelcat/js/app.js`.
 
 Still not in it: the slider admin token (so `update.install` and anything else admin-gated — including
 the Advanced tier unlock — is refused until that handler exists), the speed chip, a PWA reset from the

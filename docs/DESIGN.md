@@ -465,6 +465,14 @@ single amber note + one retry button; never a red wall of error text. The cat lo
   it registers only when `isSecureContext` and is therefore inert on-device until
   fronted by TLS (the router is the server — offline shell cache is a future-TLS
   nicety; documented, not an oversight). v1 remains iPhone-first.
+- **iOS overlays & keyboard (2026-12-18 fix):** walkthrough and bottom-sheet overlays are
+  pinned to `window.visualViewport` height/offsetTop via a live CSSOM `:root` rule
+  (`--tc-vvh`/`--tc-vvo`, no inline styles), synced on resize/orientation/visualViewport
+  resize+scroll; they use growing scroll flow (no vertical-centering inside a scroller),
+  touch devices skip autofocus on open, and field focus scrolls the input into view.
+  This keeps the walkthrough name prompt and sheets reachable when the iPhone keyboard
+  opens (owner-reported clipping fixed in `feat/ux-pass` `8da198e`; verified by the UX
+  lane's overlay/flow/a11y suites and checked in the image's `/www/travelcat/js/app.js`).
 - **API bridge** (`web/js/app.js` ↔ `/cgi-bin/tc-api`): `GET tc-api?op=state` (state
   JSON), `POST tc-api?op=<action>` (dns.set, network.join, network.forget, network.scan,
   portal.check, reboot, update.check, update.install, walkthrough.done, rename, tier.set,

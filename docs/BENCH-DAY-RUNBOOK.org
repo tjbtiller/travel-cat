@@ -24,9 +24,9 @@ entry point is the card's two QR codes: join wifi, then open `travel.cat`
 
 | File | Bytes | SHA-256 |
 |---|---|---|
-| `travelcat-25.12.6-unit-A-sysupgrade.bin` | 7536915 | `b28736b16c737f73d1fdb9bf00918a3d72e12b50559abc725b8f7790b809d241` |
-| `travelcat-25.12.6-unit-B-sysupgrade.bin` | 7536915 | `acabd48d43da1d5017fdb841a49752125675859bd40f77ead887a63b7b040a9d` |
-| `travelcat-25.12.6-unit-generic-sysupgrade.bin` | 7536915 | `b5a4dab12585e6aaf2194ee567200876b43c9420e2407124fa031870270e3c32` |
+| `travelcat-25.12.6-unit-A-sysupgrade.bin` | 7602451 | `6a0de610df6be1b92992d7b434c213974daa97df37c6fe2ed78a783c208ea08f` |
+| `travelcat-25.12.6-unit-B-sysupgrade.bin` | 7602451 | `ec7f71f7b9bc7a74dd4c066c4f3bd4975b1d56e8bde1ab14bb8bfa7f98be3309` |
+| `travelcat-25.12.6-unit-generic-sysupgrade.bin` | 7602451 | `b968f39dcf12b96d647b155839b07b2dd24ddc2c899995cade0566bbf5dfa3d7` |
 | `travelcat-identity-A.tar.gz` | 304 | `aa9b3baea6ac51e28e63962286c345f1fcc0d47e81b71decb65d0b9882a5b717` |
 | `travelcat-identity-B.tar.gz` | 303 | `cb3bb7f292dcd8c95336c150f0a1cbf4fb7cdd237004cd4b2f92549e647207b1` |
 | `images/upstream/openwrt-25.12.6-ramips-mt76x8-cudy_tr1200-v1-squashfs-sysupgrade.bin` | 6619411 | `781629dff9de1d36e869fdb0b93a1fbe62b22ac5b199e1bed0a59b3301f9eb83` |
