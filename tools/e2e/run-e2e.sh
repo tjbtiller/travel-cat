@@ -74,7 +74,8 @@ EOF
 
 check)
   on_bench
-  ck "tc-ota check exits 0" "$(dssh '/usr/bin/tc-ota check && echo ok')" ok
+  # 75 = another updater pass holds the lock (the engine's own check after a PWA action): transient, ask again
+  ck "tc-ota check exits 0" "$(dssh 'i=0; until /usr/bin/tc-ota check; do rc=$?; i=$((i + 1)); if [ "$rc" = 75 ] && [ "$i" -lt 4 ]; then sleep 5; else exit "$rc"; fi; done; echo ok')" ok
   st=$(dssh '/usr/bin/tc-ota status')
   ck "the candidate is on offer: build" "$(jq -r '.available.build_id // "null"' <<<"$st")" "$CAND"
   ck "…version, size" "$(jq -r '[.available.version, .available.size] | join(" ")' <<<"$st")" "$CVER $CAND_A_SIZE"
