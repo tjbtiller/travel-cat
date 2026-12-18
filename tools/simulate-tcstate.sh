@@ -40,6 +40,7 @@ stage() {   # pristine: the image with this repo's files/ overlaid, first-booted
   rm -rf "$B/pristine"; mkdir -p "$B"
   extract_rootfs "$IMG" "$B/pristine"
   cp -a files/. "$B/pristine/"   # what the next build ships in place of the image's copies
+  mkdir -p "$B/pristine/srv/media"
   # the unit's identity is gitignored (whatever the builder baked): read it from the image
   ID_CAT=$(jq -r .cat_name "$B/pristine/etc/travelcat/unit.json")
   ID_HOST=$(jq -r .hostname "$B/pristine/etc/travelcat/unit.json")
@@ -52,7 +53,7 @@ stage() {   # pristine: the image with this repo's files/ overlaid, first-booted
   echo "$out" | tail -n 1 | grep -q 'fail=0$' || { echo "first boot failed — fix that first" >&2; exit 1; }
   sed -i "s/^\toption walkthrough_done '1'$/\toption walkthrough_done '0'/" "$B/pristine/etc/config/travelcat"   # re-armed
   mkdir -p "$B/pristine/tc-sim/shims" "$B/pristine/tc-sim/mock" "$B/pristine/tc-sim/sys/block"
-  for s in dnsmasq https-dns-proxy travelmate firewall; do
+  for s in dnsmasq https-dns-proxy travelmate firewall ksmbd wsdd2 lighttpd minidlna; do
     printf '#!/bin/sh\nexec /tc-sim/shims/initd %s "$@"\n' "$s" > "$B/pristine/etc/init.d/$s"; chmod 755 "$B/pristine/etc/init.d/$s"
   done
   printf '#!/bin/sh\necho "wifi $*" >> /tc-sim/mock/log\n' > "$B/pristine/tc-sim/shims/wifi"
@@ -317,12 +318,31 @@ printf '%s\n' '11111111-2222-3333-4444-555555555555' > "$M/block-uuid-$name"
 printf '%s\n' "${label:-ext4}" > "$M/block-label-$name"
 exit 0
 EOF
+  cat > "$B/pristine/tc-sim/shims/ksmbd.adduser" <<'EOF'
+#!/bin/sh
+# Stands in for ksmbd.adduser: records the call without ever writing the password to the log.
+M=/tc-sim/mock
+echo "ksmbd.adduser action=${1:-}" >> "$M/log"
+exit 0
+EOF
+  chmod 755 "$B/pristine/tc-sim/shims/ksmbd.adduser"
   cat > "$B/pristine/tc-sim/shims/mount" <<'EOF'
 #!/bin/sh
 M=/tc-sim/mock
 echo "mount $*" >> "$M/log"
 [ -f "$M/mount-fail" ] && exit 1
 case "$*" in *jffs2*) exit 1 ;; esac
+# record /srv/media mounts so the media probe sees them (the sandbox root persists the files)
+target="" src=""
+for a in "$@"; do
+	case "$a" in /dev/*) src=$a ;; /srv/media) target=$a ;; esac
+done
+if [ "$target" = /srv/media ]; then
+	[ -f /tc-sim/mounts ] || : > /tc-sim/mounts
+	grep -v ' /srv/media ' /tc-sim/mounts > /tc-sim/mounts.n 2>/dev/null || true
+	mv -f /tc-sim/mounts.n /tc-sim/mounts
+	printf '%s /srv/media ext4 rw,noatime 0 0\n' "${src:-/dev/sda1}" >> /tc-sim/mounts
+fi
 exit 0
 EOF
   cat > "$B/pristine/tc-sim/shims/umount" <<'EOF'
@@ -330,12 +350,24 @@ EOF
 M=/tc-sim/mock
 echo "umount $*" >> "$M/log"
 [ -f "$M/umount-fail" ] && exit 1
+for a in "$@"; do
+	if [ "$a" = /srv/media ] && [ -f /tc-sim/mounts ]; then
+		grep -v ' /srv/media ' /tc-sim/mounts > /tc-sim/mounts.n 2>/dev/null || true
+		mv -f /tc-sim/mounts.n /tc-sim/mounts
+	fi
+done
 exit 0
 EOF
   cat > "$B/pristine/tc-sim/shims/df" <<'EOF'
 #!/bin/sh
 M=/tc-sim/mock
 case "$*" in
+*"/srv/media"*)
+	total=$(cat "$M/media-total-kb" 2>/dev/null || echo 62000000)
+	free=$(cat "$M/media-free-kb" 2>/dev/null || echo 60000000)
+	used=$((total - free)); [ "$used" -ge 0 ] || used=0
+	printf 'Filesystem     1024-blocks      Used Available Capacity Mounted on\n/dev/sda1        %s    %s %s 1%% /srv/media\n' "$total" "$used" "$free"
+	exit 0 ;;
 *"/overlay"*)
 	kb=$(cat "$M/overlay-free-kb" 2>/dev/null || echo 123456)
 	printf 'Filesystem     1024-blocks      Used Available Capacity Mounted on\n/dev/sda1        61000000    123000 %s 1%% /overlay\n' "$kb"
@@ -486,6 +518,17 @@ overlay_internal() {
   printf '/dev/mtdblock4 /overlay jffs2 rw,noatime 0 0\noverlayfs:/overlay / overlayfs rw,noatime,lowerdir=/rom,upperdir=/overlay/upper 0 0\n' > "$B/root/tc-sim/mounts"
 }
 free_kb() { printf '%s\n' "$1" > "$MOCK/overlay-free-kb"; }
+media_free_kb() { printf '%s\n' "$1" > "$MOCK/media-free-kb"; }
+media_total_kb() { printf '%s\n' "$1" > "$MOCK/media-total-kb"; }
+media_mount_on() {   # fake the block hotplug mount of the media label
+  grep -v ' /srv/media ' "$B/root/tc-sim/mounts" > "$B/root/tc-sim/mounts.n" 2>/dev/null || true
+  mv -f "$B/root/tc-sim/mounts.n" "$B/root/tc-sim/mounts" 2>/dev/null || true
+  printf '/dev/sda1 /srv/media ext4 rw,noatime 0 0\n' >> "$B/root/tc-sim/mounts"
+}
+media_mount_off() {
+  grep -v ' /srv/media ' "$B/root/tc-sim/mounts" > "$B/root/tc-sim/mounts.n" 2>/dev/null || true
+  if [ -f "$B/root/tc-sim/mounts.n" ]; then mv -f "$B/root/tc-sim/mounts.n" "$B/root/tc-sim/mounts"; fi
+}
 vpn_up() {   # vpn_up up | down — fake tunnel state for the ifup/ifdown/wg shims
   if [[ $1 == up ]]; then
     printf '{"up":true,"pending":false,"ipv4-address":[]}\n' > "$MOCK/vpn-up.json"; : > "$MOCK/wg-up"
@@ -1406,8 +1449,8 @@ scenario_storage() {   # USB extroot detection, safety gates, format worker, sta
   cgi d1 storage.disable '{}'
   ck "storage.disable is queued without an admin grant" "$OUT" '{"ok":true,"queued":true}'
   at_state "disable on active stick → reboot_required pending restart" 10 '.storage.extroot.active == true and .storage.extroot.configured == false and .storage.extroot.state == "reboot_required"'
-  console f2 'echo "mounts=$(uci -q show fstab | grep -c "=mount$") flag=$(uci -q get travelcat.config.storage_enabled)"'
-  ck "disable removed the extroot mount entry and storage_enabled" "$OUT" "mounts=0 flag="
+  console f2 'echo "mounts=$(uci -q show fstab | grep -c "=mount$") extroot=$(uci -q show fstab | grep -c "^fstab.extroot=mount$") media=$(uci -q get fstab.media.target) flag=$(uci -q get travelcat.config.storage_enabled)"'
+  ck "disable removed the extroot mount entry and storage_enabled; baked media mount stays" "$OUT" "mounts=1 extroot=0 media=/srv/media flag="
   overlay_internal; rm -f "$B/tmp/run/travelcat/storage.pending_disable"
   at_state "after restart to internal overlay the stick is an offer again" 6 '.storage.extroot.active == false and .storage.extroot.configured == false and .storage.extroot.state == "offer"'
 }
@@ -1437,8 +1480,8 @@ scenario_storage_safety() {   # mounted/system/small disks and formatter failure
   cgi f1 storage.enable '{"device":"sda","confirm":"erase","size":64000000000}'
   ck "enable queued for failure-path test" "$OUT" '{"ok":true,"queued":true}'
   at_state "format failure → error state with plain sentence" 15 '.storage.extroot.state == "error" and .storage.extroot.error == "That stick could not be formatted — try another USB stick." and .storage.extroot.configured == false and .storage.extroot.busy == null'
-  console f2 'echo "flag=$(uci -q get travelcat.config.storage_enabled) mount=$(uci -q show fstab | grep -c "=mount$")"'
-  ck "failed format left no storage_enabled and no extra mount entry" "$OUT" "flag= mount=1"
+  console f2 'echo "flag=$(uci -q get travelcat.config.storage_enabled) extroot=$(uci -q show fstab | grep -c "^fstab.extroot=mount$") media=$(uci -q show fstab | grep -c "^fstab.media=mount$")"'
+  ck "failed format left no storage_enabled and no extra mount entry (baked extroot+media stay)" "$OUT" "flag= extroot=1 media=1"
   rm -f "$MOCK/mke2fs-fail"
   cgi f3 storage.enable '{"device":"sda","confirm":"erase","size":64000000000}'
   at_state "retry after failure succeeds → reboot_required" 15 '.storage.extroot.state == "reboot_required" and .storage.extroot.configured == true and .storage.extroot.error == null'
@@ -1542,8 +1585,170 @@ scenario_extras() {   # Tailscale install/connect/login-URL/reconnect, whitelist
   ck "extras.install was not refused because of the stale VPN flag" "$(log_count 'action refused: extras.install while VPN is active')" "$nref"
 }
 
+scenario_library() {   # Library MVP: offer/format/active/upload/index/missing/reinsert/password/dlna/disable/limits
+  boot_engine
+  at_state "no stick → library mode none with defaults" 10 '.storage.library.mode == "none" and .storage.library.mounted == false and .storage.library.password_set == false and .storage.library.dlna == true and .storage.library.share == "TravelCat"'
+  ck "dlna friendly name comes from the cat identity" "$(sval .storage.library.dlna_name)" "$ID_CAT Library"
+  ck "no library destructive command on boot" "$(grep -cE '^(sfdisk|mke2fs|mount|umount) ' "$LOG" || true)" 0
+  console initl 'sh -n /etc/init.d/tc-media; echo "syntax=$?"; /etc/init.d/tc-media enabled; echo "enabled=$?"'
+  ck "tc-media init script parses and is enabled" "$(echo "$OUT" | head -n 2 | tr '\n' ' ')" "syntax=0 enabled=0 "
+
+  stick_on 'Tiny stick' 1000000 1 1
+  at_state "sub-1 GiB stick → library error (too small)" 6 '.storage.library.mode == "error" and (.storage.library.error | test("too small"))'
+  stick_off
+
+  stick_on
+  printf 'other\n' > "$MOCK/block-label-sda1"
+  media_total_kb 62000000; media_free_kb 60000000
+  at_state "USB stick → library offer with model/size" 6 '.storage.library.mode == "offer" and .storage.library.device == "sda" and .storage.library.model == "PNY USB 3.0 FD" and .storage.library.size == 64000000000'
+  ck "detection alone never formats the library stick" "$(grep -cE '^(sfdisk|mke2fs|mount|umount) ' "$LOG" || true)" 0
+
+  cgi l1 library.enable '{"device":"sda","confirm":"erase","size":64000000000}'
+  ck "library.enable refused by tc-api without admin grant" "$OUT" '{"error":"admin","hint":"flip the side switch (60s)"}'
+  touch "$B/tmp/run/travelcat/admin.token"
+  cgi l2 library.enable '{"device":"sdaa","confirm":"erase","size":64000000000}'
+  ck "tc-api refuses library device outside sd[a-z]" "$(echo "$OUT" | jq -r .error)" library
+  cgi l3 library.enable '{"device":"sda","confirm":"yes","size":64000000000}'
+  ck "tc-api refuses library confirm != erase" "$(echo "$OUT" | jq -r .error)" library
+  cgi l4 library.enable '{"device":"sda","confirm":"erase","size":"big"}'
+  ck "tc-api refuses non-numeric library size" "$(echo "$OUT" | jq -r .error)" library
+  cgi l4b library.enable '{"device":"sda","confirm":"erase"}'
+  ck "tc-api refuses library enable with no size" "$(echo "$OUT" | jq -r .error)" library
+  cgi l4c library.enable '{"device":"sda","confirm":"erase","size":64000000000,"password":"abc"}'
+  ck "tc-api refuses a short family password" "$(echo "$OUT" | jq -r .error)" library
+  rm -f "$B/tmp/run/travelcat/admin.token"
+
+  drop_action library.enable '{"device":"sda","confirm":"erase","size":64000000000}'
+  has "engine refuses library.enable without an admin grant" 5 grep -q 'action refused: library.enable without an admin grant' "$LOG"
+  touch "$B/tmp/run/travelcat/admin.token"
+  drop_action library.enable '{"device":"sda","confirm":"no","size":64000000000}'
+  has "engine refuses library.enable without confirm=erase" 5 grep -q 'action refused: library.enable without confirm=erase' "$LOG"
+  drop_action library.enable '{"device":"sda","confirm":"erase","size":12345}'
+  has "engine refuses library.enable size mismatch" 5 grep -q 'action refused: library.enable size does not match the detected stick' "$LOG"
+  ck "no library format command from rejected requests" "$(grep -cE '^(sfdisk|mke2fs) ' "$LOG" || true)" 0
+
+  echo 3 > "$MOCK/slow-format"
+  cgi l5 library.enable '{"device":"sda","confirm":"erase","size":64000000000}'
+  DEFPW=$(echo "$OUT" | jq -r '.password // empty')
+  ck "library.enable queued with one-time generated family password" "$(echo "$OUT" | jq -r '[.ok,.queued,(.password | test("^tc-[0-9a-f]+-[0-9a-f]+$"))] | map(tostring) | join(" ")')" "true true true"
+  at_state "library enters formatting state" 8 '.storage.library.mode == "formatting" and .storage.library.busy == "format"'
+  has "library sfdisk ran on the whole disk" 8 grep -q '^sfdisk .*/dev/sda' "$LOG"
+  ck "library GPT script: one partition 2048s with 1 MiB tail" "$(tr '\n' '|' < "$MOCK/sfdisk.stdin")" "label: gpt|start=2048, size=$((125000000-4096)), type=linux|"
+  has "library ext4 labelled travelcat-media (-m 1)" 12 grep -q '^mke2fs .*-t ext4 -L travelcat-media -m 1 -F /dev/sda1' "$LOG"
+  at_state "library active after format (no reboot)" 15 '.storage.library.mode == "active" and .storage.library.mounted == true and .storage.library.total == 63488000000 and .storage.library.free == 61440000000 and .storage.library.password_set == true and .storage.library.busy == null and .storage.library.error == null'
+  has "ksmbd started by tc-media" 10 grep -q '^ksmbd start$' "$LOG"
+  has "lighttpd started by tc-media" 10 grep -q '^lighttpd start$' "$LOG"
+  has "minidlna started by tc-media (DLNA on by default)" 10 grep -q '^minidlna start$' "$LOG"
+  has "wsdd2 started by tc-media" 10 grep -q '^wsdd2 start$' "$LOG"
+  console fstabmedia 'echo "label=$(uci -q get fstab.media.label) target=$(uci -q get fstab.media.target) enabled=$(uci -q get travelcat.config.library_enabled)/$(uci -q get travelcat.config.library_dlna) schema=$(uci -q get travelcat.config.schema)"'
+  ck "fstab media label mount + library_enabled/dlna/schema set" "$(echo "$OUT" | tr '\n' ' ' | sed 's/ $//')" "label=travelcat-media target=/srv/media enabled=1/1 schema=2"
+  ck "ksmbd config: TravelCat share, guest read-only, family write-list, hidden dotfiles" "$(grep -c "'TravelCat'" "$B/root/etc/config/ksmbd")/$(grep -c "'guest_ok' 'yes'" "$B/root/etc/config/ksmbd")/$(grep -c "'write_list' 'family'" "$B/root/etc/config/ksmbd")/$(grep -c "'hide_dot_files' 'yes'" "$B/root/etc/config/ksmbd")/$(grep -c "'veto_files' '.travelcat'" "$B/root/etc/config/ksmbd")" "1/1/1/1/1"
+  ck "lighttpd config: port 8081 on LAN IP, Range static, tmp on stick, no symlinks, /dav WebDAV, CORS, auth for writes" "$(grep -c 'server.port = 8081' "$B/root/etc/lighttpd/lighttpd.conf")/$(grep -c 'server.bind = "192.168.77.1"' "$B/root/etc/lighttpd/lighttpd.conf")/$(grep -c 'server.upload-dirs = ( "/srv/media/.travelcat/tmp" )' "$B/root/etc/lighttpd/lighttpd.conf")/$(grep -c 'server.follow-symlink = "disable"' "$B/root/etc/lighttpd/lighttpd.conf")/$(grep -c 'webdav.activate = "enable"' "$B/root/etc/lighttpd/lighttpd.conf")/$(grep -c 'Access-Control-Allow-Origin.*http://travel.cat' "$B/root/etc/lighttpd/lighttpd.conf")/$(grep -c 'auth.backend.plain.userfile' "$B/root/etc/lighttpd/lighttpd.conf")/$(grep -c 'mod_webdav_min' "$B/root/etc/lighttpd/lighttpd.conf")" "1/1/1/1/1/1/1/1"
+  ck "lighttpd never stages uploads in /tmp (tmpfs guard)" "$(grep -c 'upload-dirs.*"/tmp' "$B/root/etc/lighttpd/lighttpd.conf" || true)" 0
+  ck "minidlna config: friendly name from cat, db on stick, inotify off, only Photos/Music/Videos" "$(grep -c "'friendly_name' '$ID_CAT Library'" "$B/root/etc/config/minidlna")/$(grep -c "'db_dir' '/srv/media/.travelcat/minidlna'" "$B/root/etc/config/minidlna")/$(grep -c "'inotify' '0'" "$B/root/etc/config/minidlna")/$(grep -c "list 'media_dir' 'A,/srv/media/Music'" "$B/root/etc/config/minidlna")/$(grep -c "list 'media_dir' 'P,/srv/media/Photos'" "$B/root/etc/config/minidlna")/$(grep -c "list 'media_dir' 'V,/srv/media/Videos'" "$B/root/etc/config/minidlna")/$(grep -c -E 'Backups|Files' "$B/root/etc/config/minidlna" || true)" "1/1/1/1/1/1/0"
+  ck "library directories created on stick (incl. hidden .travelcat tmp/minidlna)" "$(for d in Photos Music Videos Files Backups Shared .travelcat/minidlna .travelcat/tmp; do [ -d "$B/root/srv/media/$d" ] || echo missing:$d; done | wc -l | tr -d ' ')" 0
+  ck "password stored as salted hash, never plaintext in config/state/log" "$(grep -c 'library_password .sha256\$' "$B/root/etc/config/travelcat")/$(grep -cF "$DEFPW" "$B/root/etc/config/travelcat" || true)/$(grep -cF "$DEFPW" "$STATE" || true)/$(grep -cF "$DEFPW" "$LOG" || true)/$(stat -c %a "$B/root/etc/travelcat/library.auth")/$(stat -c %a "$B/root/etc/lighttpd/tc-media.plain")" "1/0/0/0/600/600"
+  ck "ksmbd.adduser called for family without logging the password" "$(grep -c '^ksmbd.adduser action=-a$' "$LOG")" 1
+
+  console src 'mkdir -p /tmp/src; printf "jpgdata" > /tmp/src/a.jpg; printf "mp3data" > /tmp/src/song.mp3; printf "mp4data" > /tmp/src/clip.mp4; printf "backup" > /tmp/src/bak.txt; printf "shared" > /tmp/src/sh.jpg; printf "hello" > /tmp/src/note.txt; echo ok'
+  console up1 '/usr/bin/tc-media upload Photos a.jpg /tmp/src/a.jpg'
+  ck "tc-media upload answers final name" "$OUT" "a.jpg"
+  has "upload triggers background rescan (photos=1)" 10 bash -c "grep -q '^photos=1$' '$B/root/srv/media/.travelcat/library.counts'"
+  console up2 '/usr/bin/tc-media upload Music song.mp3 /tmp/src/song.mp3; /usr/bin/tc-media upload Videos clip.mp4 /tmp/src/clip.mp4; /usr/bin/tc-media upload Backups bak.txt /tmp/src/bak.txt; /usr/bin/tc-media upload Shared sh.jpg /tmp/src/sh.jpg'
+  has "all categories indexed" 12 bash -c "grep -q '^files=5$' '$B/root/srv/media/.travelcat/library.counts' && grep -q '^songs=1$' '$B/root/srv/media/.travelcat/library.counts' && grep -q '^videos=1$' '$B/root/srv/media/.travelcat/library.counts' && grep -q '^photos=2$' '$B/root/srv/media/.travelcat/library.counts'"
+  console up3 '/usr/bin/tc-media upload Photos a.jpg /tmp/src/a.jpg'
+  ck "upload collision auto-suffixes name (2)" "$OUT" "a (2).jpg"
+
+  TOK=$(printf 'family:%s' "$DEFPW" | base64 -w0)
+  console upa "printf 'hello' | REQUEST_METHOD=POST QUERY_STRING='op=library.upload&dir=Files&name=note.txt' HTTP_AUTHORIZATION='Basic $TOK' CONTENT_LENGTH=5 /www/cgi-bin/tc-api"
+  ck "tc-api streams upload to tc-state spool" "$(echo "$OUT" | tail -n 1)" '{"ok":true,"queued":true}'
+  at_state "uploaded file counted after engine drain + rescan" 12 '.storage.library.files == 7 and .storage.library.other >= 2'
+  console upa2 "printf 'nope' | REQUEST_METHOD=POST QUERY_STRING='op=library.upload&dir=Files&name=bad.txt' HTTP_AUTHORIZATION='Basic badtoken' CONTENT_LENGTH=4 /www/cgi-bin/tc-api"
+  ck "tc-api rejects upload with wrong family password" "$(echo "$OUT" | tail -n 1 | jq -r .error)" auth
+  ck "wrong-password upload wrote nothing" "$([ -e "$B/root/srv/media/Files/bad.txt" ] && echo yes || echo no)" no
+  ck "upload temp dir stays on stick (.travelcat/tmp), no tmpfs leftovers" "$(ls "$B/root/srv/media/.travelcat/tmp" 2>/dev/null | wc -l | tr -d ' ')/$(ls "$B/tmp" 2>/dev/null | grep -c '^upload\.' || true)" "0/0"
+
+  console misc 'ln -s /etc/passwd /srv/media/Photos/link.jpg; printf x > /srv/media/Photos/.hidden.jpg; /usr/bin/tc-media rescan; echo rc=$?'
+  has "rescan excludes dotfiles/symlinks/.travelcat" 10 bash -c "grep -q '^photos=3$' '$B/root/srv/media/.travelcat/library.counts' && ! grep -q 'link.jpg' '$B/root/srv/media/.travelcat/library.json' && ! grep -q '\.hidden' '$B/root/srv/media/.travelcat/library.json' && ! grep -q '\.travelcat' '$B/root/srv/media/.travelcat/library.json'"
+  ck "library.json has version/entries/counts shape" "$(jq -r '[.version, (.entries | type), (.counts.photos), (.counts.songs), (.counts.videos)] | map(tostring) | join(" ")' "$B/root/srv/media/.travelcat/library.json")" "1 array 3 1 1"
+  console getidx2 'REQUEST_METHOD=GET QUERY_STRING=op=library.index /www/cgi-bin/tc-api'
+  ck "tc-api GET library.index serves entries + counts" "$(echo "$OUT" | tail -n 1 | jq -r '[(.entries | length), .counts.photos] | map(tostring) | join(" ")' 2>/dev/null)" "7 3"
+
+  truncate -s 4294967297 "$B/tmp/big.bin"
+  console big '/usr/bin/tc-media upload Files big.bin /tmp/big.bin; echo rc=$?'
+  ck "4 GiB upload limit refuses with plain sentence" "$(echo "$OUT" | grep -c 'Files can be up to 4 GB.')/$(echo "$OUT" | tail -n 1)" "1/rc=1"
+  rm -f "$B/tmp/big.bin"
+  media_free_kb 200000
+  console low '/usr/bin/tc-media upload Files note.txt /tmp/src/note.txt; echo rc=$?'
+  ck "256 MB free reserve refuses upload (storage full)" "$(echo "$OUT" | grep -c 'Storage full')/$(echo "$OUT" | tail -n 1)" "1/rc=1"
+  console lowapi "printf 'x' | REQUEST_METHOD=POST QUERY_STRING='op=library.upload&dir=Files&name=low.txt' HTTP_AUTHORIZATION='Basic $TOK' CONTENT_LENGTH=1 /www/cgi-bin/tc-api"
+  ck "tc-api prechecks free reserve before streaming" "$(echo "$OUT" | tail -n 1 | jq -r '.hint' | grep -c 'Storage full')" 1
+  media_free_kb 60000000
+  cp "$B/root/srv/media/.travelcat/library.counts" "$B/tmp/counts.save"
+  printf 'files=20000\nphotos=3\nsongs=1\nvideos=1\nother=3\ntruncated=0\nlast=1\n' > "$B/root/srv/media/.travelcat/library.counts"
+  console cap '/usr/bin/tc-media upload Files cap.txt /tmp/src/note.txt; echo rc=$?'
+  ck "20k index cap refuses new upload" "$(echo "$OUT" | grep -c 'Library is full (20,000 files).')/$(echo "$OUT" | tail -n 1)" "1/rc=1"
+  console capapi "printf 'x' | REQUEST_METHOD=POST QUERY_STRING='op=library.upload&dir=Files&name=cap.txt' HTTP_AUTHORIZATION='Basic $TOK' CONTENT_LENGTH=1 /www/cgi-bin/tc-api"
+  ck "tc-api prechecks index cap before streaming" "$(echo "$OUT" | tail -n 1 | jq -r '.hint' | grep -c '20,000')" 1
+  cp "$B/tmp/counts.save" "$B/root/srv/media/.travelcat/library.counts"
+  console bigapi "REQUEST_METHOD=POST QUERY_STRING='op=library.upload&dir=Files&name=big.bin' HTTP_AUTHORIZATION='Basic $TOK' CONTENT_LENGTH=4294967297 /www/cgi-bin/tc-api </dev/null"
+  ck "tc-api rejects >4 GiB before reading" "$(echo "$OUT" | tail -n 1 | jq -r '.hint')" "Files can be up to 4 GB."
+
+  rm -f "$B/tmp/run/travelcat/admin.token"
+  cgi p1 library.password '{"password":"NewPass-2026"}'
+  ck "library.password requires current auth when a password is set" "$(echo "$OUT" | jq -r .error)" auth
+  cgi p2 library.password '{"password":"abc"}'
+  ck "library.password rejects short passwords" "$(echo "$OUT" | jq -r .error)" password
+  NEWPW='NewPass-2026'
+  nlog0=$(grep -c 'library: family password updated' "$LOG")
+  console p3 "printf '{\"password\":\"$NEWPW\"}' | REQUEST_METHOD=POST QUERY_STRING=op=library.password HTTP_AUTHORIZATION='Basic $TOK' /www/cgi-bin/tc-api"
+  ck "library.password queued with current family auth" "$(echo "$OUT" | tail -n 1)" '{"ok":true,"queued":true}'
+  has "engine updates family password hash" 8 bash -c "test \$(grep -c 'library: family password updated' '$LOG') -gt $nlog0"
+  at_state "state keeps password_set true after change" 6 '.storage.library.password_set == true'
+  TOK2=$(printf 'family:%s' "$NEWPW" | base64 -w0)
+  ck "new password plaintext never in config/state/log; hash stays salted" "$(grep -cF "$NEWPW" "$B/root/etc/config/travelcat" || true)/$(grep -cF "$NEWPW" "$STATE" || true)/$(grep -cF "$NEWPW" "$LOG" || true)/$(grep -c 'library_password .sha256\$' "$B/root/etc/config/travelcat")" "0/0/0/1"
+  ck "lighttpd plain userfile updated (0600) and ksmbd.adduser repeated" "$(cat "$B/root/etc/lighttpd/tc-media.plain")/$(stat -c %a "$B/root/etc/lighttpd/tc-media.plain")/$(grep -c '^ksmbd.adduser action=-a$' "$LOG")" "family:$NEWPW/600/2"
+  console p4 "printf 'x' | REQUEST_METHOD=POST QUERY_STRING='op=library.upload&dir=Files&name=oldtok.txt' HTTP_AUTHORIZATION='Basic $TOK' CONTENT_LENGTH=1 /www/cgi-bin/tc-api"
+  ck "old family token rejected after password change" "$(echo "$OUT" | tail -n 1 | jq -r .error)" auth
+  console p5 "printf 'ok' | REQUEST_METHOD=POST QUERY_STRING='op=library.upload&dir=Files&name=newtok.txt' HTTP_AUTHORIZATION='Basic $TOK2' CONTENT_LENGTH=2 /www/cgi-bin/tc-api"
+  ck "new family token accepted" "$(echo "$OUT" | tail -n 1)" '{"ok":true,"queued":true}'
+
+  cgi d1 library.dlna '{"enabled":false}'
+  ck "library.dlna toggle queued" "$OUT" '{"ok":true,"queued":true}'
+  at_state "state dlna=false" 6 '.storage.library.dlna == false and .storage.library.services.dlna == false'
+  has "minidlna stopped when DLNA off" 8 grep -q '^minidlna stop$' "$LOG"
+  ck "minidlna config disabled when DLNA off" "$(grep -c "option 'enabled' '0'" "$B/root/etc/config/minidlna")" 1
+  cgi d2 library.dlna '{"enabled":"maybe"}'
+  ck "tc-api rejects non-boolean DLNA toggle" "$(echo "$OUT" | jq -r .error)" library
+  cgi d3 library.dlna '{"enabled":true}'
+  at_state "state dlna=true again" 8 '.storage.library.dlna == true'
+  has "minidlna started again when DLNA on" 10 bash -c "test \$(grep -c '^minidlna start$' '$LOG') -ge 2"
+
+  media_mount_off
+  at_state "unmounted but stick present → library paused, services stopped" 8 '.storage.library.mode == "paused" and .storage.library.mounted == false and .storage.library.services.smb == false and .storage.library.services.webdav == false'
+  has "services stopped on mount loss" 8 grep -q '^lighttpd stop$' "$LOG"
+  media_mount_on
+  at_state "remount resumes active" 10 '.storage.library.mode == "active" and .storage.library.services.smb == true and .storage.library.services.webdav == true'
+
+  media_mount_off; stick_off
+  at_state "stick removed → library missing, services stopped" 8 '.storage.library.mode == "missing" and .storage.library.mounted == false and .storage.library.services.smb == false and .storage.library.services.dlna == false'
+  ck "missing stick keeps media files on disk intact" "$(cat "$B/root/srv/media/Files/note.txt" 2>/dev/null)" "hello"
+  stick_on; printf 'travelcat-media\n' > "$MOCK/block-label-sda1"; media_mount_on
+  at_state "reinsert → active again (no reboot)" 10 '.storage.library.mode == "active" and .storage.library.services.smb == true and .storage.library.services.webdav == true and .storage.library.services.dlna == true'
+
+  rm -f "$B/tmp/run/travelcat/admin.token"
+  cgi e1 library.disable '{}'
+  ck "library.disable queued without admin" "$OUT" '{"ok":true,"queued":true}'
+  at_state "disable unmounts and pauses; files stay" 10 '.storage.library.mode == "paused" and .storage.library.mounted == false and .storage.library.configured == false and .storage.library.services.smb == false'
+  ck "disable kept library media + index on the stick" "$(cat "$B/root/srv/media/Files/note.txt" 2>/dev/null)/$(jq -r '.counts.photos' "$B/root/srv/media/.travelcat/library.json" 2>/dev/null)" "hello/3"
+  ck "disable left fstab media mount and cleared library_enabled" "$(grep -c "option label 'travelcat-media'" "$B/root/etc/config/fstab")/$(grep -c "option library_enabled '1'" "$B/root/etc/config/travelcat" || true)" "1/0"
+  cgi e2 library.enable '{"device":"sda","confirm":"erase","size":64000000000}'
+  ck "re-preparing a stick still requires the admin switch" "$OUT" '{"error":"admin","hint":"flip the side switch (60s)"}'
+  ck "re-prepare refusal erased nothing" "$(cat "$B/root/srv/media/Files/note.txt" 2>/dev/null)" "hello"
+}
+
 # ---- main -------------------------------------------------------------------------------------------------
-SCENARIOS=(walk adopt dns portal_dance degraded actions led update init api generic restart drain connect trust vpn vpn_timeout wifi_password admin storage storage_safety extras)
+SCENARIOS=(walk adopt dns portal_dance degraded actions led update init api generic restart drain connect trust vpn vpn_timeout wifi_password admin storage storage_safety extras library)
 if [[ ${1:-} == list ]]; then printf '%s\n' "${SCENARIOS[@]}"; exit 0; fi
 if [[ ${1:-} == bench ]]; then   # bench '<command>' — one command on a fresh device (engine off), for writing scenarios
   [[ $# -eq 2 ]] || { echo "usage: $0 bench '<command>'" >&2; exit 2; }

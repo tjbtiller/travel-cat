@@ -26,6 +26,34 @@ function freePort() {
 }
 
 /* ---------------- mock device + static server ---------------- */
+function freshLibrary() {
+  return {
+    mode: 'none', configured: false, mounted: false, device: null, model: null, size: 0,
+    total: 0, used: 0, free: 0, files: 0, photos: 0, songs: 0, videos: 0, other: 0,
+    truncated: false, password_set: false, dlna: true, share: 'TravelCat',
+    dlna_name: 'Travel Cat Library', scan: { state: 'idle', last: 0 },
+    services: { smb: false, dlna: false, webdav: false, smb_addr: 'travel.cat',
+      webdav_addr: 'http://travel.cat:8081/dav' },
+    busy: null, error: null, upload_error: null,
+  };
+}
+function libWith(over = {}) {
+  const l = { ...freshLibrary(), ...over };
+  l.scan = { ...freshLibrary().scan, ...(over.scan || {}) };
+  l.services = { ...freshLibrary().services, ...(over.services || {}) };
+  return l;
+}
+function emptyIndex() {
+  return { version: 1, generated_at: 0, counts: { files: 0, photos: 0, songs: 0, videos: 0, other: 0 },
+    truncated: false, entries: [], playlists: {} };
+}
+function kindOf(name) {
+  const ext = (String(name).split('.').pop() || '').toLowerCase();
+  if (['jpg', 'jpeg', 'png', 'gif', 'webp', 'heic', 'heif'].includes(ext)) return 'image';
+  if (['mp3', 'm4a', 'aac', 'flac', 'ogg', 'opus', 'wav'].includes(ext)) return 'audio';
+  if (['mp4', 'm4v', 'mov', 'webm', 'mkv', 'avi', 'wmv'].includes(ext)) return 'video';
+  return 'other';
+}
 const DEFAULTS = {
   state: 'OFFLINE', uplink_ssid: null, portal_url: null, joining: null,
   dns_profile: 'adguard', dns_degraded: false, uptime: 120, cat: 'Unit A',
@@ -46,11 +74,12 @@ const DEFAULTS = {
         auth_url: null, error: null },
       adguardhome: { installed: false, running: false },
     },
+    library: freshLibrary(),
   },
 };
 function storageState(over = {}) {
   const s = structuredClone(DEFAULTS.storage);
-  const { extroot, extras, ...rest } = over;
+  const { extroot, extras, library, ...rest } = over;
   Object.assign(s, rest);
   if (extroot) s.extroot = { ...s.extroot, ...extroot };
   if (extras) {
@@ -58,6 +87,7 @@ function storageState(over = {}) {
     s.extras.tailscale = { ...structuredClone(DEFAULTS.storage.extras.tailscale), ...(extras.tailscale || {}) };
     s.extras.adguardhome = { ...structuredClone(DEFAULTS.storage.extras.adguardhome), ...(extras.adguardhome || {}) };
   }
+  if (library) s.library = libWith(library);
   return s;
 }
 function activeStorage(tsOver = {}, exOver = {}) {
@@ -91,6 +121,12 @@ const dev = {
   storageDelayMs: 700, extrasInstallError: '', extrasRemoveError: '', extrasDelayMs: 600,
   extrasInstallInstalledOnly: false,
   extrasAuthUrl: 'https://login.tailscale.com/a/sim-login',
+  libraryEnablePosts: 0, libraryDisablePosts: 0, libraryPasswordPosts: 0, libraryDlnaPosts: 0,
+  libraryUploadPosts: 0, libraryMkdirPosts: 0, libraryRenamePosts: 0, libraryMovePosts: 0,
+  libraryDeletePosts: 0, libraryPlaylistPosts: 0,
+  libraryDelayMs: 500, libraryEnableError: '', libraryUploadError: '',
+  libNewPassword: 'tc-sim-4f2a-9b1c', libToken: '', libIndex: emptyIndex(),
+  lastLibraryEnable: null, lastLibraryPassword: '',
   timers: [],
 };
 function resetDev(over = {}) {
@@ -115,6 +151,12 @@ function resetDev(over = {}) {
     storageDelayMs: 700, extrasInstallError: '', extrasRemoveError: '', extrasDelayMs: 600,
     extrasInstallInstalledOnly: false,
     extrasAuthUrl: 'https://login.tailscale.com/a/sim-login',
+    libraryEnablePosts: 0, libraryDisablePosts: 0, libraryPasswordPosts: 0, libraryDlnaPosts: 0,
+    libraryUploadPosts: 0, libraryMkdirPosts: 0, libraryRenamePosts: 0, libraryMovePosts: 0,
+    libraryDeletePosts: 0, libraryPlaylistPosts: 0,
+    libraryDelayMs: 500, libraryEnableError: '', libraryUploadError: '',
+    libNewPassword: 'tc-sim-4f2a-9b1c', libToken: '', libIndex: emptyIndex(),
+    lastLibraryEnable: null, lastLibraryPassword: '',
     timers: [],
   });
 }
@@ -171,6 +213,55 @@ const server = http.createServer((req, res) => {
       const body = JSON.stringify(dev.state);
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       res.end(body);
+      return;
+    }
+    if (req.method === 'GET' && op === 'library.index') {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify(dev.libIndex || emptyIndex()));
+      return;
+    }
+    if (req.method === 'POST' && op === 'library.upload') {
+      dev.libraryUploadPosts++;
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const raw = Buffer.concat(chunks);
+        const dir = String(u.searchParams.get('dir') || 'Files');
+        const name = String(u.searchParams.get('name') || 'file');
+        const l = dev.state.storage && dev.state.storage.library;
+        const auth = String(req.headers.authorization || '');
+        const fail = (error, hint) => {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error, hint }));
+        };
+        if (l && l.password_set && !dev.adminGranted && auth !== ('Basic ' + dev.libToken)) {
+          return fail('auth', 'Enter the family password to add files.');
+        }
+        if (dev.libraryUploadError) return fail('library', dev.libraryUploadError);
+        if (raw.length > 4294967296) return fail('library', 'Files can be up to 4 GB.');
+        if (l && l.free > 0 && l.free < raw.length + 268435456) return fail('library', 'Storage full — delete something to make room.');
+        if (dev.libIndex.entries.length >= 20000) return fail('library', 'Library is full (20,000 files).');
+        later(120, () => {
+          dev.libIndex.entries.push({ p: `${dir}/${name}`, size: raw.length, mtime: Math.floor(Date.now() / 1000), kind: kindOf(name) });
+          const c = { files: 0, photos: 0, songs: 0, videos: 0, other: 0 };
+          for (const e of dev.libIndex.entries) {
+            c.files++;
+            if (e.kind === 'image') c.photos++;
+            else if (e.kind === 'audio') c.songs++;
+            else if (e.kind === 'video') c.videos++;
+            else c.other++;
+          }
+          dev.libIndex.counts = c;
+          if (l) {
+            l.files = c.files; l.photos = c.photos; l.songs = c.songs; l.videos = c.videos; l.other = c.other;
+            l.free = Math.max(0, (Number(l.free) || 0) - raw.length);
+            l.used = (Number(l.used) || 0) + raw.length;
+            l.scan = { state: 'idle', last: Math.floor(Date.now() / 1000) };
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end('{"ok":true,"queued":true}');
+        });
+      });
       return;
     }
     const chunks = [];
@@ -371,6 +462,135 @@ const server = http.createServer((req, res) => {
           if (st.extroot) st.extroot.busy = null;
           st.extras.tailscale = { installed: false, connected: false, enabled: false,
             state: 'not_installed', auth_url: null, error: null };
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{"ok":true,"queued":true}');
+        return;
+      }
+      if (op === 'library.enable') {
+        dev.libraryEnablePosts++;
+        dev.lastLibraryEnable = body;
+        const st = dev.state.storage;
+        const l = st && st.library;
+        if (dev.storageAdminRequired && !dev.adminGranted) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end('{"error":"admin","hint":"flip the side switch (60s)"}');
+          return;
+        }
+        if (!l || body.confirm !== 'erase' || !/^sd[a-z]$/.test(String(body.device || ''))
+          || body.device !== (st && st.device)
+          || (body.size != null && Number(body.size) !== Number(st.size))) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end('{"error":"library","hint":"That USB stick request was not valid — reload and try again."}');
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, queued: true, password: dev.libNewPassword }));
+        l.mode = 'formatting'; l.busy = 'format'; l.error = null;
+        l.configured = false; l.mounted = false;
+        later(dev.libraryDelayMs, () => {
+          const s2 = dev.state.storage;
+          const l2 = s2 && s2.library;
+          if (!l2) return;
+          l2.busy = null;
+          if (dev.libraryEnableError) {
+            l2.mode = 'error'; l2.error = dev.libraryEnableError;
+            l2.configured = false; l2.mounted = false;
+            return;
+          }
+          l2.mode = 'active'; l2.configured = true; l2.mounted = true;
+          l2.password_set = true;
+          l2.total = Number(s2.size) || 64000000000;
+          l2.free = 61000000000; l2.used = l2.total - l2.free;
+          l2.share = 'TravelCat'; l2.dlna = true;
+          l2.scan = { state: 'idle', last: Math.floor(Date.now() / 1000) };
+          l2.services = { ...freshLibrary().services, smb: true, dlna: true, webdav: true };
+          l2.services.smb_addr = 'travel.cat';
+          dev.libToken = Buffer.from('family:' + dev.libNewPassword).toString('base64');
+        });
+        return;
+      }
+      if (op === 'library.disable') {
+        dev.libraryDisablePosts++;
+        const l = dev.state.storage && dev.state.storage.library;
+        if (l) {
+          l.mode = 'paused'; l.configured = false; l.mounted = false; l.busy = null; l.error = null;
+          l.services = { ...l.services, smb: false, dlna: false, webdav: false };
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{"ok":true,"queued":true}');
+        return;
+      }
+      if (op === 'library.password') {
+        dev.libraryPasswordPosts++;
+        const pw = String(body.password || '');
+        const l = dev.state.storage && dev.state.storage.library;
+        const auth = String(req.headers.authorization || '');
+        const fail = (error, hint) => {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error, hint }));
+        };
+        if (pw.length < 6 || pw.length > 63 || /[^\x20-\x7e]/.test(pw)) {
+          return fail('password', 'Family passwords must be 6–63 printable characters.');
+        }
+        if (l && l.password_set && !dev.adminGranted && auth !== ('Basic ' + dev.libToken) && body.current !== dev.libNewPassword) {
+          return fail('auth', 'Enter the current family password or flip the side switch.');
+        }
+        dev.lastLibraryPassword = pw;
+        dev.libNewPassword = pw;
+        dev.libToken = Buffer.from('family:' + pw).toString('base64');
+        if (l) l.password_set = true;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{"ok":true,"queued":true}');
+        return;
+      }
+      if (op === 'library.dlna') {
+        dev.libraryDlnaPosts++;
+        const l = dev.state.storage && dev.state.storage.library;
+        if (typeof body.enabled !== 'boolean') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end('{"error":"library","hint":"That DLNA request was not valid."}');
+          return;
+        }
+        if (l) { l.dlna = body.enabled; l.services = { ...l.services, dlna: body.enabled && l.mounted }; }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{"ok":true,"queued":true}');
+        return;
+      }
+      if (op === 'library.mkdir' || op === 'library.rename' || op === 'library.move' || op === 'library.delete'
+        || op === 'library.playlist.save' || op === 'library.playlist.delete') {
+        const l = dev.state.storage && dev.state.storage.library;
+        const auth = String(req.headers.authorization || '');
+        if (l && l.password_set && !dev.adminGranted && auth !== ('Basic ' + dev.libToken)) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end('{"error":"auth","hint":"Enter the family password to change the library."}');
+          return;
+        }
+        if (op === 'library.mkdir') dev.libraryMkdirPosts++;
+        else if (op === 'library.rename') {
+          dev.libraryRenamePosts++;
+          const e = dev.libIndex.entries.find((x) => x.p === body.path);
+          if (e) { const dir = e.p.includes('/') ? e.p.slice(0, e.p.lastIndexOf('/') + 1) : ''; const kind = e.kind; e.p = dir + body.name; e.kind = kindOf(body.name) || kind; }
+        } else if (op === 'library.move') {
+          dev.libraryMovePosts++;
+          const e = dev.libIndex.entries.find((x) => x.p === body.path);
+          if (e) { const base = e.p.slice(e.p.lastIndexOf('/') + 1); e.p = `${body.dir}/${base}`; }
+        } else if (op === 'library.delete') {
+          dev.libraryDeletePosts++;
+          dev.libIndex.entries = dev.libIndex.entries.filter((x) => x.p !== body.path);
+          const c = { files: 0, photos: 0, songs: 0, videos: 0, other: 0 };
+          for (const e of dev.libIndex.entries) {
+            c.files++; if (e.kind === 'image') c.photos++; else if (e.kind === 'audio') c.songs++;
+            else if (e.kind === 'video') c.videos++; else c.other++;
+          }
+          dev.libIndex.counts = c;
+          if (l) { l.files = c.files; l.photos = c.photos; l.songs = c.songs; l.videos = c.videos; l.other = c.other; l.scan = { state: 'idle', last: Math.floor(Date.now() / 1000) }; }
+        } else if (op === 'library.playlist.save') {
+          dev.libraryPlaylistPosts++;
+          dev.libIndex.playlists[body.name] = Array.isArray(body.tracks) ? body.tracks : [];
+        } else if (op === 'library.playlist.delete') {
+          dev.libraryPlaylistPosts++;
+          delete dev.libIndex.playlists[body.name];
         }
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end('{"ok":true,"queued":true}');
@@ -1379,6 +1599,246 @@ try {
   await chrome.waitFor(`document.querySelector('#storage-label').textContent === 'Extra storage active'`, 3000);
   await chrome.ev(`document.querySelector('#row-storage').click()`);
   ck('engine Tailscale timeout error maps to sign-in timeout (not install failure)', await chrome.waitFor(`!!document.querySelector('#storage-tailscale-error') && document.querySelector('#storage-tailscale-error').textContent === 'Tailscale sign-in timed out — try again.'`, 3000), await chrome.ev(`document.querySelector('#storage-tailscale').innerText`));
+  /* ===== P: Travel Cat Library — setup, tabs, sheets, uploads, a11y/320px ===== */
+  const libIndexFixture = {
+    version: 1, generated_at: 1766000000, truncated: false,
+    counts: { files: 13, photos: 5, songs: 3, videos: 2, other: 3 },
+    entries: [
+      { p: 'Photos/Beach/a.jpg', size: 120000, mtime: 1765990000, kind: 'image' },
+      { p: 'Photos/Beach/b.heic', size: 900000, mtime: 1765990100, kind: 'image' },
+      { p: 'Photos/Beach/Cover.jpg', size: 1000, mtime: 1765990200, kind: 'image' },
+      { p: 'Music/Album One/Cover.jpg', size: 1000, mtime: 1765990000, kind: 'image' },
+      { p: 'Music/Album One/01 First.mp3', size: 3000000, mtime: 1765990000, kind: 'audio' },
+      { p: 'Music/Album One/02 Second.mp3', size: 3200000, mtime: 1765990100, kind: 'audio' },
+      { p: 'Music/Album Two/01 Third.flac', size: 8000000, mtime: 1765990000, kind: 'audio' },
+      { p: 'Videos/clip.mp4', size: 50000000, mtime: 1765990000, kind: 'video' },
+      { p: 'Videos/old.mkv', size: 70000000, mtime: 1765990000, kind: 'video' },
+      { p: 'Files/notes.txt', size: 500, mtime: 1765990000, kind: 'other' },
+      { p: 'Files/report.pdf', size: 5000, mtime: 1765990000, kind: 'other' },
+      { p: 'Backups/backup.zip', size: 9000, mtime: 1765990000, kind: 'other' },
+      { p: 'Shared/incoming.jpg', size: 8000, mtime: 1765990000, kind: 'image' },
+    ],
+    playlists: { 'Road Trip': ['Music/Album One/01 First.mp3', 'Music/Album Two/01 Third.flac'] },
+  };
+  const libActiveStorage = (libOver = {}, extraOver = {}) => storageState({
+    present: true, device: 'sda', model: 'PNY USB 3.0 FD', size: 64000000000,
+    library: {
+      mode: 'active', configured: true, mounted: true, password_set: true, dlna: true,
+      total: 64000000000, used: 3000000000, free: 61000000000,
+      files: 13, photos: 5, songs: 3, videos: 2, other: 3,
+      scan: { state: 'idle', last: 1766000000 },
+      services: { smb: true, dlna: true, webdav: true },
+      ...libOver,
+    },
+    ...extraOver,
+  });
+  const shotDir = path.join(ROOT, 'build/sim-web/screens');
+  fs.mkdirSync(shotDir, { recursive: true });
+  const shot = async (name) => {
+    try {
+      const r = await chrome.send('Page.captureScreenshot', { format: 'png' });
+      fs.writeFileSync(path.join(shotDir, name), Buffer.from(r.data, 'base64'));
+    } catch {}
+  };
+
+  resetDev({ walkthrough_done: true, state: 'ONLINE', uplink_ssid: 'HomeNet', storage: storageState() });
+  await chrome.goto('/travelcat/#home');
+  await chrome.ev(`localStorage.clear(); sessionStorage.clear()`);
+  await chrome.goto('/travelcat/#home');
+  ck('Library none: Home row invites setup, no banner', await chrome.waitFor(`document.querySelector('#library-row-sub').textContent.includes('Add a USB stick') && document.querySelector('#library-row-value').textContent === 'Set up' && document.querySelector('#library-banner').hidden`, 3000), await chrome.ev(`document.querySelector('#row-library').innerText`));
+  await chrome.ev(`document.querySelector('#row-library').click()`);
+  ck('Library none sheet explains the USB port and never auto-formats', await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-title').textContent === 'Library' && document.querySelector('#sheet-body').innerText.includes('only USB port') && document.querySelector('#sheet-body').innerText.includes('never formats') && !!document.querySelector('#library-close')`, 2500), await chrome.ev(`document.querySelector('#sheet-body').innerText`));
+  await chrome.ev(`document.querySelector('#library-close').click()`);
+
+  resetDev({ walkthrough_done: true, state: 'ONLINE', uplink_ssid: 'HomeNet',
+    storage: storageState({ present: true, device: 'sda', model: 'PNY USB 3.0 FD', size: 64000000000, library: { mode: 'offer' } }) });
+  dev.libIndex = structuredClone(libIndexFixture);
+  await chrome.goto('/travelcat/#home');
+  ck('Library offer: Home row names the stick and size', await chrome.waitFor(`document.querySelector('#library-row-sub').textContent.includes('PNY USB 3.0 FD') && document.querySelector('#library-row-value').textContent === 'Set up'`, 3000), await chrome.ev(`document.querySelector('#row-library').innerText`));
+  await chrome.ev(`document.querySelector('#row-library').click()`);
+  ck('Library offer sheet: erase warning, stick line, Layout A copy, Erase & set up', await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-title').textContent === 'Set up Travel Cat Library' && document.querySelector('#library-stick-line').textContent === 'PNY USB 3.0 FD · 64 GB' && document.querySelector('#sheet-body').innerText.includes('Everything on this stick will be erased') && document.querySelector('#sheet-body').innerText.includes('no restart') && !!document.querySelector('#library-erase-confirm')`, 2500), await chrome.ev(`document.querySelector('#sheet-body').innerText`));
+  await chrome.send('Emulation.setDeviceMetricsOverride', { width: 320, height: 300, deviceScaleFactor: 2, mobile: true });
+  await sheetFit('library setup confirm');
+  await chrome.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 664, deviceScaleFactor: 2, mobile: true });
+  dev.adminGranted = false;
+  await chrome.ev(`document.querySelector('#library-erase-confirm').click()`);
+  ck('Library enable waits for the physical side switch', await chrome.waitFor(`document.querySelector('#sheet-title').textContent === 'One quick switch' && document.querySelector('#library-admin-wait').textContent.includes('Waiting for the side switch') && !!document.querySelector('#library-admin-cancel') && document.querySelector('#sheet-body').innerText.includes('Flip the switch')`, 2500) && dev.libraryEnablePosts === 0, JSON.stringify({ posts: dev.libraryEnablePosts }));
+  dev.adminGranted = true;
+  dev.state.admin = { unlocked: true, seconds_left: 60 };
+  ck('Library enable posts device/size/confirm after switch grant and shows formatting', await chrome.waitFor(`document.querySelector('#sheet-title').textContent === 'Setting up your Library' && !!document.querySelector('#library-busy') && document.querySelector('#sheet-body').innerText.includes('Keep the stick plugged in')`, 5000) && dev.libraryEnablePosts === 1 && dev.lastLibraryEnable.device === 'sda' && dev.lastLibraryEnable.size === 64000000000 && dev.lastLibraryEnable.confirm === 'erase', JSON.stringify({ posts: dev.libraryEnablePosts, body: dev.lastLibraryEnable }));
+  await chrome.ev(`document.querySelector('#sheet-body') && 0`);
+  ck('Library ready sheet shows the default family password once + Wi-Fi password prompt', await chrome.waitFor(`document.querySelector('#sheet-title').textContent === 'Your Library is ready' && document.querySelector('#library-default-password').textContent === 'tc-sim-4f2a-9b1c' && document.querySelector('#sheet-body').innerText.includes('shown only once') && !!document.querySelector('#library-wifi-prompt') && document.querySelector('#sheet-body').innerText.includes('Your Wi-Fi is open')`, 6000), await chrome.ev(`document.querySelector('#sheet-body').innerText`));
+  ck('ready sheet stored family auth for uploads', await chrome.ev(`!!localStorage.getItem('tc-library-auth')`));
+  await shot('library-ready.png');
+  await chrome.ev(`document.querySelector('#library-open').click()`);
+  ck('Library screen: storage card, 4 tabs, Photos grid from index', await chrome.waitFor(`location.hash === '#library' && !document.querySelector('#screen-library').hidden && document.querySelector('#library-card-free').textContent.includes('free of') && document.querySelectorAll('#lib-panel-photos .photo-cell').length === 5 && document.querySelector('#lib-tab-photos').getAttribute('aria-selected') === 'true'`, 5000), await chrome.ev(`document.querySelector('#screen-library').innerText.slice(0,300)`));
+  ck('photo tiles use the lighttpd media plane and lazy loading', await chrome.ev(`(() => { const im = document.querySelector('#lib-panel-photos button[aria-label="Open photo a.jpg"] img'); return !!im && im.getAttribute('src').includes('Photos/Beach/a.jpg') && im.getAttribute('loading') === 'lazy'; })()`));
+  await shot('library-photos.png');
+  await chrome.ev(`document.querySelector('#lib-panel-photos button[aria-label="Open photo a.jpg"]').click()`);
+  ck('photo viewer opens with full image + download + next', await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-title').textContent === 'a.jpg' && !!document.querySelector('#lib-photo-img') && document.querySelector('#lib-photo-img').getAttribute('src').includes('Photos/Beach/a.jpg') && !!document.querySelector('#lib-photo-next')`, 2500), await chrome.ev(`document.querySelector('#sheet-title').textContent`));
+  await chrome.ev(`document.querySelector('#lib-photo-next').click()`);
+  ck('HEIC photo viewer explains HEIC on non-Apple browsers', await chrome.waitFor(`document.querySelector('#sheet-title').textContent === 'b.heic' && !!document.querySelector('#lib-heic-note') && document.querySelector('#lib-heic-note').textContent.includes('HEIC photos open in Safari')`, 2500), await chrome.ev(`document.querySelector('#sheet-body').innerText`));
+  await chrome.ev(`document.querySelector('#lib-photo-close').click()`);
+
+  await chrome.ev(`document.querySelector('#lib-tab-music').click()`);
+  ck('Music tab: folder albums with folder cover art + all songs + playlists', await chrome.waitFor(`document.querySelectorAll('#lib-panel-music .album-card').length === 2 && document.querySelectorAll('#lib-panel-music .track-row').length >= 4 && document.querySelector('#lib-panel-music').innerText.includes('Road Trip')`, 4000), await chrome.ev(`document.querySelector('#lib-panel-music').innerText.slice(0,300)`));
+  ck('album cover art comes from Cover.jpg in the album folder', await chrome.ev(`(() => { const im = document.querySelector('#lib-panel-music .album-art img'); return !!im && im.getAttribute('src').includes('Music/Album%20One/Cover.jpg'); })()`));
+  await chrome.ev(`document.querySelector('#lib-panel-music .track-main').click()`);
+  ck('song tap plays queue: mini-player appears with title/sub and audio src', await chrome.waitFor(`!document.querySelector('#mini-player').hidden && document.querySelector('#mp-title').textContent === '01 First' && document.querySelector('#mp-sub').textContent === 'Music/Album One' && document.querySelector('#lib-audio').getAttribute('src').includes('Music/Album%20One/01%20First.mp3')`, 2500), await chrome.ev(`document.querySelector('#mini-player').innerText + ' / ' + document.querySelector('#lib-audio').getAttribute('src')`));
+  const msTitle = await chrome.ev(`(('mediaSession' in navigator) && navigator.mediaSession.metadata) ? navigator.mediaSession.metadata.title : ''`);
+  ck('MediaSession metadata mirrors the current track', msTitle === '01 First', msTitle);
+  await chrome.ev(`document.querySelector('#mp-open').click()`);
+  ck('Now playing sheet shows track controls and playlist save', await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-title').textContent === 'Now playing' && document.querySelector('#lib-now-title').textContent === '01 First' && !!document.querySelector('#lib-playlist-name') && !!document.querySelector('#lib-playlist-save')`, 2500), await chrome.ev(`document.querySelector('#sheet-body').innerText`));
+  await chrome.ev(`document.querySelector('#lib-playlist-name').value = 'Favorites'; document.querySelector('#lib-playlist-save').click()`);
+  const plSaved = await chrome.waitFor(`document.querySelector('#sheet-backdrop').hidden`, 4000);
+  ck('saving a playlist posts tracks JSON and refreshes the index', plSaved && dev.libraryPlaylistPosts === 1 && Array.isArray(dev.libIndex.playlists.Favorites) && dev.libIndex.playlists.Favorites.length === 3, JSON.stringify({ posts: dev.libraryPlaylistPosts, pl: dev.libIndex.playlists.Favorites }));
+  await chrome.waitFor(`document.querySelector('#lib-panel-music').innerText.includes('Favorites')`, 3000);
+  ck('music search filters the index', await chrome.ev(`(() => { const i = document.querySelector('#lib-music-search'); i.value = 'Third'; i.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`) && await chrome.waitFor(`document.querySelectorAll('#lib-panel-music .track-main:not(.playlist-play)').length === 1 && document.querySelector('#lib-panel-music').innerText.includes('Third')`, 2500), await chrome.ev(`document.querySelector('#lib-panel-music').innerText.slice(0,200)`));
+  await shot('library-music.png');
+
+  await chrome.ev(`document.querySelector('#lib-tab-videos').click()`);
+  await chrome.waitFor(`document.querySelectorAll('#lib-panel-videos .video-card').length === 2`, 2500);
+  await chrome.ev(`[...document.querySelectorAll('#lib-panel-videos .video-card')].find((b) => b.innerText.includes('clip.mp4')).click()`);
+  ck('supported video opens in the video player with src', await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-title').textContent === 'clip.mp4' && !!document.querySelector('#lib-video-player') && document.querySelector('#lib-video-player').getAttribute('src').includes('Videos/clip.mp4')`, 2500), await chrome.ev(`document.querySelector('#sheet-title').textContent`));
+  await chrome.ev(`document.querySelector('#lib-video-close').click()`);
+  await chrome.ev(`[...document.querySelectorAll('#lib-panel-videos .video-card')].find((b) => b.innerText.includes('old.mkv')).click()`);
+  ck('unsupported video shows calm message, download and VLC hint', await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && !!document.querySelector('#lib-video-unsupported') && document.querySelector('#lib-video-unsupported').textContent.includes('transcode') && document.querySelector('#sheet-body').innerText.includes('VLC') && !!document.querySelector('#sheet-body a.lib-download-link')`, 2500), await chrome.ev(`document.querySelector('#sheet-body').innerText`));
+  await chrome.ev(`document.querySelector('#lib-video-close').click()`);
+
+  await chrome.ev(`document.querySelector('#lib-tab-files').click()`);
+  ck('Files tab: Shared QR tile and tgz folder grid', await chrome.waitFor(`!!document.querySelector('#library-shared-tile') && document.querySelector('#library-shared-qr').getAttribute('src') === 'icons/qr-shared.svg' && document.querySelectorAll('#lib-panel-files .folder-card').length >= 6 && document.querySelector('#lib-panel-files').innerText.includes('Send me files')`, 3000), await chrome.ev(`document.querySelector('#lib-panel-files').innerText.slice(0,200)`));
+  await shot('library-files.png');
+  await chrome.ev(`document.querySelector('#lib-panel-files button[aria-label="Open folder Files"]').click()`);
+  ck('Files folder opens with rows and breadcrumb', await chrome.waitFor(`document.querySelector('#lib-panel-files').innerText.includes('notes.txt') && document.querySelector('#lib-panel-files').innerText.includes('report.pdf') && !!document.querySelector('#lib-add-btn') && !!document.querySelector('#lib-sort-btn')`, 3000), await chrome.ev(`document.querySelector('#lib-panel-files').innerText`));
+  await chrome.ev(`document.querySelector('#lib-add-btn').click()`);
+  ck('+ Add sheet offers uploads and new folder', await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-title').textContent === 'Add to Library' && !!document.querySelector('#lib-add-upload-files') && !!document.querySelector('#lib-add-upload-photos') && !!document.querySelector('#lib-add-new-folder')`, 2500), await chrome.ev(`document.querySelector('#sheet-body').innerText`));
+  await chrome.ev(`document.querySelector('#lib-add-new-folder').click()`);
+  await chrome.waitFor(`document.querySelector('#sheet-title').textContent === 'New folder' && !!document.querySelector('#lib-newfolder-input')`, 2000);
+  await chrome.ev(`document.querySelector('#lib-newfolder-input').value = 'Trips'; document.querySelector('#lib-newfolder-save').click()`);
+  const mkOk = await chrome.waitFor(`document.querySelector('#sheet-backdrop').hidden`, 3000);
+  ck('new folder posts library.mkdir', mkOk && dev.libraryMkdirPosts === 1, JSON.stringify({ mk: dev.libraryMkdirPosts }));
+  await chrome.ev(`window.startUploadFiles([new File(['hello world'], 'hello.txt', { type: 'text/plain' })], 'Files'); true`);
+  ck('upload starts inline in Files with progress row', await chrome.waitFor(`!!document.querySelector('#lib-uploads') && document.querySelector('#lib-uploads').innerText.includes('hello.txt')`, 2500), await chrome.ev(`(document.querySelector('#lib-uploads') || {}).innerText || ''`));
+  const upDone = await chrome.waitFor(`document.querySelector('#lib-uploads').innerText.includes('Done') && document.querySelector('#lib-panel-files').innerText.includes('hello.txt')`, 5000);
+  ck('upload completes through tc-api, index refreshes and row appears', upDone && dev.libraryUploadPosts === 1, JSON.stringify({ posts: dev.libraryUploadPosts, free: dev.state.storage.library.free }));
+  await chrome.ev(`[...document.querySelectorAll('#lib-panel-files .file-main')].find((b) => b.innerText.includes('notes.txt')).click()`);
+  ck('text/PDF preview opens in a browser frame with Download', await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-title').textContent === 'notes.txt' && !!document.querySelector('#lib-preview-frame') && !!document.querySelector('#sheet-body a.lib-download-link')`, 2500), await chrome.ev(`document.querySelector('#sheet-body').innerText`));
+  await chrome.ev(`document.querySelector('#lib-preview-close').click()`);
+  await chrome.ev(`document.querySelector('button[aria-label="Actions for notes.txt"]').click()`);
+  ck('file action sheet has Preview/Rename/Move/Delete', await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-title').textContent === 'notes.txt' && !!document.querySelector('#lib-act-rename') && !!document.querySelector('#lib-act-move') && !!document.querySelector('#lib-act-delete')`, 2500), await chrome.ev(`document.querySelector('#sheet-body').innerText`));
+  await chrome.ev(`document.querySelector('#lib-act-rename').click()`);
+  await chrome.waitFor(`document.querySelector('#sheet-title').textContent === 'Rename' && !!document.querySelector('#lib-rename-input')`, 2000);
+  await chrome.ev(`document.querySelector('#lib-rename-input').value = 'notes2.txt'; document.querySelector('#lib-rename-save').click()`);
+  const rnOk = await chrome.waitFor(`document.querySelector('#sheet-backdrop').hidden && document.querySelector('#lib-panel-files').innerText.includes('notes2.txt')`, 5000);
+  ck('rename posts library.rename and updates the list', rnOk && dev.libraryRenamePosts === 1 && dev.libIndex.entries.some((e) => e.p === 'Files/notes2.txt'), JSON.stringify({ rn: dev.libraryRenamePosts }));
+  await chrome.ev(`document.querySelector('button[aria-label="Actions for notes2.txt"]').click()`);
+  await chrome.waitFor(`!!document.querySelector('#lib-act-move')`, 2000);
+  await chrome.ev(`document.querySelector('#lib-act-move').click()`);
+  await chrome.waitFor(`document.querySelector('#sheet-title').textContent.includes('Move notes2.txt') && !!document.querySelector('#lib-move-dest')`, 2000);
+  await chrome.ev(`document.querySelector('#lib-move-dest').value = 'Backups'; document.querySelector('#lib-move-save').click()`);
+  const mvOk = await chrome.waitFor(`document.querySelector('#sheet-backdrop').hidden`, 4000);
+  ck('move posts library.move to the chosen folder', mvOk && dev.libraryMovePosts === 1 && dev.libIndex.entries.some((e) => e.p === 'Backups/notes2.txt'), JSON.stringify({ mv: dev.libraryMovePosts }));
+  await chrome.ev(`document.querySelector('button[aria-label="Actions for report.pdf"]').click()`);
+  await chrome.waitFor(`!!document.querySelector('#lib-act-delete')`, 2000);
+  await chrome.ev(`document.querySelector('#lib-act-delete').click()`);
+  ck('delete confirm warns it is permanent (no trash)', await chrome.waitFor(`document.querySelector('#sheet-title').textContent === 'Delete permanently?' && document.querySelector('#sheet-body').innerText.includes('Deletion') === false && document.querySelector('#sheet-body').innerText.toLowerCase().includes('permanent') && document.querySelector('#sheet-body').innerText.includes('no trash') && !!document.querySelector('#lib-delete-confirm')`, 2500), await chrome.ev(`document.querySelector('#sheet-body').innerText`));
+  await chrome.ev(`document.querySelector('#lib-delete-confirm').click()`);
+  const delOk = await chrome.waitFor(`document.querySelector('#sheet-backdrop').hidden`, 4000);
+  ck('delete posts library.delete and removes the entry', delOk && dev.libraryDeletePosts === 1 && !dev.libIndex.entries.some((e) => e.p === 'Files/report.pdf'), JSON.stringify({ del: dev.libraryDeletePosts }));
+
+  await chrome.goto('/travelcat/#library/shared');
+  ck('shared upload landing (#library/shared) opens QR + upload sheet', await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-title').textContent === 'Send files to Travel Cat' && !!document.querySelector('#library-shared-sheet-qr') && document.querySelector('#library-shared-sheet-qr').getAttribute('src') === 'icons/qr-shared.svg' && !!document.querySelector('#library-shared-sheet-upload')`, 3000), await chrome.ev(`document.querySelector('#sheet-title').textContent`));
+  await chrome.ev(`document.querySelector('#library-shared-close').click()`);
+
+  await chrome.ev(`document.querySelector('#library-settings-btn').click()`);
+  ck('Library settings: DLNA toggle, password, connect help, non-destructive stop', await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-title').textContent === 'Library settings' && !!document.querySelector('#lib-dlna-toggle') && document.querySelector('#lib-dlna-toggle').getAttribute('aria-checked') === 'true' && !!document.querySelector('#lib-password-row') && !!document.querySelector('#lib-connect-row') && !!document.querySelector('#lib-stop-btn')`, 2500), await chrome.ev(`document.querySelector('#sheet-body').innerText`));
+  await chrome.send('Emulation.setDeviceMetricsOverride', { width: 320, height: 300, deviceScaleFactor: 2, mobile: true });
+  await sheetFit('library settings');
+  await chrome.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 664, deviceScaleFactor: 2, mobile: true });
+  await chrome.ev(`document.querySelector('#lib-dlna-toggle').click()`);
+  const dlnaOff = await chrome.waitFor(`!!document.querySelector('#lib-dlna-toggle') && document.querySelector('#lib-dlna-toggle').getAttribute('aria-checked') === 'false'`, 4000);
+  ck('DLNA toggle posts library.dlna and flips the switch', dlnaOff && dev.libraryDlnaPosts === 1 && dev.state.storage.library.dlna === false, JSON.stringify({ dlna: dev.libraryDlnaPosts, on: dev.state.storage.library.dlna }));
+  await chrome.ev(`document.querySelector('#lib-dlna-toggle').click()`);
+  await chrome.waitFor(`document.querySelector('#lib-dlna-toggle').getAttribute('aria-checked') === 'true'`, 4000);
+  ck('DLNA toggle back on', dev.libraryDlnaPosts === 2 && dev.state.storage.library.dlna === true, JSON.stringify({ dlna: dev.libraryDlnaPosts }));
+  await chrome.ev(`document.querySelector('#lib-password-row').click()`);
+  ck('password sheet: 6–63 hint, show/hide, validation before posting', await chrome.waitFor(`document.querySelector('#sheet-title').textContent === 'Change family password' && !!document.querySelector('#lib-pw-input') && document.querySelector('#lib-pw-hint').textContent.includes('6–63') && !!document.querySelector('#lib-pw-show')`, 2500), await chrome.ev(`document.querySelector('#sheet-body').innerText`));
+  await chrome.ev(`document.querySelector('#lib-pw-input').value = 'abc'; document.querySelector('#lib-pw-submit').click()`);
+  ck('short family password rejected before posting', await chrome.waitFor(`!document.querySelector('#lib-pw-error').hidden && document.querySelector('#lib-pw-error').textContent.includes('6–63')`, 1500) && dev.libraryPasswordPosts === 0, `posts=${dev.libraryPasswordPosts}`);
+  await chrome.ev(`document.querySelector('#lib-pw-show').click(); document.querySelector('#lib-pw-input').type`);
+  ck('Show toggles the family password field to text', await chrome.ev(`document.querySelector('#lib-pw-input').type`) === 'text');
+  await chrome.ev(`document.querySelector('#lib-pw-input').value = 'NewPass-2026'; document.querySelector('#lib-pw-submit').click()`);
+  const pwOk = await chrome.waitFor(`document.querySelector('#sheet-backdrop').hidden`, 4000);
+  ck('password change posts library.password with auth and updates stored token', pwOk && dev.libraryPasswordPosts === 1 && dev.libNewPassword === 'NewPass-2026', JSON.stringify({ posts: dev.libraryPasswordPosts, pw: dev.libNewPassword }));
+  await chrome.ev(`document.querySelector('#library-settings-btn').click()`);
+  await chrome.waitFor(`!!document.querySelector('#lib-connect-row')`, 2000);
+  await chrome.ev(`document.querySelector('#lib-connect-row').click()`);
+  ck('Connect help sheet: SMB share, WebDAV, DLNA name, honest Time Machine, no IPs', await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-title').textContent === 'Connect another app or TV' && document.querySelector('#sheet-body').innerText.includes('smb://travel.cat') && document.querySelector('#sheet-body').innerText.includes('TravelCat') && document.querySelector('#sheet-body').innerText.includes('http://travel.cat:8081/dav') && document.querySelector('#sheet-body').innerText.includes('Travel Cat Library') && document.querySelector('#sheet-body').innerText.includes('Time Machine is not supported') && document.querySelector('#sheet-body').innerText.includes('Backups') && !/192\\.168\\./.test(document.querySelector('#sheet-body').innerText)`, 2500), await chrome.ev(`document.querySelector('#sheet-body').innerText`));
+  await chrome.send('Emulation.setDeviceMetricsOverride', { width: 320, height: 300, deviceScaleFactor: 2, mobile: true });
+  await sheetFit('library connect help');
+  await chrome.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 664, deviceScaleFactor: 2, mobile: true });
+  await shot('library-connect.png');
+  await chrome.ev(`document.querySelector('#library-connect-close').click()`);
+
+  await chrome.ev(`document.querySelector('#library-settings-btn').click()`);
+  await chrome.waitFor(`!!document.querySelector('#lib-stop-btn')`, 2000);
+  await chrome.ev(`document.querySelector('#lib-stop-btn').click()`);
+  ck('stop-library confirm says nothing is erased', await chrome.waitFor(`document.querySelector('#sheet-title').textContent === 'Stop using this stick?' && document.querySelector('#sheet-body').innerText.includes('Nothing on the stick is erased') && !!document.querySelector('#lib-stop-confirm')`, 2000), await chrome.ev(`document.querySelector('#sheet-body').innerText`));
+  await chrome.ev(`document.querySelector('#lib-stop-confirm').click()`);
+  const stopOk = await chrome.waitFor(`document.querySelector('#sheet-backdrop').hidden`, 4000);
+  ck('stop posts library.disable non-destructively', stopOk && dev.libraryDisablePosts === 1 && dev.state.storage.library.mode === 'paused', JSON.stringify({ posts: dev.libraryDisablePosts }));
+
+  resetDev({ walkthrough_done: true, state: 'ONLINE', uplink_ssid: 'HomeNet',
+    storage: libActiveStorage({ mode: 'missing', mounted: false, services: { smb: false, dlna: false, webdav: false } }) });
+  await chrome.goto('/travelcat/#home');
+  ck('missing stick: Home banner says Library paused', await chrome.waitFor(`!document.querySelector('#library-banner').hidden && document.querySelector('#library-banner-title').textContent === 'Library paused — USB stick was removed' && document.querySelector('#library-banner-sub').textContent.includes('Plug it back in')`, 3000), await chrome.ev(`document.querySelector('#library-banner').innerText`));
+  await chrome.ev(`document.querySelector('#library-banner').click()`);
+  ck('missing stick: Library screen shows missing note and card', await chrome.waitFor(`location.hash === '#library' && !document.querySelector('#library-missing-note').hidden && document.querySelector('#library-missing-note').textContent.includes('USB stick was removed') && document.querySelector('#library-card-free').textContent === 'USB stick missing'`, 3000), await chrome.ev(`document.querySelector('#library-missing-note').textContent`));
+
+  resetDev({ walkthrough_done: true, state: 'ONLINE', uplink_ssid: 'HomeNet',
+    storage: libActiveStorage({}, { extras: { tailscale: { installed: true, connected: true, enabled: true, state: 'connected', auth_url: null, error: null } } }) });
+  dev.libIndex = structuredClone(libIndexFixture);
+  await chrome.goto('/travelcat/#library');
+  ck('Tailscale + Library shows RAM warning chip (no mutual exclusion)', await chrome.waitFor(`!document.querySelector('#library-ram-warn').hidden && document.querySelector('#library-ram-warn').textContent.includes('Tailscale and Library both use memory')`, 3000), await chrome.ev(`document.querySelector('#library-ram-warn').textContent`));
+
+  resetDev({ walkthrough_done: true, state: 'ONLINE', uplink_ssid: 'HomeNet',
+    storage: libActiveStorage({ mode: 'error', mounted: false, error: 'That stick could not be formatted — try another USB stick.' }) });
+  await chrome.goto('/travelcat/#home');
+  await chrome.waitFor(`!document.querySelector('#library-banner').hidden`, 3000);
+  await chrome.ev(`document.querySelector('#library-banner').click()`);
+  await chrome.ev(`document.querySelector('#row-library').click()`);
+  ck('Library error sheet shows plain alert and retry', await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-title').textContent === 'Library needs attention' && document.querySelector('#library-error-text').textContent === 'That stick could not be formatted — try another USB stick.' && !!document.querySelector('#library-retry-enable')`, 2500), await chrome.ev(`document.querySelector('#sheet-body').innerText`));
+  await chrome.ev(`document.querySelector('#library-close').click()`);
+
+  /* Library screen a11y + 320px */
+  resetDev({ walkthrough_done: true, state: 'ONLINE', uplink_ssid: 'HomeNet', storage: libActiveStorage() });
+  dev.libIndex = structuredClone(libIndexFixture);
+  await chrome.goto('/travelcat/#library');
+  await chrome.waitFor(`document.querySelectorAll('#lib-panel-photos .photo-cell').length === 5`, 3000);
+  for (const tab of ['photos', 'music', 'videos', 'files']) {
+    await chrome.ev(`document.querySelector('#lib-tab-${tab}').click()`);
+    await sleep(250);
+    const m = JSON.parse(await chrome.ev(`JSON.stringify({
+      sw: document.documentElement.scrollWidth, iw: window.innerWidth,
+      overflow: [...document.querySelectorAll('#screen-library *')].filter((e) => { const r = e.getBoundingClientRect(); return r.width > 0 && (r.right > window.innerWidth + 1 || r.left < -1); }).map((e) => e.tagName + '.' + e.className).slice(0, 4),
+      h1: document.querySelectorAll('#screen-library h1').length,
+      nested: document.querySelectorAll('button button, button a, a button, button label').length,
+      unnamed: [...document.querySelectorAll('#screen-library button')].filter((b) => b.offsetParent !== null && !(b.getAttribute('aria-label') || b.textContent.trim())).length,
+      unlabeled: [...document.querySelectorAll('#screen-library input:not([type=radio]):not([type=checkbox]), #screen-library select, #screen-library textarea')].filter((i) => i.offsetParent !== null && !i.labels?.length && !i.getAttribute('aria-label')).length,
+      small: [...document.querySelectorAll('#screen-library button, #screen-library a[href], #screen-library .back')].filter((e) => e.offsetParent !== null).map((e) => { const r = e.getBoundingClientRect(); return [e.id || String(e.className).split(' ')[0], Math.round(r.width), Math.round(r.height)]; }).filter((x) => x[2] < 44),
+      dup: (() => { const ids = [...document.querySelectorAll('[id]')].map((e) => e.id); return ids.length - new Set(ids).size; })(),
+    })`));
+    ck(`library/${tab}: no horizontal overflow at 390px`, m.sw <= m.iw + 1 && m.overflow.length === 0, JSON.stringify(m.overflow));
+    ck(`library/${tab}: a11y structure (one h1, no nested/unnamed buttons, labeled fields, unique ids)`, m.h1 === 1 && m.nested === 0 && m.unnamed === 0 && m.unlabeled === 0 && m.dup === 0, JSON.stringify(m));
+    ck(`library/${tab}: visible interactive targets at least 44px tall`, m.small.length === 0, JSON.stringify(m.small.slice(0, 4)));
+  }
+  await chrome.send('Emulation.setDeviceMetricsOverride', { width: 320, height: 300, deviceScaleFactor: 2, mobile: true });
+  await chrome.ev(`document.querySelector('#lib-tab-files').click()`);
+  await sleep(250);
+  const lib320 = JSON.parse(await chrome.ev(`JSON.stringify({ sw: document.documentElement.scrollWidth, iw: window.innerWidth, missing: [...document.querySelectorAll('#screen-library *')].filter((e) => { const r = e.getBoundingClientRect(); return r.width > 0 && (r.right > window.innerWidth + 1 || r.left < -1); }).length })`));
+  ck('library screen fits 320px width with no overflow', lib320.sw <= lib320.iw + 1 && lib320.missing === 0, JSON.stringify(lib320));
+  await chrome.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 664, deviceScaleFactor: 2, mobile: true });
+
 } finally {
   const errs = chrome.errors.filter((e) => !/Failed to load resource|ERR_EMPTY_RESPONSE|ERR_CONNECTION/.test(e));
   ck('no JS exceptions / CSP errors', errs.length === 0, errs.join(' || '));
