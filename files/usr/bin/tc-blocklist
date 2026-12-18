@@ -27,6 +27,33 @@ MIN_TIF=30000
 
 log() { logger -t tc-blocklist "$*" 2>/dev/null || true; }
 
+# ---- status for the PWA (DESIGN §7): busy / last_success epoch / last_error ----------------
+# One writer discipline: tc-blocklist updates this file atomically; tc-state only reads it
+# and publishes it in state.json as blocklist.{busy,updated,error}. `mark-busy` is called by
+# tc-state just before launching the background update so the UI sees busy immediately.
+STATUS=$RUN/blocklist.status
+SSUCCESS=0 SBUSY=0 SERROR=""
+block_status_read() {
+	SSUCCESS=0 SBUSY=0 SERROR=""
+	[ -f "$STATUS" ] || return 0
+	local k v
+	while IFS='=' read -r k v; do
+		case $k in
+		busy) case ${v:-0} in 1) SBUSY=1 ;; *) SBUSY=0 ;; esac ;;
+		last_success) case ${v:-0} in ''|*[!0-9]*) SSUCCESS=0 ;; *) SSUCCESS=$v ;; esac ;;
+		last_error) SERROR=${v:-} ;;
+		esac
+	done < "$STATUS"
+}
+block_status_write() { # $1 busy, $2 last_success, $3 last_error (single line)
+	local tmp=$STATUS.tmp
+	{
+		printf 'busy=%s\n' "$1"
+		printf 'last_success=%s\n' "$2"
+		printf 'last_error=%s\n' "$3"
+	} > "$tmp" 2>/dev/null && mv -f "$tmp" "$STATUS"
+}
+
 # fetch_list <url1> <url2> <out> <min-entries> -> prints entry count, exit 0 on valid list
 fetch_list() {
 	local u1=$1 u2=$2 out=$3 min=$4
@@ -56,13 +83,24 @@ fetch_list() {
 }
 
 case "${1:-}" in
+mark-busy)
+	[ -d "$RUN" ] || mkdir -p "$RUN"
+	block_status_read
+	block_status_write 1 "$SSUCCESS" ""
+	;;
 update)
 	[ -d "$RUN" ] || mkdir -p "$RUN"
 	exec 9>"$RUN/blocklist.flock"
 	flock -n 9 || { log "update already running"; exit 0; }
-	trap 'rm -rf "$RUN/blocklist.combined.new" "$RUN/blocklist.pro.new" "$RUN/blocklist.tif.new"' EXIT INT TERM HUP
+	block_status_read
+	LAST_SUCCESS=$SSUCCESS STATUS_BUSY_SET=1 STATUS_DONE=0
+	block_status_write 1 "$LAST_SUCCESS" ""
+	trap 'rc=$?; if [ "${STATUS_BUSY_SET:-0}" = 1 ] && [ "${STATUS_DONE:-0}" != 1 ]; then block_status_write 0 "${LAST_SUCCESS:-0}" "Blocklist update was interrupted — using the previous list."; fi; rm -rf "$RUN/blocklist.combined.new" "$RUN/blocklist.pro.new" "$RUN/blocklist.tif.new"; exit $rc' EXIT
+	trap 'exit 143' INT TERM HUP
 	pro_n=$(fetch_list "$PRO_URL" "$PRO_URL2" "$RUN/blocklist.pro.new" "$MIN_PRO") || {
 		log "update failed (Multi PRO unavailable)"
+		STATUS_DONE=1
+		block_status_write 0 "$LAST_SUCCESS" "Could not download the blocklist — using the built-in backup list"
 		exit 1
 	}
 	tif_n=$(fetch_list "$TIF_URL" "$TIF_URL2" "$RUN/blocklist.tif.new" "$MIN_TIF") || {
@@ -76,6 +114,8 @@ update)
 	total=$((pro_n + tif_n))
 	mv -f "$RUN/blocklist.combined.new" "$LIVE"
 	printf '%s\n' "$total" > "$ENTRIES"
+	STATUS_DONE=1
+	block_status_write 0 "$(date +%s)" ""
 	touch "$RUN/blocklist.new"   # flag: tc-state relinks and restarts dnsmasq
 	log "updated: $total domains (pro=$pro_n tif=$tif_n)"
 	;;
@@ -89,7 +129,7 @@ fallback)
 		echo 0 > "$RUN/blocklist.fallback.entries"
 	;;
 *)
-	echo "usage: tc-blocklist update|fallback" >&2
+	echo "usage: tc-blocklist update|fallback|mark-busy" >&2
 	exit 2
 	;;
 esac

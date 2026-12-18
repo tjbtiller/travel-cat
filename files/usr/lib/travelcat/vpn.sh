@@ -15,11 +15,40 @@
 # State helpers: vpn_poll_result / vpn_enforce / vpn_publish_into (jshn).
 
 WG_BIN=${WG_BIN:-$(command -v wg 2>/dev/null || true)}
+VPN_TIMEOUT=${TC_VPN_TIMEOUT:-45}      # seconds ONLINE without a handshake before a connect is a terminal failure
+case $VPN_TIMEOUT in ''|*[!0-9]*) VPN_TIMEOUT=45 ;; esac
+[ "$VPN_TIMEOUT" -ge 1 ] 2>/dev/null || VPN_TIMEOUT=45
 
 vpn_log() { logger -t tc-state "$*"; }
 
-vpn_set_error() { [ -d "$RUN" ] || mkdir -p "$RUN"; printf '%s\n' "$1" > "$RUN/vpn.error"; }
-vpn_clear_error() { rm -f "$RUN/vpn.error"; }
+vpn_set_error() { [ -d "$RUN" ] || mkdir -p "$RUN"; printf '%s\n' "$1" > "$RUN/vpn.error"; rm -f "$RUN/vpn.failed"; }
+vpn_clear_error() { rm -f "$RUN/vpn.error" "$RUN/vpn.failed"; }
+vpn_set_connect_failed() { # $1 profile id, $2 plain reason
+	[ -d "$RUN" ] || mkdir -p "$RUN"
+	printf '%s\n' "$2" > "$RUN/vpn.error"
+	printf '%s\n' "$1" > "$RUN/vpn.failed"
+}
+
+# vpn.action — result marker for the last vpn.import so paste/upload can correlate the
+# outcome: status busy|done|error, id (request id), type import, profile_id, error text.
+vpn_action_write() { # $1 status, $2 type, $3 id, $4 profile_id, $5 error
+	[ -d "$RUN" ] || mkdir -p "$RUN"
+	local tmp=$RUN/vpn.action.tmp
+	{
+		printf 'id=%s\n' "$3"
+		printf 'type=%s\n' "$2"
+		printf 'status=%s\n' "$1"
+		printf 'profile_id=%s\n' "$4"
+		printf 'error=%s\n' "$5"
+	} > "$tmp" 2>/dev/null && mv -f "$tmp" "$RUN/vpn.action"
+}
+vpn_action_id() { # $1 spool file -> request id (client body request_id, tc-api id, else filename)
+	local v
+	v=$(body "$1" request_id 2>/dev/null)
+	[ -n "$v" ] || v=$(jsonfilter -i "$1" -e '@.id' 2>/dev/null)
+	[ -n "$v" ] || v=$(basename "$1" .json)
+	printf '%s' "$v" | tr -cd 'A-Za-z0-9._-' | cut -c1-64
+}
 
 vpn_cfg_commit() { uci commit travelcat && chmod 0644 /etc/config/travelcat; }
 
@@ -357,7 +386,7 @@ vpn_firewall_set() {
 
 # Called every tick after the state machine: kill switch, bring-up on ONLINE, status flags.
 vpn_enforce() {
-	local active iface now_s
+	local active iface now_s name s
 	active=$(vpn_active_id 2>/dev/null || true)
 	vpn_active_id_cur=$active
 	if [ -n "$active" ]; then
@@ -375,30 +404,110 @@ vpn_enforce() {
 		fi
 		if vpn_iface_up "$iface"; then vpn_up=1; else vpn_up=0; fi
 		if [ "$vpn_up" = 1 ] && vpn_handshake_ok "$iface"; then vpn_connected=1; else vpn_connected=0; fi
+		if [ "$vpn_connected" = 1 ]; then
+			vpn_connect_at=0 vpn_connect_id=""
+		elif [ "$state" = ONLINE ]; then
+			# Terminal failure: if no handshake arrives within VPN_TIMEOUT while ONLINE, stop
+			# retrying, release the kill switch, clear the active flag and surface a plain reason.
+			now_s=$(date +%s)
+			if [ "${vpn_connect_at:-0}" = 0 ] || [ "${vpn_connect_id:-}" != "$active" ]; then
+				vpn_connect_at=$now_s vpn_connect_id=$active
+			elif [ $((now_s - vpn_connect_at)) -ge "$VPN_TIMEOUT" ]; then
+				name=$(uci -q get "travelcat.vpn_$active.name" 2>/dev/null)
+				[ -n "$name" ] || name=$active
+				vpn_log "vpn connect timed out: $active"
+				for s in $(vpn_profiles); do
+					[ "${s#vpn_}" = "$active" ] && uci set "travelcat.$s.active=0"
+				done
+				vpn_cfg_commit
+				ifdown "$iface" >/dev/null 2>&1 || true
+				vpn_firewall_set 0
+				vpn_set_connect_failed "$active" "The VPN did not connect in time — check the VPN details and try again."
+				vpn_active_id_cur="" vpn_up=0 vpn_connected=0 vpn_bring_id=""
+				vpn_connect_at=0 vpn_connect_id=""
+			fi
+		else
+			vpn_connect_at=0 vpn_connect_id=""   # portal/offline: pause the countdown
+		fi
 	else
 		vpn_firewall_set 0
 		vpn_up=0 vpn_connected=0 vpn_bring_id=""
+		vpn_connect_at=0 vpn_connect_id=""
 	fi
 }
 
 # ---- action handlers (called by tc-state drain_actions with the spool body file) ----
+# Import is two-phase: the action writes a pending job + busy action marker, the next tick
+# (or drain) parses/commits it and publishes done(profile_id) or error(plain message), so a
+# UI holding the request_id can correlate busy → done/error without guessing from profiles.
 act_vpn_import() {
-	local f=$1 provider name cfg
+	local f=$1 provider name cfg aid
+	aid=$(vpn_action_id "$f")
 	provider=$(body "$f" provider)
 	case $provider in wireguard|mullvad) ;; *) provider=wireguard ;; esac
 	name=$(body "$f" name)
 	[ -n "$name" ] || name="My VPN"
-	text_ok "$name" 32 || { vpn_log "action refused: vpn.import bad name"; return; }
 	cfg=$(body "$f" config)
-	[ "$(printf '%s' "$cfg" | wc -c)" -le 8192 ] || { vpn_log "action refused: vpn.import config too large"; return; }
-	printf '%s\n' "$cfg" > "$RUN/vpn.conf.$$" || return
-	chmod 0600 "$RUN/vpn.conf.$$"
-	if vpn_import_config "$provider" "$name" "$RUN/vpn.conf.$$"; then
-		:
+	[ -d "$RUN" ] || mkdir -p "$RUN"
+	if [ "$(printf '%s' "$cfg" | wc -c)" -le 8192 ]; then
+		printf '%s\n' "$cfg" > "$RUN/vpn.import.cfg.$$" && chmod 0600 "$RUN/vpn.import.cfg.$$" &&
+			mv -f "$RUN/vpn.import.cfg.$$" "$RUN/vpn.import.cfg"
+		rm -f "$RUN/vpn.import.toolarge"
 	else
-		vpn_log "action refused: vpn.import ($(cat "$RUN/vpn.error" 2>/dev/null | head -n 1))"
+		: > "$RUN/vpn.import.toolarge"
+		rm -f "$RUN/vpn.import.cfg"
 	fi
-	rm -f "$RUN/vpn.conf.$$"
+	printf '%s' "$provider" > "$RUN/vpn.import.provider.$$" && mv -f "$RUN/vpn.import.provider.$$" "$RUN/vpn.import.provider"
+	printf '%s' "$name" > "$RUN/vpn.import.name.$$" && mv -f "$RUN/vpn.import.name.$$" "$RUN/vpn.import.name"
+	printf '%s' "$aid" > "$RUN/vpn.import.id.$$" && mv -f "$RUN/vpn.import.id.$$" "$RUN/vpn.import.id"
+	vpn_action_write busy import "$aid" "" ""
+	vpn_log "vpn import queued: $aid"
+}
+
+vpn_process_pending() {   # finish the pending vpn.import job written by act_vpn_import
+	[ -f "$RUN/vpn.import.id" ] || return 0
+	local aid name provider failmsg conf
+	aid=$(cat "$RUN/vpn.import.id" 2>/dev/null); rm -f "$RUN/vpn.import.id"
+	name=$(cat "$RUN/vpn.import.name" 2>/dev/null); rm -f "$RUN/vpn.import.name"
+	provider=$(cat "$RUN/vpn.import.provider" 2>/dev/null); rm -f "$RUN/vpn.import.provider"
+	if [ -f "$RUN/vpn.import.toolarge" ]; then
+		rm -f "$RUN/vpn.import.toolarge" "$RUN/vpn.import.cfg"
+		failmsg="That file is too big to be a WireGuard config."
+		vpn_set_error "$failmsg"
+		vpn_action_write error import "$aid" "" "$failmsg"
+		vpn_log "action refused: vpn.import config too large"
+		return 0
+	fi
+	[ -f "$RUN/vpn.import.cfg" ] || {
+		failmsg="Could not read that VPN file — try again."
+		vpn_set_error "$failmsg"
+		vpn_action_write error import "$aid" "" "$failmsg"
+		vpn_log "action refused: vpn.import ($failmsg)"
+		return 0
+	}
+	if ! text_ok "$name" 32; then
+		rm -f "$RUN/vpn.import.cfg"
+		failmsg="That VPN name is not valid — keep it short."
+		vpn_set_error "$failmsg"
+		vpn_action_write error import "$aid" "" "$failmsg"
+		vpn_log "action refused: vpn.import bad name"
+		return 0
+	fi
+	case $provider in wireguard|mullvad) ;; *) provider=wireguard ;; esac
+	conf="$RUN/vpn.conf.$$"
+	mv -f "$RUN/vpn.import.cfg" "$conf" 2>/dev/null || cp "$RUN/vpn.import.cfg" "$conf" 2>/dev/null
+	rm -f "$RUN/vpn.import.cfg"
+	chmod 0600 "$conf" 2>/dev/null
+	if [ -s "$conf" ] && vpn_import_config "$provider" "$name" "$conf"; then
+		vpn_action_write done import "$aid" "$VPN_ID" ""
+	else
+		failmsg=$(head -n 1 "$RUN/vpn.error" 2>/dev/null)
+		[ -n "$failmsg" ] || failmsg="That VPN file could not be imported — check it and try again."
+		vpn_set_error "$failmsg"
+		vpn_action_write error import "$aid" "" "$failmsg"
+		vpn_log "action refused: vpn.import ($failmsg)"
+	fi
+	rm -f "$conf"
 }
 
 act_vpn_mullvad_setup() {
@@ -432,6 +541,7 @@ act_vpn_connect() {
 	vpn_cfg_commit
 	vpn_clear_error
 	vpn_bring_id=""
+	vpn_connect_at=0 vpn_connect_id=""   # vpn_enforce starts the terminal-failure countdown once ONLINE
 	vpn_firewall_set 1
 	[ "$state" = ONLINE ] && { ifup "$(vpn_iface_of "$id")" >/dev/null 2>&1 || true; }
 	vpn_log "vpn connect requested: $id"
@@ -449,6 +559,7 @@ act_vpn_disconnect() {
 	vpn_clear_error
 	vpn_firewall_set 0
 	vpn_bring_id=""
+	vpn_connect_at=0 vpn_connect_id=""
 	vpn_log "vpn disconnected"
 }
 
@@ -471,13 +582,15 @@ act_vpn_forget() {
 	uci -q delete "travelcat.vpn_$id"
 	vpn_cfg_commit
 	vpn_clear_error
+	[ "${vpn_connect_id:-}" = "$id" ] && { vpn_connect_at=0 vpn_connect_id=""; }
 	[ -d /var/run/travelcat ] && /etc/init.d/firewall reload >/dev/null 2>&1 || true
 	vpn_log "vpn profile removed: $id"
 }
 
 # vpn_publish_into — adds the vpn object to the current jshn document (publish()).
 vpn_publish_into() {
-	local s id name provider active app endp cty err busy=0
+	local s id name provider active app endp cty err busy=0 failed_id="" state_s=off k v
+	local a_id="" a_type="" a_status="idle" a_profile="" a_err=""
 	if [ -f "$RUN/mullvad.busy" ]; then
 		read -r busy_t _ < "$RUN/mullvad.busy" 2>/dev/null
 		case $busy_t in ''|*[!0-9]*) busy_t=0 ;; esac
@@ -485,11 +598,36 @@ vpn_publish_into() {
 	fi
 	err=""
 	[ -f "$RUN/vpn.error" ] && err=$(head -n 1 "$RUN/vpn.error" 2>/dev/null)
+	[ -f "$RUN/vpn.failed" ] && failed_id=$(head -n 1 "$RUN/vpn.failed" 2>/dev/null)
+	if [ "$vpn_connected" = 1 ]; then state_s=connected
+	elif [ -n "${vpn_active_id_cur:-}" ]; then state_s=connecting
+	elif [ -n "$err" ]; then state_s=error
+	fi
+	if [ -f "$RUN/vpn.action" ]; then
+		while IFS='=' read -r k v; do
+			case $k in
+			id) a_id=${v:-} ;;
+			type) a_type=${v:-} ;;
+			status) a_status=${v:-idle} ;;
+			profile_id) a_profile=${v:-} ;;
+			error) a_err=${v:-} ;;
+			esac
+		done < "$RUN/vpn.action"
+	fi
 	json_add_object vpn
 	json_add_boolean connected "$vpn_connected"
 	json_add_boolean busy "$busy"
 	if [ -n "$err" ]; then json_add_string error "$err"; else json_add_null error; fi
 	if [ -n "${vpn_active_id_cur:-}" ]; then json_add_string active "$vpn_active_id_cur"; else json_add_null active; fi
+	json_add_string state "$state_s"
+	if [ -n "$failed_id" ]; then json_add_string failed_id "$failed_id"; else json_add_null failed_id; fi
+	json_add_object action
+	if [ -n "$a_id" ]; then json_add_string id "$a_id"; else json_add_null id; fi
+	if [ -n "$a_type" ]; then json_add_string type "$a_type"; else json_add_null type; fi
+	json_add_string status "$a_status"
+	if [ -n "$a_profile" ]; then json_add_string profile_id "$a_profile"; else json_add_null profile_id; fi
+	if [ -n "$a_err" ]; then json_add_string error "$a_err"; else json_add_null error; fi
+	json_close_object
 	json_add_array profiles
 	for s in $(vpn_profiles); do
 		id=${s#vpn_}
