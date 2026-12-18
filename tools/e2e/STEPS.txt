@@ -77,5 +77,6 @@ Practical
     18xxx port, the staged baseline image in a sandbox as the cat, a stand-in ssh; it cannot
     reach unit A). ≈2–4 min. Run it after any change here.
 
-State at the time of writing: candidate v202612181515 (build_id 202612181515, tree 4cb5656),
-baseline v202612181514; see STATE.env. A rebuilt baseline on the unit means: stage again.
+State at the time of writing: candidate v202612182233 (build_id 202612182233, tree 3bd0c40),
+baseline v202612182232 (restaged 2026-12-18; selftest 50/0); see build/ota-staging/STATE.env.
+A rebuilt baseline on the unit means: stage again.

@@ -28,8 +28,8 @@ the mt7615e 5 GHz VHT20 cap.
 untracked `identities/unit-{A,B}.{conf,json}` files at build time and are not reproduced here; the
 built unit-A/unit-B images bake those configured identities, while the PWA's fallback and the web
 manifest labels stay generic. Sim proofs on this build: firstboot **253 pass**, tcstate **605 checks /
-25 scenarios**, OTA **150 pass**, web **227/227**; e2e selftest **50/0** on the prior OTA-health stage
-(restage for this baseline). Re-run with `tools/simulate-firstboot.sh all`
+25 scenarios**, OTA **150 pass**, web **227/227**; e2e selftest **50/0** against baseline
+202612182232 / candidate 202612182233 (restaged 2026-12-18). Re-run with `tools/simulate-firstboot.sh all`
 (≈40 s), `tools/simulate-tcstate.sh` (≈5 min), `tools/simulate-ota.sh` (≈4 min) and
 `node tools/simulate-web.mjs` (≈60 s). Bench card: `FLASH-CHEAT.md`.
 
@@ -283,8 +283,8 @@ Also proven by the same run:
   install recognises a flash already landed or under way, and the unreachable message's got/want order
   is fixed; `health.sh` and `reflash.sh` ported into `tools/e2e/`. Combined final build verified:
   `simulate-ota.sh` **150/0** (lock 5, check 26, install 21, handoff 21, gates 14, postboot 24,
-  health 10, keep 12, api 13); `tools/e2e/selftest-abort.sh` **50/0** on the prior OTA-health
-  staged baseline (202612182019) / candidate (202612182020) — restage for this baseline.
+  health 10, keep 12, api 13); earlier OTA-health-stage `tools/e2e/selftest-abort.sh` was **50/0**
+  against baseline 202612182019 / candidate 202612182020, and is restaged for this baseline below.
 - **Gift-final integration (`feat/open-wifi` @ `3bd0c40`, build_id `202612182232`):**
   - `fix/offline-scan` (`f333e35`, merged `ef3d828`): on-demand picker scan model — `tc-state`
     drops the periodic OFFLINE scan (and enter-state scan) entirely; only an explicit `network.scan`
@@ -305,6 +305,11 @@ Also proven by the same run:
     storage lock lifecycle fix (`256fef9`/`e955e81`: atomic pid-visible lock under flock guard,
     `/proc/<pid>/cmdline` liveness, same-pass/lock-held `storage.enable` requeue, EXIT-only traps
     with signal ignored through format; `vpn` 36 + `vpn_timeout` 14 = 50/50).
+  - E2E harness selftest restaged against this baseline (`STATE.env`: `BASE=202612182232`,
+    `CAND=202612182233`, `BASE_COMMIT=3bd0c40`; baseline A sha `afa693941be4e888…`, candidate A sha
+    `2c6f748da523a7ce…`, size 11,206,931): `tools/e2e/selftest-abort.sh` **50 pass / 0 fail**,
+    covering the offline-scan `reachable()` bounded `/dev/tcp` fallback, reflash `-n` message handling,
+    dead-man cron, nightly crond PATH, and install recognising a flash already landed.
 
 ## 6. Findings that changed the design
 
@@ -418,6 +423,6 @@ tools/build-image.sh all         # ImageBuilder (downloaded + sha256-checked on 
 tools/simulate-firstboot.sh all  # the proof in §5: 253 pass
 tools/simulate-tcstate.sh        # the engine + extroot/Tailscale/Library, on the image's own userland: 605 checks / 25 scenarios
 tools/simulate-ota.sh            # updater on the image's own userland against a mock channel: 150 pass
-tools/e2e/selftest-abort.sh      # OTA bench harness self-test (no hardware): 50 pass (prior baseline; restage for this build)
+tools/e2e/selftest-abort.sh      # OTA bench harness self-test (no hardware): 50 pass (restaged baseline 202612182232 / candidate 202612182233)
 node tools/simulate-web.mjs      # PWA onboarding/protection/VPN/admin/AP password/storage/Tailscale/Library (headless Chrome + CDP): 227 checks
 ```
