@@ -312,20 +312,21 @@ Hidden, not deleted. Tier stored in `/etc/config/travelcat`; switching tiers is 
 single toggle in Settings (Simple↔Basic free; Advanced requires the slider admin grant
 and shows a "you can always come back" note).
 
-**Simple (default)** — the whole app for 95% of users:
-- Home: internet status card (state machine §2.3), DNS chip, speed chip
-- Connect to a network (the picker, §3.4 wireframe)
-- DNS selector (5 buttons)
-- Known networks (list + forget)
-- Reboot
-- Walkthrough replay ("Show me around again")
+**Simple (default)** — the whole app for 95% of users (UX pass 2026-12-18):
+- Home: internet status card (state machine §2.3), install-as-app row (`Install app`,
+  hidden once standalone), connection banner + automatic recovery
+- Connect to a network (the picker, §3.4 wireframe; in-page password sheet with
+  show/hide + validation, no `prompt()`)
+- Settings: Experience level picker, Internet helper (5 DNS profiles), Forget current
+  network (when connected), Restart Mochi
+- Show me around again (walkthrough replay)
 
 **Basic** (+):
-- AP channel / bandwidth (per band), band enable toggles
-- LED night mode + LED behavior
-- Timezone override
-- "Check for updates" + "Update now"
-- Hotel-network tips card ("why does the portal page keep popping up?")
+- Status light switch (LED night mode; `led.set`)
+- Software update: check, release/package list, "Update now" (`update.check` /
+  `update.install`; admin-gated by the side switch)
+- **Still to build from the design:** AP channel / bandwidth, band toggles, timezone
+  override, hotel-network tips card, speed chip.
 - **Gap (owner decision pending):** no "Wi-Fi password" row exists yet, although the
   2026-12-18 ruling expects giftees to set their own AP password after Christmas (§1);
   today only LuCI can change the AP from open to WPA.
@@ -333,10 +334,11 @@ and shows a "you can always come back" note).
 **Advanced** (+):
 - LuCI link (`http://travel.cat/luci/` — `/www/luci` symlink shipped in the image, warned: "the workshop — easy to
   break things here")
-- Firewall zone overview (read-only summary + LuCI deep-link)
-- MAC-policy override per known network
-- Identity re-arm / factory reset (admin-granted)
-- Travelmate log download (for Tyler-support)
+- **Needs the physical side switch** (`admin.request`); the slider token handler is not
+  implemented in `tc-state` yet, so unlocking Advanced on the device is refused today.
+- **Still to build from the design:** firewall zone summary, MAC-policy override,
+  identity re-arm / reset from the PWA (the PWA reset scaffold was removed in the UX
+  pass rather than posted to an absent action), travelmate log download.
 
 Everything else (vlan, packages, DDNS, etc.) is simply absent from the PWA but remains
 available under LuCI for the owner.
@@ -427,8 +429,12 @@ STEP 5 — celebrate
         │   Share ⎋ → "Add to Home"    │
         │   [  Done  ]                 │
         └──────────────────────────────┘
-        (A2HS instruction card: iOS share sheet → "Add to Home Screen";
-         the icon appears — Travel Cat logo. After this, everything lives in the PWA.)
+        (Install step: iOS Safari get Share → Add to Home Screen (the classic A2HS
+         card); Chrome/Android gets a one-tap Install via beforeinstallprompt when a
+         secure context is available; otherwise an honest guide sheet with the
+         platform's menu path and the HTTPS caveat. The icon appears — Travel Cat
+         logo. After this, everything lives in the PWA; `#row-install` hides once
+         standalone/installed.)
 ```
 
 **Failure-path wireframe (no networks found / wrong PSK / portal):** same card layout,
@@ -442,27 +448,38 @@ single amber note + one retry button; never a red wall of error text. The cat lo
 - **Stack:** vanilla HTML/CSS/JS, no build toolchain (complexity budget: 128 MB RAM
   class hardware; RESEARCH verdict). Served by uhttpd from `/www/travelcat/`; the only
   dynamic bit is `/cgi-bin/tc-api` (shell CGI returning state JSON / accepting actions).
-- **iOS Add to Home Screen on plain http:** Safari grants icon + standalone display
-  from the `apple-mobile-web-app-*` meta tags; **service workers need a secure
-  context**, so `sw.js` registers opportunistically (`if ('serviceWorker' in navigator
-  && isSecureContext)`) — inert on-device, functional later if the app is ever fronted
-  by TLS. Offline shell cache is honestly useless here anyway: the router *is* the
-  server; if the router is down there is nothing to cache for. Documented decision,
-  not an oversight. Android tolerance: manifest + theme-color work; the Chrome
-  install prompt needs https+SW (Android-tolerant ≠ Android-perfect; v1 is iPhone-first
-  per spec).
+- **Install as app (UX pass 2026-12-18):** `web/manifest.webmanifest` now pins
+  `id`/`start_url`/`scope` to `/travelcat/` (the path uhttpd actually serves; `/` only
+  redirects), `display: standalone` + `display_override`, maskable 192/512 icons
+  alongside the any icons, and three screenshots (two narrow, one wide). The home
+  screen has an `Install app` row (`#row-install`, hidden once standalone/installed);
+  the walkthrough finish step includes the install guidance. **iOS Safari on plain
+  http://travel.cat:** Share → "Add to Home Screen" works right now — the
+  `apple-mobile-web-app-*` meta tags, opaque `apple-touch-icon` and title give it a
+  standalone full-screen app with the Travel Cat icon, no app store. **Chrome/Android
+  native one-tap install** needs a secure context (https or localhost) + service
+  worker for `beforeinstallprompt`; over plain http the row/step detects this and
+  shows the honest fallback (browser menu shortcut steps + the HTTPS caveat), never a
+  dead button. `sw.js` (`travelcat-shell-v2`) caches the static shell network-first
+  for navigations, cache-first for assets, and bypasses `/cgi-bin/` (live state);
+  it registers only when `isSecureContext` and is therefore inert on-device until
+  fronted by TLS (the router is the server — offline shell cache is a future-TLS
+  nicety; documented, not an oversight). v1 remains iPhone-first.
 - **API bridge** (`web/js/app.js` ↔ `/cgi-bin/tc-api`): `GET tc-api?op=state` (state
   JSON), `POST tc-api?op=<action>` (dns.set, network.join, network.forget, network.scan,
-  portal.check, reboot, update.check, update.install, walkthrough.done, rename, tier.set).
+  portal.check, reboot, update.check, update.install, walkthrough.done, rename, tier.set,
+  led.set, admin.request).
   *Implementation (2026-12-14):* the CGI runs unprivileged and changes nothing itself — each
   POST is one file in `/var/run/travelcat/cmd/` (`<ts>-<pid>-<op>.json`, written hidden and
   renamed whole) and `tc-state` is the single consumer that validates and applies it. The
   state answer is the engine's `state.json` plus unit info, the `travelcat` settings and the
-  picker's last scan (`networks[]`, `current` marking the uplink). Nothing stands behind
-  `speedtest` or a PWA reset yet (the speed chip and the slider token are still to build).
-  The scaffold ships a **mock fallback**: if the CGI is absent (e.g. `python3 -m http.server`
-  on the laptop), the app renders demo data with a subtle "demo" chip so UX can be
-  reviewed before the hardware lands.
+  picker's last scan (`networks[]`, `current` marking the uplink). The UX pass removed the
+  `speedtest` and `reset.armed` scaffolds from the PWA; the slider admin token handler
+  behind `admin.request` is still to build, so update install and Advanced unlock remain
+  refused until the side-switch grant exists. The scaffold ships a **mock fallback** only
+  when the CGI is absent (e.g. `python3 -m http.server` on the laptop; never on
+  `travel.cat`) — the app renders demo data with a subtle "demo" chip; a lost connection
+  to the real router shows a reconnect banner instead of pretending to be demo.
 - **Design tokens** (`web/css/app.css`): warm palette — cream `#FAF6EF` day / `#191612`
   night (auto via `prefers-color-scheme`), ink `#26221B`, marmalade accent `#E8853D`,
   success green `#3E9B5F`, caution amber `#D9A03C`, status-pill typography: SF system

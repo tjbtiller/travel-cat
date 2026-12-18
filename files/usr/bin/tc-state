@@ -112,7 +112,10 @@ dnsmasq_apply() {   # $1 = noresolv ('' or 1), $2 = forwarders; both empty = DHC
 	# shellcheck disable=SC2086   # one forwarder per word: the splitting is the point
 	for s in $2; do uci add_list "$DNSMASQ".server="$s"; done
 	uci commit dhcp
-	/etc/init.d/dnsmasq reload >/dev/null 2>&1
+	# Bench 2026-12-18: on first boot after flashing, `reload` left dnsmasq serving its
+	# pre-address config (dig travel.cat -> REFUSED until a manual restart). restart re-execs
+	# dnsmasq from the regenerated CONFIGFILE so committed records always take effect.
+	/etc/init.d/dnsmasq restart >/dev/null 2>&1
 }
 
 doh_start() {   # $1 = profile. Same command again is a no-op, a changed endpoint restarts the instance.

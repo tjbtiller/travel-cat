@@ -24,9 +24,9 @@ entry point is the card's two QR codes: join wifi, then open `travel.cat`
 
 | File | Bytes | SHA-256 |
 |---|---|---|
-| `travelcat-25.12.6-unit-A-sysupgrade.bin` | 7209235 | `d8434cbaffdfced1d5253653ea08110f0d1c884714667d588757cc76670d01f1` |
-| `travelcat-25.12.6-unit-B-sysupgrade.bin` | 7209235 | `08749d53378881533e34a3e9fde9ca823db8240266c1daa1accc4af9114fec1c` |
-| `travelcat-25.12.6-unit-generic-sysupgrade.bin` | 7209235 | `dd04f9dedb9239005fe32697a63269cfceed262dcc95f56ebccd9e3708833092` |
+| `travelcat-25.12.6-unit-A-sysupgrade.bin` | 7536915 | `b28736b16c737f73d1fdb9bf00918a3d72e12b50559abc725b8f7790b809d241` |
+| `travelcat-25.12.6-unit-B-sysupgrade.bin` | 7536915 | `acabd48d43da1d5017fdb841a49752125675859bd40f77ead887a63b7b040a9d` |
+| `travelcat-25.12.6-unit-generic-sysupgrade.bin` | 7536915 | `b5a4dab12585e6aaf2194ee567200876b43c9420e2407124fa031870270e3c32` |
 | `travelcat-identity-A.tar.gz` | 304 | `aa9b3baea6ac51e28e63962286c345f1fcc0d47e81b71decb65d0b9882a5b717` |
 | `travelcat-identity-B.tar.gz` | 303 | `cb3bb7f292dcd8c95336c150f0a1cbf4fb7cdd237004cd4b2f92549e647207b1` |
 | `images/upstream/openwrt-25.12.6-ramips-mt76x8-cudy_tr1200-v1-squashfs-sysupgrade.bin` | 6619411 | `781629dff9de1d36e869fdb0b93a1fbe62b22ac5b199e1bed0a59b3301f9eb83` |
@@ -79,6 +79,11 @@ cd ~/Projects/travel-cat
   image boots (FLASH-CHEAT 0).
 - The APs are open (owner ruling 2026-12-18): join `Mochi express` / `Biscuit express`
   with no password (FLASH-CHEAT 0).
+- SSH to the unit over the open AP needs `-o IPQoS=none` (OpenSSH `IP_TOS` quirk,
+  bench 2026-12-18; FLASH-CHEAT 9).
+- First boot must resolve `travel.cat` without a manual dnsmasq restart: `tc-state`
+  now restarts dnsmasq after committing DNS changes (bench 2026-12-18,
+  FLASH-CHEAT 7, IMAGE-MANIFEST 6.9).
 - The documented flow needs only `ssh`, `scp`, and `sha256sum` on the host; no udev
   rule or host-side device setup appears in the flash steps (FLASH-CHEAT 0-3).
   [INFERENCE]
@@ -252,7 +257,8 @@ Reboot (`reboot`), reconnect, and re-check. Expected (headless: unit-A second bo
 4/4, IMAGE-MANIFEST 5):
 
 - hostname, SSID, open AP (`encryption=none`, no key, `ieee80211w=0`), LAN,
-  `travel.cat` record, dropbear/uhttpd posture unchanged;
+  `travel.cat` record, dropbear/uhttpd posture unchanged; first-boot `travel.cat`
+  resolves without a manual dnsmasq restart (bench 2026-12-18, IMAGE-MANIFEST 6.9);
 - `/etc/uci-defaults/60-travelcat-identity` remains absent (applier does nothing);
 - if the walkthrough was completed, `tc-api?op=state` still reports
   `walkthrough_done:true`; if not completed (fresh unit), it reports `false` and the
@@ -357,11 +363,16 @@ noted per step.
 
 ** Step 5 - PWA add to home screen - DESIGN section 6 Step 5, section 7
 
-- From the celebration card / share sheet: Share -> Add to Home Screen; the Travel Cat
-  icon appears, and standalone display works from `apple-mobile-web-app-*`
-  meta tags on plain http (DESIGN 6, 7).
-- Service worker registration is opportunistic and inert on plain http
-  (`isSecureContext`); documented decision, not an oversight (DESIGN 7).
+- Install app (UX pass 2026-12-18): home `Install app` row / walkthrough finish step.
+  On iOS Safari over plain http the sheet gives Share -> Add to Home Screen; the
+  opaque apple-touch-icon + `apple-mobile-web-app-*` meta tags give a standalone
+  Travel Cat icon. Row hides once standalone/installed (DESIGN 6 Step 5, 7).
+- Manifest pins `id`/`start_url`/`scope` to `/travelcat/`, with maskable 192/512 icons
+  and narrow/wide screenshots (DESIGN 7).
+- Chrome/Android native one-tap install (`beforeinstallprompt`) needs a secure
+  context (HTTPS or localhost) + service worker; on plain http the PWA shows the honest
+  fallback (browser menu shortcut steps + HTTPS caveat). `sw.js` registers only when
+  `isSecureContext`, so inert on-device until TLS (DESIGN 7).
   [UNVERIFIED-bench] on iPhone.
 
 ** Step 6 - reset-to-armed - FLASH-CHEAT section 7; IMAGE-MANIFEST section 4, section 8

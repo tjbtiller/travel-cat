@@ -76,6 +76,7 @@ The laptop's cable gets `192.168.77.x`; the router is `192.168.77.1`, also `trav
 
 ```sh
 ssh root@192.168.77.1       # empty password — for the next 30 seconds only
+# over the open Wi-Fi (not LAN cable): ssh -o IPQoS=none root@192.168.77.1  (bench 2026-12-18)
 passwd                      # YOUR password, per unit, straight into the password manager
 ```
 
@@ -93,7 +94,7 @@ uci get wireless.default_radio0.ieee80211w              # 0
 uci show wireless | grep -c '\.key='                    # 0 (no Wi-Fi key option)
 wifi status                                             # both radios up, both APs up
 uci get network.lan.ipaddr                              # 192.168.77.1/24
-nslookup travel.cat 127.0.0.1                           # 192.168.77.1
+nslookup travel.cat 127.0.0.1                           # 192.168.77.1 (first boot, no manual dnsmasq restart)
 ls /etc/uci-defaults                                    # 60-travelcat-identity is gone (it ran)
 ls /etc/travelcat /www/travelcat                        # identity + the PWA
 curl -s 'http://127.0.0.1/cgi-bin/tc-api?op=state'      # JSON: walkthrough_done:false, cat "Mochi"
@@ -134,6 +135,12 @@ uci get wireless.default_radio0.encryption # none
 This works because the identity lives in the image's ROM (DESIGN §1.1 Layer 1). The `backup`-partition
 mechanism is retired — read-only partition, see `IMAGE-MANIFEST.md` §Findings.
 
+*First-boot `travel.cat` note (bench 2026-12-18):* the first flash boot once answered
+`REFUSED` for `travel.cat` until `/etc/init.d/dnsmasq restart` was run manually (the
+address record was already in `/etc/config/dhcp`; dnsmasq was left on its pre-address
+runtime config). `tc-state` now **restarts** dnsmasq after committing its DNS changes
+(instead of reload), so first boot serves `travel.cat` with no manual step.
+
 ## 8. Cards
 
 ```sh
@@ -146,6 +153,7 @@ Print A6, then the `docs/gift-card.md` quality gates (scan from paper, two phone
 
 - **Still answers at 192.168.1.1 after hop 3** → hop 3 didn't take; watch `sysupgrade -v` output, redo §3 with `-n`.
 - **No 192.168.77.x on the cable** → wait one more minute, replug in the **LAN** port, check `ip addr`; try `ping 192.168.1.1`.
+- **SSH over the open Wi-Fi hangs/times out** → known OpenSSH `IP_TOS` quirk (bench 2026-12-18): use `ssh -o IPQoS=none root@192.168.77.1`.
 - **Flashed B's image onto A** (or the reverse) → flash the right one: §3 again from `192.168.77.1`.
 - **Needs the generic image** (re-identity without rebuilding, testing): flash it with its identity in one go —
   `scp` both files, then `sysupgrade -n -v -f /tmp/travelcat-identity-A.tar.gz /tmp/travelcat-25.12.6-unit-generic-sysupgrade.bin`.
