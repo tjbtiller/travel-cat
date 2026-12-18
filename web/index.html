@@ -8,7 +8,7 @@
 <meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#FAF6EF" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#191612" media="(prefers-color-scheme: dark)">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'self'; form-action 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: http://travel.cat:8081; media-src 'self' http://travel.cat:8081; connect-src 'self' http://travel.cat:8081; manifest-src 'self'; worker-src 'self'; base-uri 'self'; form-action 'self'">
 <!-- iOS Add to Home Screen: works on plain http (service worker needs a secure context and registers only when available) -->
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
@@ -68,6 +68,15 @@
       <span class="chev" aria-hidden="true">›</span>
     </button>
 
+    <button class="notice-btn" id="library-banner" type="button" hidden>
+      <span class="notice-dot" aria-hidden="true"></span>
+      <span class="row-main">
+        <span class="row-label" id="library-banner-title">Library paused</span>
+        <span class="row-sub2" id="library-banner-sub">Tap to review</span>
+      </span>
+      <span class="chev" aria-hidden="true">›</span>
+    </button>
+
     <div class="rows" id="home-rows">
       <button class="row" id="row-protection" type="button">
         <span class="row-main"><span class="row-label">Protection</span></span>
@@ -84,6 +93,13 @@
       <button class="row" id="row-networks" type="button">
         <span class="row-main"><span class="row-label">Wi-Fi networks</span></span>
         <span class="row-value" id="row-net-value">None</span><span class="chev" aria-hidden="true">›</span>
+      </button>
+      <button class="row library-row" id="row-library" type="button" data-tone="none">
+        <span class="row-main">
+          <span class="row-label">Library</span>
+          <span class="row-sub2" id="library-row-sub">Add a USB stick to keep photos, music &amp; files</span>
+        </span>
+        <span class="row-value" id="library-row-value">Set up</span><span class="chev" aria-hidden="true">›</span>
       </button>
       <button class="row" id="row-install" type="button" hidden>
         <span class="row-main">
@@ -225,6 +241,36 @@
     </p>
   </section>
 
+  <!-- ============ LIBRARY (mini-NAS: photos, music, videos, files) ============ -->
+  <section class="screen" id="screen-library" hidden aria-labelledby="library-title">
+    <div class="library-head">
+      <button class="back" type="button" data-go="#home"><span aria-hidden="true">‹</span> Home</button>
+      <button class="btn btn-ghost lib-settings-btn" id="library-settings-btn" type="button" aria-label="Library settings">Settings</button>
+    </div>
+    <h1 class="screen-title" id="library-title">Library</h1>
+    <div class="library-card" id="library-card">
+      <div class="library-card-top">
+        <span class="library-card-name" id="library-card-name">Travel Cat</span>
+        <span class="library-card-free" id="library-card-free">Not set up yet</span>
+      </div>
+      <div class="lib-bar" id="library-bar" role="progressbar" aria-label="Library storage used" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span id="library-bar-fill"></span></div>
+      <p class="lib-missing" id="library-missing" hidden>USB stick missing</p>
+    </div>
+    <p class="inline-note warn" id="library-ram-warn" role="status" hidden>Tailscale and Library both use memory — Travel Cat may be slow while both are on.</p>
+    <p class="inline-note warn" id="library-missing-note" role="status" hidden>Library paused — USB stick was removed. Plug it back in — it resumes on its own.</p>
+    <div class="seg-tabs" id="library-tabs" role="tablist" aria-label="Library sections">
+      <button class="seg-tab" id="lib-tab-photos" type="button" role="tab" aria-selected="true" aria-controls="lib-panel-photos" data-lib-tab="photos">Photos</button>
+      <button class="seg-tab" id="lib-tab-music" type="button" role="tab" aria-selected="false" aria-controls="lib-panel-music" data-lib-tab="music">Music</button>
+      <button class="seg-tab" id="lib-tab-videos" type="button" role="tab" aria-selected="false" aria-controls="lib-panel-videos" data-lib-tab="videos">Videos</button>
+      <button class="seg-tab" id="lib-tab-files" type="button" role="tab" aria-selected="false" aria-controls="lib-panel-files" data-lib-tab="files">Files</button>
+    </div>
+    <div class="lib-panel" id="lib-panel-photos" role="tabpanel" aria-labelledby="lib-tab-photos"></div>
+    <div class="lib-panel" id="lib-panel-music" role="tabpanel" aria-labelledby="lib-tab-music" hidden></div>
+    <div class="lib-panel" id="lib-panel-videos" role="tabpanel" aria-labelledby="lib-tab-videos" hidden></div>
+    <div class="lib-panel" id="lib-panel-files" role="tabpanel" aria-labelledby="lib-tab-files" hidden></div>
+    <input type="file" id="lib-file-input" class="file-input" multiple aria-label="Choose files to upload">
+  </section>
+
   <!-- ============ SETTINGS ============ -->
   <section class="screen" id="screen-settings" hidden aria-labelledby="settings-title">
     <button class="back" type="button" data-go="#home"><span aria-hidden="true">‹</span> Home</button>
@@ -310,6 +356,19 @@
     <button class="btn" id="btn-replay" type="button">Show me around again</button>
   </section>
 </main>
+
+<!-- ============ persistent Library mini-player ============ -->
+<div class="mini-player" id="mini-player" hidden>
+  <button class="mp-open" id="mp-open" type="button" aria-label="Now playing">♪</button>
+  <div class="mp-meta">
+    <span class="mp-title" id="mp-title"></span>
+    <span class="mp-sub" id="mp-sub"></span>
+  </div>
+  <button class="mp-btn" id="mp-prev" type="button" aria-label="Previous track">⏮</button>
+  <button class="mp-btn" id="mp-play" type="button" aria-label="Play">▶</button>
+  <button class="mp-btn" id="mp-next" type="button" aria-label="Next track">⏭</button>
+  <audio id="lib-audio" preload="metadata"></audio>
+</div>
 
 <!-- ============ WALKTHROUGH overlay ============ -->
 <div class="walkthrough" id="walkthrough" hidden role="dialog" aria-modal="true" aria-labelledby="wt-title-0">

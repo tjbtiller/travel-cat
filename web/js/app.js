@@ -15,6 +15,7 @@ const WT_PENDING_MS = 90000; // how long a just-finished walkthrough is protecte
 const WIFI_PW_PENDING_MS = 10 * 60 * 1000; // the phone may take minutes to rejoin after the AP drops
 const WIFI_REJOIN_MS = 2 * 60 * 1000;
 const REAL_HOST = location.hostname === 'travel.cat';
+const MEDIA_BASE = REAL_HOST ? 'http://travel.cat:8081' : '';
 
 const DNS_PROFILES = [
   { id: 'adguard',    label: 'AdGuard',      blurb: 'Blocks ads & trackers',     recommended: true },
@@ -39,6 +40,18 @@ const VPN_COUNTRIES = [
 const COUNTRY_NAMES = { us: 'United States', ca: 'Canada', gb: 'United Kingdom', de: 'Germany',
   nl: 'Netherlands', se: 'Sweden', fr: 'France', jp: 'Japan', au: 'Australia' };
 
+function freshLibrary() {
+  return {
+    mode: 'none', configured: false, mounted: false, device: null, model: null, size: 0,
+    total: 0, used: 0, free: 0, files: 0, photos: 0, songs: 0, videos: 0, other: 0,
+    truncated: false, password_set: false, dlna: true, share: 'TravelCat',
+    dlna_name: 'Travel Cat Library', scan: { state: 'idle', last: 0 },
+    services: { smb: false, dlna: false, webdav: false, smb_addr: 'travel.cat',
+      webdav_addr: 'http://travel.cat:8081/dav' },
+    busy: null, error: null, upload_error: null,
+  };
+}
+
 function freshStorage() {
   return {
     present: false, device: null, model: null, size: 0,
@@ -49,6 +62,7 @@ function freshStorage() {
         auth_url: null, error: null, qr: null },
       adguardhome: { installed: false, running: false },
     },
+    library: freshLibrary(),
   };
 }
 
@@ -97,6 +111,15 @@ const U = {
   sheetSeq: 0,
   storageEnableAt: 0, storageAdmin: { phase: null, error: '' }, storageSheetSig: '',
   tailscalePendingAt: 0,
+  lib: {
+    tab: 'photos', folder: '', sort: 'name', musicQuery: '',
+    index: { entries: [], counts: {}, playlists: {} }, indexLoaded: false, indexDirty: true,
+    indexAt: 0, indexLoading: false, indexSig: '', sharedFocus: false,
+    enableAt: 0, admin: { phase: null, error: '' }, sheetSig: '', settingsSig: '',
+    newPassword: null, uploads: [], uploadDir: 'Files', uploadSeq: 0,
+    photoList: null, photoIdx: 0,
+  },
+  player: { queue: [], idx: 0, playing: false, cover: null },
 };
 
 /* ---------- mock (pre-hardware demo) ---------- */
@@ -582,7 +605,7 @@ function enterDemo() {
   toast('No router here — showing demo data.', 3200);
 }
 
-async function api(op, body) {
+async function api(op, body, extraHeaders) {
   if (S.demo) {
     const data = mockApi(op, body);
     if (data && data.error) {
@@ -592,7 +615,7 @@ async function api(op, body) {
   }
   const opts = op === 'state'
     ? { method: 'GET', cache: 'no-store' }
-    : { method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) };
+    : { method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json', ...(extraHeaders || {}) }, body: JSON.stringify(body || {}) };
   let res, text;
   try {
     res = await fetch(`${API}?op=${encodeURIComponent(op)}`, opts);
@@ -633,11 +656,47 @@ function normalizeStorage(raw) {
   const qr = typeof ts.qr === 'string' && ts.qr ? ts.qr
     : (typeof ts.qr_url === 'string' && ts.qr_url ? ts.qr_url
     : (typeof ts.qr_data === 'string' && ts.qr_data ? ts.qr_data : null));
+  const libRaw = s.library && typeof s.library === 'object' ? s.library : {};
+  const libBase = freshLibrary();
+  const libModes = ['none', 'offer', 'active', 'formatting', 'missing', 'paused', 'error'];
+  const lscan = libRaw.scan && typeof libRaw.scan === 'object' ? libRaw.scan : {};
+  const lsvc = libRaw.services && typeof libRaw.services === 'object' ? libRaw.services : {};
+  const lib = {
+    mode: libModes.includes(libRaw.mode) ? libRaw.mode : libBase.mode,
+    configured: !!libRaw.configured,
+    mounted: !!libRaw.mounted,
+    device: typeof libRaw.device === 'string' && libRaw.device ? libRaw.device : null,
+    model: typeof libRaw.model === 'string' && libRaw.model ? libRaw.model : null,
+    size: Math.max(0, Number(libRaw.size) || 0),
+    total: Math.max(0, Number(libRaw.total) || 0),
+    used: Math.max(0, Number(libRaw.used) || 0),
+    free: Math.max(0, Number(libRaw.free) || 0),
+    files: Math.max(0, Number(libRaw.files) || 0),
+    photos: Math.max(0, Number(libRaw.photos) || 0),
+    songs: Math.max(0, Number(libRaw.songs) || 0),
+    videos: Math.max(0, Number(libRaw.videos) || 0),
+    other: Math.max(0, Number(libRaw.other) || 0),
+    truncated: !!libRaw.truncated,
+    password_set: !!libRaw.password_set,
+    dlna: libRaw.dlna !== false,
+    share: typeof libRaw.share === 'string' && libRaw.share ? libRaw.share : 'TravelCat',
+    dlna_name: typeof libRaw.dlna_name === 'string' && libRaw.dlna_name ? libRaw.dlna_name : 'Travel Cat Library',
+    scan: { state: lscan.state === 'scanning' ? 'scanning' : 'idle', last: Math.max(0, Number(lscan.last) || 0) },
+    services: {
+      smb: !!lsvc.smb, dlna: !!lsvc.dlna, webdav: !!lsvc.webdav,
+      smb_addr: typeof lsvc.smb_addr === 'string' ? lsvc.smb_addr : 'travel.cat',
+      webdav_addr: typeof lsvc.webdav_addr === 'string' ? lsvc.webdav_addr : 'http://travel.cat:8081/dav',
+    },
+    busy: libRaw.busy === 'format' ? 'format' : null,
+    error: typeof libRaw.error === 'string' && libRaw.error ? libRaw.error : null,
+    upload_error: typeof libRaw.upload_error === 'string' && libRaw.upload_error ? libRaw.upload_error : null,
+  };
   return {
     present: !!s.present,
     device: typeof s.device === 'string' && s.device ? s.device : null,
     model: typeof s.model === 'string' && s.model ? s.model : null,
     size: Math.max(0, Number(s.size) || 0),
+    library: lib,
     extroot: {
       configured: !!ex.configured,
       active: !!ex.active,
@@ -695,6 +754,9 @@ function applyState(st) {
     ...vpnIn, action: { id: null, type: null, status: 'idle', profile_id: null, error: null, ...actionIn } };
   if (!Array.isArray(S.state.vpn.profiles)) S.state.vpn.profiles = [];
   S.state.storage = normalizeStorage(S.state.storage);
+  const lib = S.state.storage.library;
+  const lsig = [lib.mode, lib.files, lib.photos, lib.songs, lib.videos, lib.other, lib.truncated, lib.scan.last, lib.password_set, lib.dlna].join('|');
+  if (lsig !== U.lib.indexSig) { U.lib.indexSig = lsig; U.lib.indexDirty = true; }
   S.loaded = true;
   S.connLost = false;
 
@@ -775,7 +837,9 @@ function pollDelay() {
     || (vpn.action && vpn.action.status === 'busy')
     || vpn.busy || vpn.state === 'connecting' || (vpn.active && !vpn.connected)
     || ex.busy || U.storageEnableAt || U.tailscalePendingAt
-    || (U.sheet && U.sheet.type === 'storage' && U.storageAdmin && U.storageAdmin.phase)) ? JOIN_POLL_MS : POLL_MS;
+    || (U.sheet && U.sheet.type === 'storage' && U.storageAdmin && U.storageAdmin.phase)
+    || (S.state.storage && S.state.storage.library && (S.state.storage.library.mode === 'formatting' || S.state.storage.library.busy === 'format'))
+    || (U.sheet && U.sheet.type === 'library' && U.lib.admin && U.lib.admin.phase)) ? JOIN_POLL_MS : POLL_MS;
 }
 function schedulePoll(ms) {
   clearTimeout(pollTimer);
@@ -805,6 +869,10 @@ async function tick() {
     }
     render();
     maybeOpenWalkthrough();
+    if (U.route === 'library') {
+      const lv = libraryView(S.state);
+      if (lv.mode === 'active' && libIndexStale()) loadLibraryIndex();
+    }
   } catch (err) {
     if (err && err.offline) {
       S.connLost = true;
@@ -847,11 +915,16 @@ function render() {
   renderDns(st);
   renderSettings(st);
   renderStorage(st);
+  renderLibrary(st);
+  renderLibraryHome(st);
+  renderPlayer();
   renderInstall();
   renderUpdateBanner(st);
   renderConn();
   renderUpdateSheet();
   renderStorageSheet();
+  renderLibrarySheet();
+  renderLibrarySettingsSheet();
 }
 
 function renderStatus(st) {
@@ -3338,6 +3411,1255 @@ async function checkPortal() {
   }
 }
 
+/* ---------- Travel Cat Library (mini-NAS: photos, music, videos, files) ---------- */
+const LIB_DIRS = ['Photos', 'Music', 'Videos', 'Files', 'Backups', 'Shared'];
+const LIB_VIDEO_OK = ['mp4', 'm4v', 'mov', 'webm', 'ogv'];
+const LIB_IMAGE_OK = ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'svg', 'avif'];
+
+function libOf(st) {
+  return (st && st.storage && st.storage.library && typeof st.storage.library === 'object')
+    ? st.storage.library : freshLibrary();
+}
+function libExt(name) {
+  const m = /\.([A-Za-z0-9]+)$/.exec(String(name || ''));
+  return m ? m[1].toLowerCase() : '';
+}
+function libBase(path) {
+  const p = String(path || '');
+  const i = p.lastIndexOf('/');
+  return i < 0 ? p : p.slice(i + 1);
+}
+function libFolder(path) {
+  const p = String(path || '');
+  const i = p.lastIndexOf('/');
+  return i < 0 ? '' : p.slice(0, i);
+}
+function mediaUrl(path) {
+  const enc = String(path || '').split('/').map(encodeURIComponent).join('/');
+  return `${MEDIA_BASE}/${enc}`;
+}
+function libAuthToken() {
+  try { return localStorage.getItem('tc-library-auth') || ''; } catch (err) { return ''; }
+}
+function setLibAuth(pw) {
+  try {
+    if (pw) localStorage.setItem('tc-library-auth', btoa('family:' + pw));
+    else localStorage.removeItem('tc-library-auth');
+  } catch (err) { /* private mode */ }
+}
+function libAuthHeaders() {
+  const t = libAuthToken();
+  return t ? { Authorization: 'Basic ' + t } : {};
+}
+async function libApi(op, body) {
+  return api(op, body || {}, libAuthHeaders());
+}
+function libraryErrorText(raw) {
+  const s = String(raw || '').trim();
+  if (/too small|1 ?gib|size/i.test(s)) return 'That USB stick is too small — use a stick of at least 1 GB.';
+  if (/formatted|format|erase/i.test(s)) return 'That stick could not be formatted — try another USB stick.';
+  if (/in use|mounted|unmount/i.test(s)) return 'That USB stick is in use — unmount it first.';
+  if (/could not be mounted/i.test(s)) return 'That stick could not be mounted — try another USB stick.';
+  if (/not connected|unplug|removed/i.test(s)) return 'That USB stick was unplugged — plug it in and try again.';
+  if (/full|space|reserve/i.test(s)) return 'Storage full — delete something to make room.';
+  if (/changed/i.test(s)) return 'That USB stick changed — check it and try again.';
+  if (s && /[a-z]/i.test(s)) return /[.!?]$/.test(s) ? s : `${s}.`;
+  return 'Something went wrong with the Library — try again or use another stick.';
+}
+function libraryView(st) {
+  const lib = libOf(st);
+  const stor = (st && st.storage && typeof st.storage === 'object') ? st.storage : {};
+  const pending = !!(U.lib.enableAt && Date.now() - U.lib.enableAt < 20000);
+  let mode = lib.mode;
+  if (pending && (mode === 'offer' || mode === 'paused' || mode === 'error')) mode = 'formatting';
+  if (mode === 'active' || mode === 'error') U.lib.enableAt = 0;
+  const device = lib.device || stor.device || null;
+  const model = lib.model || stor.model || null;
+  const size = Number(lib.size) || Number(stor.size) || 0;
+  return { ...lib, device, model, size, mode };
+}
+function libMascot(id, cls) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('class', cls || 'mascot');
+  svg.setAttribute('viewBox', '0 0 96 96');
+  svg.setAttribute('aria-hidden', 'true');
+  const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+  use.setAttribute('href', '#' + (id || 'cat-offline'));
+  svg.append(use);
+  return svg;
+}
+function libEmpty(msg, actionLabel, actionFn) {
+  const kids = [libMascot('cat-offline', 'mascot'), el('p', {}, msg)];
+  if (actionLabel && actionFn) {
+    const b = el('button', { type: 'button', class: 'btn btn-primary' }, actionLabel);
+    b.addEventListener('click', actionFn);
+    kids.push(b);
+  }
+  return el('div', { class: 'lib-empty' }, ...kids);
+}
+function libEntries() {
+  const idx = U.lib.index || {};
+  const raw = Array.isArray(idx.entries) ? idx.entries : [];
+  return raw.filter((e) => e && typeof e.p === 'string' && e.p && !/(^|\/)\./.test(e.p));
+}
+function libIndexStale() {
+  return !U.lib.indexLoaded || U.lib.indexDirty || !U.lib.indexAt || (Date.now() - U.lib.indexAt > 6000);
+}
+async function loadLibraryIndex(force) {
+  if (U.lib.indexLoading) return;
+  if (!force && !U.lib.indexDirty && U.lib.indexLoaded && (Date.now() - U.lib.indexAt < 6000)) return;
+  if (S.demo) return;
+  U.lib.indexLoading = true;
+  try {
+    const res = await fetch(`${API}?op=library.index`, { method: 'GET', cache: 'no-store' });
+    if (!res.ok) return;
+    const j = await res.json();
+    if (j && Array.isArray(j.entries)) {
+      U.lib.index = {
+        entries: j.entries,
+        counts: j.counts && typeof j.counts === 'object' ? j.counts : {},
+        playlists: j.playlists && typeof j.playlists === 'object' ? j.playlists : {},
+        truncated: !!j.truncated,
+      };
+      U.lib.indexLoaded = true;
+      U.lib.indexDirty = false;
+      U.lib.indexAt = Date.now();
+      if (U.route === 'library') renderLibrary(S.state);
+    }
+  } catch (err) { /* offline: keep the last index */ } finally {
+    U.lib.indexLoading = false;
+  }
+}
+
+function renderLibraryHome(st) {
+  const v = libraryView(st);
+  const row = $('#row-library');
+  if (row) {
+    const tone = v.mode === 'active' ? 'on'
+      : (v.mode === 'missing' || v.mode === 'paused' || v.mode === 'formatting') ? 'warn'
+      : v.mode === 'error' ? 'error' : 'none';
+    if (row.dataset.tone !== tone) row.dataset.tone = tone;
+  }
+  let sub = 'Add a USB stick to keep photos, music & files';
+  let value = 'Set up';
+  if (v.mode === 'offer') {
+    sub = `${v.model || 'USB stick'} · ${formatBytes(v.size)} — tap to set up`;
+    value = 'Set up';
+  } else if (v.mode === 'formatting') {
+    sub = 'Setting up your Library…'; value = 'Setting up';
+  } else if (v.mode === 'active') {
+    sub = v.total > 0 ? `${formatBytes(v.free)} free of ${formatBytes(v.total)}` : 'Ready';
+    value = 'Open';
+  } else if (v.mode === 'missing') {
+    sub = 'USB stick removed — plug it back in'; value = 'Paused';
+  } else if (v.mode === 'paused') {
+    sub = 'Library is paused — tap to set up again'; value = 'Paused';
+  } else if (v.mode === 'error') {
+    sub = libraryErrorText(v.error); value = 'Fix';
+  }
+  setText($('#library-row-sub'), sub);
+  setText($('#library-row-value'), value);
+
+  const banner = $('#library-banner');
+  if (!banner) return;
+  let show = false, bTitle = '', bSub = '';
+  if (v.mode === 'missing') {
+    show = true; bTitle = 'Library paused — USB stick was removed'; bSub = 'Plug it back in — it resumes on its own';
+  } else if (v.mode === 'paused') {
+    show = true; bTitle = 'Library is paused'; bSub = 'Tap to set it up again';
+  } else if (v.mode === 'formatting') {
+    show = true; bTitle = 'Setting up your Library…'; bSub = 'Keep the stick plugged in — tap to watch';
+  } else if (v.mode === 'error') {
+    show = true; bTitle = 'Library needs attention'; bSub = libraryErrorText(v.error);
+  }
+  setHidden(banner, !show);
+  if (show) {
+    setText($('#library-banner-title'), bTitle);
+    setText($('#library-banner-sub'), bSub);
+  }
+}
+
+function renderLibrary(st) {
+  const v = libraryView(st);
+  const cat = st.cat || st.display_name || 'Travel Cat';
+  setText($('#library-card-name'), cat);
+  let freeTxt = 'Not set up yet';
+  if (v.mode === 'active') freeTxt = v.total > 0 ? `${formatBytes(v.free)} free of ${formatBytes(v.total)}` : 'Ready';
+  else if (v.mode === 'formatting') freeTxt = 'Setting up…';
+  else if (v.mode === 'missing' || v.mode === 'paused') freeTxt = 'USB stick missing';
+  setText($('#library-card-free'), freeTxt);
+  const pct = v.total > 0 ? Math.max(0, Math.min(100, Math.round((v.used / v.total) * 100))) : 0;
+  const bar = $('#library-bar');
+  if (bar) bar.setAttribute('aria-valuenow', String(pct));
+  const fill = $('#library-bar-fill');
+  if (fill) fill.style.width = pct + '%';
+  setHidden($('#library-missing'), v.mode !== 'missing');
+  const note = $('#library-missing-note');
+  if (note) {
+    const showNote = v.mode === 'missing' || v.mode === 'paused';
+    setHidden(note, !showNote);
+    if (v.mode === 'missing') setText(note, 'Library paused — USB stick was removed. Plug it back in — it resumes on its own.');
+    else if (v.mode === 'paused') setText(note, 'Library is paused. Set it up again to use it — nothing on the stick is erased until you confirm.');
+  }
+  setHidden($('#library-ram-warn'), !(v.mode === 'active' && tailscaleActive(st)));
+
+  const tabs = ['photos', 'music', 'videos', 'files'];
+  if (!tabs.includes(U.lib.tab)) U.lib.tab = 'photos';
+  for (const t of tabs) {
+    const btn = $('#lib-tab-' + t);
+    const panel = $('#lib-panel-' + t);
+    if (btn) btn.setAttribute('aria-selected', t === U.lib.tab ? 'true' : 'false');
+    if (panel) setHidden(panel, t !== U.lib.tab);
+  }
+  const panel = $('#lib-panel-' + U.lib.tab);
+  if (!panel) return;
+  if (v.mode !== 'active') {
+    const action = () => openLibrarySetupSheet();
+    let msg = 'Add a USB stick to keep photos, music and files on Travel Cat.';
+    let label = 'Set up Library';
+    if (v.mode === 'missing') { msg = 'Library paused — USB stick was removed. Plug it back in.'; label = 'Plug it back in'; }
+    else if (v.mode === 'paused') { msg = 'Library is paused. Set it up again — nothing is erased until you confirm.'; label = 'Set up Library'; }
+    else if (v.mode === 'formatting') { msg = 'Setting up your Library — keep the stick plugged in.'; label = 'Watch progress'; }
+    else if (v.mode === 'error') { msg = libraryErrorText(v.error); label = 'Try again'; }
+    else if (v.mode === 'offer') { msg = `${v.model || 'USB stick'} · ${formatBytes(v.size)} is ready to set up.`; label = 'Set up Library'; }
+    panel.replaceChildren(libEmpty(msg, label, action));
+    return;
+  }
+  let content;
+  if (U.lib.tab === 'photos') content = renderPhotosPanel(v);
+  else if (U.lib.tab === 'music') content = renderMusicPanel(v);
+  else if (U.lib.tab === 'videos') content = renderVideosPanel(v);
+  else content = renderFilesPanel(v);
+  panel.replaceChildren(...content);
+}
+
+function libUploadsNode() {
+  if (!U.lib.uploads.length) return null;
+  const wrap = el('div', { class: 'lib-uploads', id: 'lib-uploads' });
+  for (const up of U.lib.uploads) {
+    const row = el('div', { class: 'lib-upload-row' });
+    row.append(el('span', { class: 'up-name' }, up.name));
+    let st = up.status === 'uploading' ? `${up.pct}%` : up.status === 'done' ? 'Done' : up.status === 'cancelled' ? 'Cancelled' : up.status === 'pending' ? 'Waiting' : 'Failed';
+    row.append(el('span', { class: 'up-pct' }, st));
+    if (up.status === 'uploading') {
+      const b = el('button', { type: 'button', 'aria-label': `Cancel upload ${up.name}` }, '✕');
+      b.addEventListener('click', () => { try { up.xhr && up.xhr.abort(); } catch (err) { /* already done */ } });
+      row.append(b);
+    } else if (up.status === 'error' && up.error) {
+      row.append(el('span', { class: 'up-pct' }, up.error));
+    }
+    wrap.append(row);
+  }
+  return wrap;
+}
+
+function libUploadButton(label, dir) {
+  const b = el('button', { type: 'button', class: 'btn lib-upload-btn', 'data-upload-dir': dir }, label);
+  b.addEventListener('click', () => pickLibraryFiles(dir, label.includes('photo') ? 'image/*,video/*' : ''));
+  return b;
+}
+function pickLibraryFiles(dir, accept) {
+  U.lib.uploadDir = dir || 'Files';
+  const input = $('#lib-file-input');
+  if (!input) return;
+  input.setAttribute('accept', accept || '');
+  input.value = '';
+  input.click();
+}
+
+function renderPhotoGrid(entries, list) {
+  const grid = el('div', { class: 'photo-grid' });
+  entries.forEach((e) => {
+    const idx = list.indexOf(e);
+    const btn = el('button', { type: 'button', class: 'photo-cell', 'aria-label': `Open photo ${libBase(e.p)}` });
+    const ext = libExt(e.p);
+    if (LIB_IMAGE_OK.includes(ext) || ext === 'heic' || ext === 'heif') {
+      btn.append(el('img', { src: mediaUrl(e.p), alt: libBase(e.p), loading: 'lazy' }));
+    } else {
+      btn.append(el('span', { class: 'photo-fallback', 'aria-hidden': 'true' }, '🖼'));
+    }
+    btn.addEventListener('click', () => openPhotoViewer(list, idx));
+    grid.append(btn);
+  });
+  return grid;
+}
+
+function renderPhotosPanel(v) {
+  const nodes = [];
+  const up = libUploadsNode(); if (up) nodes.push(up);
+  const photos = libEntries().filter((e) => e.kind === 'image').sort((a, b) => a.p.localeCompare(b.p));
+  const bar = el('div', { class: 'lib-toolbar' }, libUploadButton('Upload photos', 'Photos'));
+  nodes.push(bar);
+  if (!photos.length) {
+    nodes.push(libEmpty('No photos yet. Upload some from this phone.', 'Upload photos', () => pickLibraryFiles('Photos', 'image/*,video/*')));
+    return nodes;
+  }
+  const groups = new Map();
+  for (const e of photos) {
+    const f = libFolder(e.p);
+    if (!groups.has(f)) groups.set(f, []);
+    groups.get(f).push(e);
+  }
+  for (const [folder, list] of groups) {
+    if (folder) nodes.push(el('h2', { class: 'lib-section-title' }, folder));
+    nodes.push(renderPhotoGrid(list, photos));
+  }
+  return nodes;
+}
+
+function albumCoverFor(folder, images) {
+  const inFolder = images.filter((e) => libFolder(e.p) === folder);
+  const pref = ['cover', 'folder', 'album'];
+  for (const p of pref) {
+    const hit = inFolder.find((e) => libBase(e.p).toLowerCase().replace(/\.[a-z0-9]+$/, '') === p);
+    if (hit) return hit;
+  }
+  return inFolder[0] || null;
+}
+
+function renderMusicPanel(v) {
+  const nodes = [];
+  const up = libUploadsNode(); if (up) nodes.push(up);
+  const allEntries = libEntries();
+  const allAudio = allEntries.filter((e) => e.kind === 'audio').sort((a, b) => a.p.localeCompare(b.p));
+  const images = allEntries.filter((e) => e.kind === 'image');
+  const q = String(U.lib.musicQuery || '').trim().toLowerCase();
+  const audio = q ? allAudio.filter((e) => e.p.toLowerCase().includes(q)) : allAudio;
+  const toolbar = el('div', { class: 'lib-toolbar' });
+  const search = el('input', {
+    type: 'search', class: 'input', id: 'lib-music-search', 'aria-label': 'Search music',
+    placeholder: 'Search songs or folders', value: U.lib.musicQuery || '',
+  });
+  search.addEventListener('input', () => {
+    U.lib.musicQuery = search.value;
+    renderLibrary(S.state);
+    const s2 = $('#lib-music-search');
+    if (s2) { s2.focus(); try { s2.setSelectionRange(s2.value.length, s2.value.length); } catch (err) { /* search input */ } }
+  });
+  toolbar.append(search, libUploadButton('Upload music', 'Music'));
+  nodes.push(toolbar);
+  if (!allAudio.length) {
+    nodes.push(libEmpty('No music yet. Copy songs into Music or upload them here.', 'Upload music', () => pickLibraryFiles('Music', 'audio/*')));
+    return nodes;
+  }
+  const albums = new Map();
+  for (const e of audio) {
+    const f = libFolder(e.p);
+    if (!albums.has(f)) albums.set(f, []);
+    albums.get(f).push(e);
+  }
+  nodes.push(el('h2', { class: 'lib-section-title' }, 'Albums'));
+  const shelf = el('div', { class: 'album-shelf' });
+  for (const [folder, tracks] of albums) {
+    const cover = albumCoverFor(folder, images);
+    const card = el('button', { type: 'button', class: 'album-card', 'aria-label': `Play album ${folder ? libBase(folder) : 'Music'}` });
+    const art = el('span', { class: 'album-art', 'aria-hidden': 'true' });
+    if (cover) art.append(el('img', { src: mediaUrl(cover.p), alt: '' }));
+    else art.append(el('span', {}, '🐾'));
+    card.append(art, el('span', { class: 'album-name' }, folder ? libBase(folder) : 'Music'), el('span', { class: 'album-sub' }, `${tracks.length} song${tracks.length === 1 ? '' : 's'}`));
+    card.addEventListener('click', () => playQueue(tracks, 0));
+    shelf.append(card);
+  }
+  nodes.push(shelf);
+  nodes.push(el('h2', { class: 'lib-section-title' }, 'All songs'));
+  const list = el('div', { class: 'track-list' });
+  audio.forEach((e) => {
+    const row = el('div', { class: 'track-row' });
+    const play = el('button', { type: 'button', class: 'track-main' });
+    play.append(el('span', { class: 'name' }, libBase(e.p)), el('span', { class: 'meta' }, libFolder(e.p) || 'Music'));
+    play.addEventListener('click', () => playQueue(audio, audio.indexOf(e)));
+    row.append(play);
+    list.append(row);
+  });
+  nodes.push(list);
+  const playlists = Object.entries(U.lib.index.playlists || {});
+  if (playlists.length) {
+    nodes.push(el('h2', { class: 'lib-section-title' }, 'Playlists'));
+    const plList = el('div', { class: 'track-list' });
+    for (const [name, paths] of playlists) {
+      if (!Array.isArray(paths)) continue;
+      const row = el('div', { class: 'track-row' });
+      const play = el('button', { type: 'button', class: 'track-main playlist-play' });
+      play.append(el('span', { class: 'name' }, name), el('span', { class: 'meta' }, `${paths.length} song${paths.length === 1 ? '' : 's'}`));
+      play.addEventListener('click', () => {
+        const map = new Map(allAudio.map((e) => [e.p, e]));
+        const tracks = paths.map((x) => map.get(x)).filter(Boolean);
+        if (tracks.length) playQueue(tracks, 0); else toast('Those songs are no longer on the Library.', 2600);
+      });
+      const del = el('button', { type: 'button', class: 'track-menu', 'aria-label': `Delete playlist ${name}` }, '✕');
+      del.addEventListener('click', async () => {
+        try { await libApi('library.playlist.delete', { name }); U.lib.indexDirty = true; loadLibraryIndex(true); toast('Playlist deleted.', 1800); }
+        catch (err) { toast('Couldn’t delete that playlist.', 2600); }
+      });
+      row.append(play, del);
+      plList.append(row);
+    }
+    nodes.push(plList);
+  }
+  return nodes;
+}
+
+function renderVideosPanel(v) {
+  const nodes = [];
+  const up = libUploadsNode(); if (up) nodes.push(up);
+  nodes.push(el('div', { class: 'lib-toolbar' }, libUploadButton('Upload videos', 'Videos')));
+  const vids = libEntries().filter((e) => e.kind === 'video').sort((a, b) => a.p.localeCompare(b.p));
+  if (!vids.length) {
+    nodes.push(libEmpty('No videos yet. Upload or copy videos into Videos.', 'Upload videos', () => pickLibraryFiles('Videos', 'video/*')));
+    return nodes;
+  }
+  const grid = el('div', { class: 'video-grid' });
+  for (const e of vids) {
+    const card = el('button', { type: 'button', class: 'video-card', 'aria-label': `Open video ${libBase(e.p)}` },
+      el('span', { class: 'name' }, libBase(e.p)),
+      el('span', { class: 'meta' }, `${formatBytes(e.size)}${e.mtime ? ' · ' + formatWhen(e.mtime) : ''}`));
+    card.addEventListener('click', () => openVideoSheet(e));
+    grid.append(card);
+  }
+  nodes.push(grid);
+  return nodes;
+}
+
+function libFolderChildren(folder) {
+  const entries = libEntries();
+  const prefix = folder ? folder + '/' : '';
+  const folders = new Set();
+  const files = [];
+  for (const e of entries) {
+    if (prefix && !e.p.startsWith(prefix)) continue;
+    const rest = e.p.slice(prefix.length);
+    if (!rest) continue;
+    const slash = rest.indexOf('/');
+    if (slash >= 0) folders.add(rest.slice(0, slash));
+    else if (folder) files.push(e);
+  }
+  if (!folder) for (const d of LIB_DIRS) folders.add(d);
+  const sortFn = U.lib.sort === 'date'
+    ? (a, b) => (Number(b.mtime) || 0) - (Number(a.mtime) || 0) || String(a.p).localeCompare(String(b.p))
+    : (a, b) => String(a.p).localeCompare(String(b.p));
+  files.sort(sortFn);
+  return { folders: Array.from(folders).sort(), files };
+}
+
+function renderFilesPanel(v) {
+  const nodes = [];
+  const up = libUploadsNode(); if (up) nodes.push(up);
+  const folder = U.lib.folder || '';
+  if (!folder) {
+    const tile = el('div', { class: 'shared-tile', id: 'library-shared-tile' });
+    tile.append(el('img', { src: 'icons/qr-shared.svg', alt: 'QR code to send files to Travel Cat', id: 'library-shared-qr', width: '112', height: '112' }));
+    const txt = el('div', { class: 'shared-text' });
+    txt.append(el('div', { class: 'shared-title' }, 'Send me files'),
+      el('div', { class: 'shared-link' }, 'travel.cat/#library/shared'));
+    const shBtn = el('button', { type: 'button', class: 'btn btn-primary', id: 'library-shared-upload' }, 'Send photos from this phone');
+    shBtn.addEventListener('click', () => pickLibraryFiles('Shared', 'image/*,video/*'));
+    txt.append(shBtn);
+    tile.append(txt);
+    nodes.push(tile);
+  }
+  const bc = el('div', { class: 'breadcrumb' });
+  const rootBtn = el('button', { type: 'button' }, 'Library');
+  rootBtn.addEventListener('click', () => { U.lib.folder = ''; renderLibrary(S.state); });
+  bc.append(rootBtn);
+  if (folder) {
+    const parts = folder.split('/');
+    let acc = '';
+    parts.forEach((p) => {
+      acc = acc ? `${acc}/${p}` : p;
+      bc.append(el('span', { class: 'sep', 'aria-hidden': 'true' }, '›'));
+      const b = el('button', { type: 'button' }, p);
+      b.addEventListener('click', () => { U.lib.folder = acc; renderLibrary(S.state); });
+      bc.append(b);
+    });
+  }
+  nodes.push(bc);
+  const toolbar = el('div', { class: 'lib-toolbar' });
+  const addBtn = el('button', { type: 'button', class: 'btn btn-primary', id: 'lib-add-btn' }, '+ Add');
+  addBtn.addEventListener('click', openLibraryAddSheet);
+  const sortBtn = el('button', { type: 'button', class: 'btn', id: 'lib-sort-btn' }, `Sort: ${U.lib.sort === 'date' ? 'Newest' : 'Name'}`);
+  sortBtn.addEventListener('click', () => { U.lib.sort = U.lib.sort === 'date' ? 'name' : 'date'; renderLibrary(S.state); });
+  toolbar.append(addBtn, sortBtn);
+  nodes.push(toolbar);
+  const { folders, files } = libFolderChildren(folder);
+  if (folders.length) {
+    const fg = el('div', { class: 'folder-grid' });
+    for (const f of folders) {
+      const rel = folder ? `${folder}/${f}` : f;
+      const b = el('button', { type: 'button', class: 'folder-card', 'aria-label': `Open folder ${f}` },
+        el('span', { class: 'folder-icon', 'aria-hidden': 'true' }, '📁'), el('span', { class: 'folder-name' }, f));
+      b.addEventListener('click', () => { U.lib.folder = rel; renderLibrary(S.state); });
+      fg.append(b);
+    }
+    nodes.push(fg);
+  }
+  const list = el('div', { class: 'file-list' });
+  for (const e of files) {
+    const row = el('div', { class: 'file-row' });
+    const main = el('button', { type: 'button', class: 'file-main' });
+    main.append(el('span', { class: 'name' }, libBase(e.p)),
+      el('span', { class: 'meta' }, `${formatBytes(e.size)}${e.mtime ? ' · ' + formatWhen(e.mtime) : ''}`));
+    main.addEventListener('click', () => openFilePreview(e));
+    const menu = el('button', { type: 'button', class: 'file-menu', 'aria-label': `Actions for ${libBase(e.p)}` }, '⋯');
+    menu.addEventListener('click', () => openLibraryFileActionSheet(e, false));
+    row.append(main, menu);
+    list.append(row);
+  }
+  if (folder && !files.length && !folders.length) {
+    nodes.push(libEmpty('This folder is empty.', 'Upload files', () => pickLibraryFiles(folder, '')));
+  } else if (files.length) {
+    nodes.push(list);
+  }
+  return nodes;
+}
+
+function playQueue(queue, idx) {
+  const q = (queue || []).filter(Boolean);
+  if (!q.length) return;
+  U.player.queue = q;
+  U.player.idx = Math.max(0, Math.min(Number(idx) || 0, q.length - 1));
+  const t = U.player.queue[U.player.idx];
+  const a = ensureAudio();
+  if (a) {
+    a.src = mediaUrl(t.p);
+    try { const pr = a.play(); if (pr && pr.catch) pr.catch(() => {}); } catch (err) { /* headless */ }
+  }
+  U.player.playing = true;
+  updateMediaSession();
+  renderPlayer();
+}
+function currentTrack() { return U.player.queue[U.player.idx] || null; }
+function ensureAudio() {
+  const a = $('#lib-audio');
+  if (!a || a.dataset.bound === '1') return a;
+  a.dataset.bound = '1';
+  a.addEventListener('play', () => { U.player.playing = true; renderPlayer(); updateMediaSession(); });
+  a.addEventListener('pause', () => { U.player.playing = false; renderPlayer(); updateMediaSession(); });
+  a.addEventListener('ended', () => nextTrack());
+  a.addEventListener('loadedmetadata', () => updateMediaSession());
+  return a;
+}
+function togglePlay() {
+  const a = ensureAudio();
+  if (!a || !currentTrack()) return;
+  if (a.paused) {
+    try { const pr = a.play(); if (pr && pr.catch) pr.catch(() => {}); } catch (err) { /* headless */ }
+    U.player.playing = true;
+  } else {
+    a.pause();
+    U.player.playing = false;
+  }
+  renderPlayer(); updateMediaSession();
+}
+function nextTrack() {
+  if (!U.player.queue.length) return;
+  U.player.idx = (U.player.idx + 1) % U.player.queue.length;
+  playQueue(U.player.queue, U.player.idx);
+}
+function prevTrack() {
+  if (!U.player.queue.length) return;
+  U.player.idx = (U.player.idx - 1 + U.player.queue.length) % U.player.queue.length;
+  playQueue(U.player.queue, U.player.idx);
+}
+function playerCover(entry) {
+  if (!entry) return null;
+  const folder = libFolder(entry.p);
+  const images = libEntries().filter((e) => e.kind === 'image');
+  return albumCoverFor(folder, images);
+}
+function updateMediaSession() {
+  if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+  try {
+    const t = currentTrack();
+    U.player.cover = playerCover(t);
+    if (!t) { navigator.mediaSession.playbackState = 'none'; return; }
+    const cover = U.player.cover;
+    const artwork = [];
+    if (cover) {
+      const u = new URL(mediaUrl(cover.p), location.href).href;
+      artwork.push({ src: u, sizes: '512x512', type: 'image/jpeg' });
+    }
+    if (typeof window.MediaMetadata === 'function') {
+      navigator.mediaSession.metadata = new window.MediaMetadata({
+        title: libBase(t.p).replace(/\.[A-Za-z0-9]+$/, ''),
+        artist: libFolder(t.p) && libFolder(t.p) !== 'Music' ? libBase(libFolder(t.p)) : 'Travel Cat Library',
+        album: libFolder(t.p) || 'Music',
+        artwork,
+      });
+    }
+    navigator.mediaSession.playbackState = U.player.playing ? 'playing' : 'paused';
+    const set = (k, fn) => { try { navigator.mediaSession.setActionHandler(k, fn); } catch (err) { /* unsupported action */ } };
+    set('play', () => togglePlay());
+    set('pause', () => togglePlay());
+    set('nexttrack', () => nextTrack());
+    set('previoustrack', () => prevTrack());
+    set('seekto', (d) => { const a = ensureAudio(); if (a && d && typeof d.seekTime === 'number') a.currentTime = d.seekTime; });
+  } catch (err) { /* mediaSession best effort */ }
+}
+function renderPlayer() {
+  const bar = $('#mini-player');
+  if (!bar) return;
+  const t = currentTrack();
+  if (!t) { setHidden(bar, true); document.body.classList.remove('lib-playing'); return; }
+  setHidden(bar, false);
+  document.body.classList.add('lib-playing');
+  setText($('#mp-title'), libBase(t.p).replace(/\.[A-Za-z0-9]+$/, ''));
+  setText($('#mp-sub'), libFolder(t.p) || 'Music');
+  const play = $('#mp-play');
+  if (play) {
+    play.textContent = U.player.playing ? '⏸' : '▶';
+    play.setAttribute('aria-label', U.player.playing ? 'Pause' : 'Play');
+  }
+}
+
+/* ----- library sheets ----- */
+function openLibrarySetupSheet() {
+  const v = libraryView(S.state);
+  if (v.mode === 'active') { go('#library'); return; }
+  U.lib.sheetSig = '';
+  openSheet({
+    type: 'library',
+    title: 'Library',
+    body: [el('div', { id: 'library-sheet-body', class: 'sheet-stack storage-sheet-body', 'aria-live': 'polite' })],
+    actions: [],
+  });
+  renderLibrarySheet();
+}
+function openLibrarySettingsSheet() {
+  U.lib.settingsSig = '';
+  openSheet({
+    type: 'library-settings',
+    title: 'Library settings',
+    body: [el('div', { id: 'library-settings-body', class: 'sheet-stack storage-sheet-body', 'aria-live': 'polite' })],
+    actions: [],
+  });
+  renderLibrarySettingsSheet();
+}
+function renderLibrarySheet() {
+  if (!U.sheet || U.sheet.type !== 'library') return;
+  const bodyEl = $('#library-sheet-body');
+  const actionsEl = $('#sheet-actions');
+  if (!bodyEl || !actionsEl) return;
+  const v = libraryView(S.state);
+  const adminPhase = U.lib.admin && U.lib.admin.phase;
+  const adminErr = (U.lib.admin && U.lib.admin.error) || '';
+  const sig = JSON.stringify([adminPhase, adminErr, v.mode, v.device, v.model, v.size, v.free, v.total, v.error,
+    v.busy, v.password_set, v.dlna, U.lib.newPassword, !!S.state.wifi_password_set, S.state.cat]);
+  if (U.lib.sheetSig === sig) return;
+  U.lib.sheetSig = sig;
+  const nodes = [];
+  const acts = [];
+  const p = (cls, ...kids) => el('p', { class: cls }, ...kids);
+  const act = (label, kind, id, fn, disabled) => acts.push({ label, kind, id, fn, disabled: !!disabled });
+  let title = 'Library';
+  let busyView = false;
+
+  if (adminPhase) {
+    title = 'One quick switch';
+    busyView = true;
+    if (adminPhase === 'wait') {
+      nodes.push(p('sheet-text', 'Flip the switch on the side of Travel Cat to allow setting up this USB stick for the Library. It unlocks for 60 seconds.'));
+      nodes.push(el('p', { class: 'sheet-status', id: 'library-admin-wait', role: 'status' }, 'Waiting for the side switch…'));
+      act('Cancel', 'ghost', 'library-admin-cancel', () => closeSheet());
+    } else {
+      nodes.push(storageSpinnerRow('Unlocked — setting up your Library…', 'library-admin-wait'));
+      act('Setting up…', 'primary', 'library-admin-sending', () => {}, true);
+    }
+  } else if (v.mode === 'none') {
+    title = 'Library';
+    nodes.push(p('sheet-text', 'Keep photos, music, videos and files on a USB stick plugged into Travel Cat.'));
+    nodes.push(p('sheet-text', 'The USB stick uses Travel Cat’s only USB port. Nothing happens until you plug one in and tap Erase & set up — Travel Cat never formats a stick on its own.'));
+    act('Close', 'ghost', 'library-close', () => closeSheet());
+  } else if (v.mode === 'offer' || v.mode === 'paused') {
+    title = 'Set up Travel Cat Library';
+    nodes.push(el('p', { class: 'storage-stick-line', id: 'library-stick-line' }, `${v.model || 'USB stick'} · ${formatBytes(v.size)}`));
+    nodes.push(p('inline-note warn', el('b', {}, 'Everything on this stick will be erased.'), ' This sets the stick up for Travel Cat’s Library. Any files or extras already on it (including Tailscale/Extra storage) will be removed.'));
+    nodes.push(p('sheet-text', 'Just the Library: ready in seconds — no restart. Your Wi-Fi stays the same.'));
+    nodes.push(p('sheet-text', 'Travel Cat will create Photos, Music, Videos, Files, Backups and Shared folders. Nothing happens until you tap Erase & set up.'));
+    nodes.push(p('sheet-text', 'You’ll flip the switch on the side of Travel Cat to allow formatting.'));
+    act('Erase & set up', 'danger', 'library-erase-confirm', () => beginLibraryEnableFlow());
+    act('Cancel', 'ghost', 'library-cancel', () => closeSheet());
+  } else if (v.mode === 'formatting') {
+    title = 'Setting up your Library';
+    busyView = true;
+    nodes.push(storageSpinnerRow('Setting up your Library…', 'library-busy'));
+    nodes.push(p('sheet-text', 'Erasing the stick and getting your Library ready. Keep the stick plugged in and Travel Cat powered on.'));
+    act('Close', 'ghost', 'library-close', () => closeSheet());
+  } else if (v.mode === 'missing') {
+    title = 'USB stick disconnected';
+    nodes.push(p('inline-note warn', el('b', {}, 'Library paused — USB stick was removed.'), ' Plug it back in — it resumes on its own.'));
+    nodes.push(p('sheet-text', 'Travel Cat still works normally for Wi-Fi and protection. Nothing on the stick is erased.'));
+    act('Close', 'ghost', 'library-close', () => closeSheet());
+  } else if (v.mode === 'error') {
+    title = 'Library needs attention';
+    nodes.push(el('p', { class: 'inline-note error', id: 'library-error-text', role: 'alert' }, libraryErrorText(v.error || '')));
+    nodes.push(p('sheet-text', 'Nothing happens on its own — you can try again or use another USB stick.'));
+    if (v.device) {
+      nodes.push(el('p', { class: 'storage-stick-line', id: 'library-stick-line' }, `${v.model || 'USB stick'} · ${formatBytes(v.size)}`));
+      act('Erase & try again', 'danger', 'library-retry-enable', () => beginLibraryEnableFlow());
+    }
+    act('Close', 'ghost', 'library-close', () => closeSheet());
+  } else {
+    if (U.lib.newPassword) {
+      title = 'Your Library is ready';
+      const freeTxt = v.total > 0 ? `${formatBytes(v.free)} free` : 'ready';
+      nodes.push(p('sheet-text', `Your Library is ready — ${freeTxt}.`));
+      nodes.push(p('sheet-text', 'Your family password is used for adding or deleting files from computers, apps and this page. It is shown only once:'));
+      nodes.push(el('p', { class: 'lib-password-box', id: 'library-default-password' }, U.lib.newPassword));
+      nodes.push(p('sheet-text', 'Write it down or save it somewhere safe. You can change it later in Library settings.'));
+      if (!S.state.wifi_password_set) {
+        nodes.push(p('inline-note warn', el('b', {}, 'Your Wi-Fi is open.'), ' The family password travels over plain HTTP. Set a Wi-Fi password too so only your family can join.'));
+        const wb = el('button', { type: 'button', class: 'btn btn-primary', id: 'library-wifi-prompt' }, 'Set Wi-Fi password');
+        wb.addEventListener('click', () => { U.lib.newPassword = null; openWifiPasswordSheet(); });
+        nodes.push(wb);
+      }
+      act('Open Library', 'primary', 'library-open', () => { U.lib.newPassword = null; closeSheet(); go('#library'); });
+      act('Close', 'ghost', 'library-close', () => closeSheet());
+    } else {
+      title = 'Library';
+      nodes.push(p('sheet-text', `Your Library holds photos, music, videos and files on the USB stick${v.total > 0 ? ` — ${formatBytes(v.free)} free` : ''}.`));
+      act('Open Library', 'primary', 'library-open', () => { closeSheet(); go('#library'); });
+      act('Close', 'ghost', 'library-close', () => closeSheet());
+    }
+  }
+  setText($('#sheet-title'), title);
+  bodyEl.replaceChildren(...nodes);
+  if (busyView) bodyEl.setAttribute('aria-busy', 'true'); else bodyEl.removeAttribute('aria-busy');
+  actionsEl.replaceChildren(...acts.map(storageActButton));
+  setSheetError(adminPhase ? '' : adminErr);
+}
+
+async function beginLibraryEnableFlow() {
+  if (!U.sheet || U.sheet.type !== 'library' || (U.lib.admin && U.lib.admin.phase)) return;
+  const v = libraryView(S.state);
+  if (!v.device) {
+    U.lib.admin = { phase: null, error: 'That USB stick is no longer connected. Plug it in and try again.' };
+    U.lib.sheetSig = '';
+    renderLibrarySheet();
+    return;
+  }
+  const seq = U.sheet.seq;
+  U.lib.admin = { phase: 'wait', error: '' };
+  U.lib.sheetSig = '';
+  renderLibrarySheet();
+  const token = ++U.adminToken;
+  const until = Date.now() + 60000;
+  (async () => {
+    while (token === U.adminToken && Date.now() < until) {
+      if (!U.sheet || U.sheet.type !== 'library' || U.sheet.seq !== seq) return;
+      let r = null;
+      try { r = await api('admin.request', {}); } catch (err) { await sleep(900); continue; }
+      if (token !== U.adminToken) return;
+      if (r && r.granted) {
+        if (!U.sheet || U.sheet.type !== 'library' || U.sheet.seq !== seq) return;
+        U.lib.admin = { phase: 'sending', error: '' };
+        U.lib.sheetSig = '';
+        renderLibrarySheet();
+        await postLibraryEnable(seq, v);
+        return;
+      }
+      await sleep(900);
+    }
+    if (token === U.adminToken && U.sheet && U.sheet.type === 'library' && U.sheet.seq === seq) {
+      U.lib.admin = { phase: null, error: 'The side switch didn’t unlock formatting — flip it and tap Erase & set up.' };
+      U.lib.sheetSig = '';
+      renderLibrarySheet();
+    }
+  })();
+}
+async function postLibraryEnable(seq, v) {
+  if (!U.sheet || U.sheet.type !== 'library' || U.sheet.seq !== seq) return;
+  try {
+    const r = await libApi('library.enable', { device: v.device, size: v.size, confirm: 'erase' });
+    if (r && typeof r.password === 'string' && r.password) {
+      U.lib.newPassword = r.password;
+      setLibAuth(r.password);
+    }
+  } catch (err) {
+    if (!U.sheet || U.sheet.type !== 'library' || U.sheet.seq !== seq) return;
+    const msg = err && err.code === 'admin'
+      ? 'The unlock expired — flip the side switch again and tap Erase & set up.'
+      : (err && err.data && err.data.hint ? libraryErrorText(err.data.hint) : libraryErrorText(err && err.message));
+    U.lib.admin = { phase: null, error: msg };
+    U.lib.sheetSig = '';
+    renderLibrarySheet();
+    return;
+  }
+  U.lib.admin = { phase: null, error: '' };
+  U.lib.enableAt = Date.now();
+  U.lib.sheetSig = '';
+  renderLibrarySheet();
+  tick();
+  schedulePoll(350);
+}
+
+function renderLibrarySettingsSheet() {
+  if (!U.sheet || U.sheet.type !== 'library-settings') return;
+  const bodyEl = $('#library-settings-body');
+  const actionsEl = $('#sheet-actions');
+  if (!bodyEl || !actionsEl) return;
+  const v = libraryView(S.state);
+  const sig = JSON.stringify([v.mode, v.model, v.size, v.free, v.total, v.dlna, v.password_set, v.error, !!tailscaleActive(S.state), S.state.cat]);
+  if (U.lib.settingsSig === sig) return;
+  U.lib.settingsSig = sig;
+  const nodes = [];
+  const p = (cls, ...kids) => el('p', { class: cls }, ...kids);
+  if (v.mode === 'active') nodes.push(p('sheet-status', `${v.model || 'USB stick'} · ${formatBytes(v.free)} free of ${formatBytes(v.total)}`));
+  else nodes.push(p('sheet-text', v.mode === 'missing' ? 'USB stick disconnected — plug it back in.' : `Library is ${v.mode}.`));
+  if (v.mode === 'active' && tailscaleActive(S.state)) {
+    nodes.push(p('inline-note warn', 'Tailscale and Library both use memory — Travel Cat may be slow while both are on.'));
+  }
+  const dlna = el('button', {
+    type: 'button', class: 'lib-settings-row', id: 'lib-dlna-toggle', role: 'switch',
+    'aria-checked': v.dlna ? 'true' : 'false',
+  });
+  dlna.append(el('span', { class: 'row-main' },
+    el('span', { class: 'row-label' }, 'DLNA for TVs & apps'),
+    el('span', { class: 'row-sub2' }, v.dlna ? 'On — Photos, Music and Videos are visible' : 'Off')),
+    el('span', { class: 'row-value' }, v.dlna ? 'On' : 'Off'));
+  dlna.addEventListener('click', async () => {
+    try { await libApi('library.dlna', { enabled: !v.dlna }); U.lib.settingsSig = ''; await tick(); renderLibrarySettingsSheet(); toast(!v.dlna ? 'DLNA is on.' : 'DLNA is off.', 1800); }
+    catch (err) { toast('Couldn’t change DLNA right now.', 2400); }
+  });
+  nodes.push(dlna);
+  const pwRow = el('button', { type: 'button', class: 'lib-settings-row', id: 'lib-password-row' },
+    el('span', { class: 'row-main' },
+      el('span', { class: 'row-label' }, 'Family password'),
+      el('span', { class: 'row-sub2' }, v.password_set ? 'On — needed to add or delete files' : 'Not set — anyone can add files')),
+    el('span', { class: 'chev', 'aria-hidden': 'true' }, '›'));
+  pwRow.addEventListener('click', openLibraryPasswordSheet);
+  nodes.push(pwRow);
+  const connRow = el('button', { type: 'button', class: 'lib-settings-row', id: 'lib-connect-row' },
+    el('span', { class: 'row-main' },
+      el('span', { class: 'row-label' }, 'Connect another app or TV'),
+      el('span', { class: 'row-sub2' }, 'SMB, WebDAV, DLNA and Backups help')),
+    el('span', { class: 'chev', 'aria-hidden': 'true' }, '›'));
+  connRow.addEventListener('click', openLibraryConnectSheet);
+  nodes.push(connRow);
+  const stopRow = el('button', { type: 'button', class: 'lib-settings-row', id: 'lib-stop-btn' },
+    el('span', { class: 'row-main' },
+      el('span', { class: 'row-label' }, 'Stop using this stick'),
+      el('span', { class: 'row-sub2' }, 'Nothing is erased — files stay on the stick')),
+    el('span', { class: 'chev', 'aria-hidden': 'true' }, '›'));
+  stopRow.addEventListener('click', openLibraryStopSheet);
+  nodes.push(stopRow);
+  bodyEl.replaceChildren(...nodes);
+  actionsEl.replaceChildren(storageActButton({ label: 'Close', kind: 'primary', id: 'library-settings-close', fn: closeSheet }));
+}
+
+function openLibraryConnectSheet() {
+  const cat = S.state.cat || S.state.display_name || 'Travel Cat';
+  const lib = libOf(S.state);
+  const body = [
+    el('h3', { class: 'lib-section-title' }, 'Apple Files, Mac & Windows (SMB)'),
+    el('p', { class: 'sheet-text' }, 'Connect to ', el('b', {}, 'smb://travel.cat'), ', share ', el('b', {}, lib.share || 'TravelCat'), '. Read-only without the family password; family password to add or delete. Windows can also use \\\\travel.cat.'),
+    el('h3', { class: 'lib-section-title' }, 'Apps (WebDAV)'),
+    el('p', { class: 'sheet-text' }, 'Use ', el('b', {}, lib.services.webdav_addr || 'http://travel.cat:8081/dav'), ' with the family password. There is no TLS on the local network — set a Wi-Fi password too.'),
+    el('h3', { class: 'lib-section-title' }, 'TVs & consoles (DLNA)'),
+    el('p', { class: 'sheet-text' }, `Open the TV’s media or DLNA app and choose `, el('b', {}, lib.dlna_name || `${cat} Library`), '. It shows Photos, Music and Videos only (Backups and Files stay hidden). DLNA has no password on your home Wi-Fi; you can turn it off in Library settings.'),
+    el('h3', { class: 'lib-section-title' }, 'Backups'),
+    el('p', { class: 'sheet-text' }, 'Copy photos and documents into the Backups folder over SMB, WebDAV or this page. Time Machine is not supported on Travel Cat. This is one stick, not a backup service — keep a second copy of photos that matter.'),
+    el('h3', { class: 'lib-section-title' }, 'Good to know'),
+    el('p', { class: 'sheet-text' }, 'A factory reset leaves the USB stick’s Library intact. Re-preparing a stick erases it. Files can be up to 4 GB, deleting is permanent (no trash), and new files stop when less than 256 MB is free.'),
+  ];
+  openSheet({
+    type: 'library-connect',
+    title: 'Connect another app or TV',
+    body,
+    actions: [{ label: 'Close', kind: 'primary', id: 'library-connect-close', onClick: closeSheet }],
+  });
+}
+
+function openSharedSheet() {
+  const v = libraryView(S.state);
+  if (v.mode !== 'active') { openLibrarySetupSheet(); return; }
+  const upBtn = el('button', { type: 'button', class: 'btn btn-primary', id: 'library-shared-sheet-upload' }, 'Send photos from this phone');
+  upBtn.addEventListener('click', () => pickLibraryFiles('Shared', 'image/*,video/*'));
+  const body = [
+    el('img', { src: 'icons/qr-shared.svg', alt: 'QR code to send files to Travel Cat', class: 'storage-qr', id: 'library-shared-sheet-qr', width: '148', height: '148' }),
+    el('p', { class: 'sheet-text' }, 'Scan with a phone on Travel Cat’s Wi-Fi, or share ', el('b', {}, 'travel.cat/#library/shared'), '. Files land in the Shared folder.'),
+    upBtn,
+  ];
+  openSheet({
+    type: 'library-shared',
+    title: 'Send files to Travel Cat',
+    body,
+    actions: [{ label: 'Close', kind: 'ghost', id: 'library-shared-close', onClick: closeSheet }],
+  });
+}
+
+function openLibraryStopSheet() {
+  openSheet({
+    type: 'library-stop',
+    title: 'Stop using this stick?',
+    body: [
+      el('p', { class: 'sheet-text' }, 'Travel Cat stops serving the Library and unmounts the USB stick. Nothing on the stick is erased — your photos, music and files stay.'),
+      el('p', { class: 'sheet-text' }, 'You can set the stick up again later; setting it up again erases it and asks for the side switch.'),
+    ],
+    actions: [
+      { label: 'Stop using this stick', kind: 'primary', id: 'lib-stop-confirm', onClick: stopUsingLibrary },
+      { label: 'Cancel', kind: 'ghost', id: 'lib-stop-cancel', onClick: closeSheet },
+    ],
+  });
+}
+async function stopUsingLibrary() {
+  const seq = U.sheet && U.sheet.seq;
+  const btn = $('#lib-stop-confirm');
+  if (btn) btn.disabled = true;
+  setSheetError('');
+  try { await libApi('library.disable', {}); }
+  catch (err) {
+    if (!U.sheet || U.sheet.seq !== seq) return;
+    if (btn) btn.disabled = false;
+    setSheetError('Couldn’t stop the Library — try again.');
+    return;
+  }
+  if (!U.sheet || U.sheet.seq !== seq) return;
+  closeSheet();
+  toast('Library stopped — the stick’s files are safe.', 2600);
+  await tick();
+}
+
+function openLibraryPasswordSheet() {
+  const v = libraryView(S.state);
+  const hasAuth = !!libAuthToken();
+  const form = el('form', { class: 'sheet-form', novalidate: true });
+  const lab = el('label', { class: 'field-label', for: 'lib-pw-input' }, 'New family password');
+  const inp = el('input', { class: 'input', id: 'lib-pw-input', type: 'password', autocomplete: 'new-password', maxlength: '63', placeholder: '6–63 characters', enterkeyhint: 'next' });
+  const hint = el('p', { class: 'field-hint', id: 'lib-pw-hint' }, '6–63 printable characters. Used to add or delete files from computers, apps and this page.');
+  form.append(lab, inp, hint);
+  let curInp = null;
+  if (v.password_set && !hasAuth) {
+    form.append(el('label', { class: 'field-label', for: 'lib-pw-current' }, 'Current family password'));
+    curInp = el('input', { class: 'input', id: 'lib-pw-current', type: 'password', autocomplete: 'current-password', maxlength: '63' });
+    form.append(curInp, el('p', { class: 'field-hint' }, 'Or flip the side switch to unlock changes.'));
+  }
+  const show = el('button', { type: 'button', class: 'btn btn-ghost link-btn', id: 'lib-pw-show' }, 'Show');
+  show.addEventListener('click', () => {
+    const on = inp.type === 'password';
+    inp.type = on ? 'text' : 'password';
+    if (curInp) curInp.type = on ? 'text' : 'password';
+    show.textContent = on ? 'Hide' : 'Show';
+  });
+  form.append(show);
+  const err = el('p', { class: 'inline-note error', id: 'lib-pw-error', role: 'alert', hidden: true });
+  form.append(err);
+  const submit = el('button', { type: 'submit', class: 'btn btn-primary', id: 'lib-pw-submit' }, 'Set password');
+  form.append(submit);
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const pw = inp.value;
+    const n = pw.length;
+    let bad = '';
+    if (n < 6 || n > 63 || /[^\x20-\x7e]/.test(pw)) bad = 'Use 6–63 printable characters.';
+    if (bad) { err.textContent = bad; err.hidden = false; return; }
+    err.hidden = true;
+    submit.disabled = true;
+    const body = { password: pw };
+    if (curInp && curInp.value) body.current = curInp.value;
+    try {
+      await libApi('library.password', body);
+      setLibAuth(pw);
+      closeSheet();
+      toast('Family password updated.', 2400);
+      await tick();
+    } catch (e2) {
+      submit.disabled = false;
+      err.textContent = (e2 && e2.data && e2.data.hint) ? e2.data.hint : 'Couldn’t set the family password — try again.';
+      err.hidden = false;
+    }
+  });
+  openSheet({ type: 'library-password', title: v.password_set ? 'Change family password' : 'Set family password', body: [form], actions: [{ label: 'Cancel', kind: 'ghost', id: 'lib-pw-cancel', onClick: closeSheet }] });
+}
+
+function openLibraryAddSheet() {
+  const folder = U.lib.folder || '';
+  const filesDir = folder || 'Files';
+  const photosDir = folder || 'Photos';
+  openSheet({
+    type: 'library-add',
+    title: 'Add to Library',
+    body: [el('p', { class: 'sheet-text' }, folder ? `Adding to ${folder}.` : 'Pick what to add.')],
+    actions: [
+      { label: 'Upload files', kind: 'primary', id: 'lib-add-upload-files', onClick: () => { closeSheet(); pickLibraryFiles(filesDir, ''); } },
+      { label: 'Upload photos', kind: 'primary', id: 'lib-add-upload-photos', onClick: () => { closeSheet(); pickLibraryFiles(photosDir, 'image/*,video/*'); } },
+      { label: 'New folder', kind: 'plain', id: 'lib-add-new-folder', onClick: () => { closeSheet(); openLibraryNewFolderSheet(folder || 'Files'); } },
+      { label: 'Cancel', kind: 'ghost', id: 'lib-add-cancel', onClick: closeSheet },
+    ],
+  });
+}
+function openLibraryNewFolderSheet(parent) {
+  const form = el('form', { class: 'sheet-form', novalidate: true });
+  form.append(el('label', { class: 'field-label', for: 'lib-newfolder-input' }, 'Folder name'));
+  const inp = el('input', { class: 'input', id: 'lib-newfolder-input', type: 'text', maxlength: '255', autocomplete: 'off' });
+  form.append(inp, el('p', { class: 'inline-note error', id: 'lib-newfolder-error', role: 'alert', hidden: true }));
+  const save = el('button', { type: 'submit', class: 'btn btn-primary', id: 'lib-newfolder-save' }, 'Create folder');
+  form.append(save);
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const name = inp.value.trim();
+    const errEl = $('#lib-newfolder-error');
+    if (!name || name.includes('/') || name.startsWith('.') || /[\x00-\x1f]/.test(name)) { errEl.textContent = 'That folder name isn’t valid.'; errEl.hidden = false; return; }
+    errEl.hidden = true; save.disabled = true;
+    try {
+      await libApi('library.mkdir', { dir: `${parent}/${name}` });
+      U.lib.indexDirty = true;
+      closeSheet(); toast('Folder created.', 1800); loadLibraryIndex(true);
+    } catch (e2) {
+      save.disabled = false; errEl.textContent = 'Couldn’t create that folder — try again.'; errEl.hidden = false;
+    }
+  });
+  openSheet({ type: 'library-newfolder', title: 'New folder', body: [form], actions: [{ label: 'Cancel', kind: 'ghost', id: 'lib-newfolder-cancel', onClick: closeSheet }] });
+}
+
+function openLibraryFileActionSheet(entry, isFolder) {
+  const name = libBase(entry.p);
+  const body = [];
+  const actions = [];
+  if (!isFolder) {
+    actions.push({ label: 'Preview', kind: 'primary', id: 'lib-act-preview', onClick: () => { closeSheet(); openFilePreview(entry); } });
+  }
+  actions.push({ label: 'Rename', kind: 'plain', id: 'lib-act-rename', onClick: () => { closeSheet(); openLibraryRenameSheet(entry); } });
+  actions.push({ label: 'Move', kind: 'plain', id: 'lib-act-move', onClick: () => { closeSheet(); openLibraryMoveSheet(entry); } });
+  actions.push({ label: 'Delete', kind: 'danger', id: 'lib-act-delete', onClick: () => { closeSheet(); openLibraryDeleteSheet(entry); } });
+  actions.push({ label: 'Cancel', kind: 'ghost', id: 'lib-act-cancel', onClick: closeSheet });
+  openSheet({ type: 'library-file-actions', title: name, body, actions });
+}
+function openLibraryRenameSheet(entry) {
+  const form = el('form', { class: 'sheet-form', novalidate: true });
+  form.append(el('label', { class: 'field-label', for: 'lib-rename-input' }, 'New name'));
+  const inp = el('input', { class: 'input', id: 'lib-rename-input', type: 'text', maxlength: '255', value: libBase(entry.p), autocomplete: 'off' });
+  form.append(inp, el('p', { class: 'inline-note error', id: 'lib-rename-error', role: 'alert', hidden: true }));
+  const save = el('button', { type: 'submit', class: 'btn btn-primary', id: 'lib-rename-save' }, 'Rename');
+  form.append(save);
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const name = inp.value.trim();
+    const errEl = $('#lib-rename-error');
+    if (!name || name.includes('/') || name.startsWith('.') || /[\x00-\x1f]/.test(name)) { errEl.textContent = 'That name isn’t valid.'; errEl.hidden = false; return; }
+    errEl.hidden = true; save.disabled = true;
+    try { await libApi('library.rename', { path: entry.p, name }); U.lib.indexDirty = true; closeSheet(); toast('Renamed.', 1800); loadLibraryIndex(true); }
+    catch (e2) { save.disabled = false; errEl.textContent = 'Couldn’t rename — try again.'; errEl.hidden = false; }
+  });
+  openSheet({ type: 'library-rename', title: 'Rename', body: [form], actions: [{ label: 'Cancel', kind: 'ghost', id: 'lib-rename-cancel', onClick: closeSheet }] });
+}
+function libDirsList() {
+  const set = new Set(LIB_DIRS);
+  for (const e of libEntries()) {
+    const parts = e.p.split('/');
+    let acc = '';
+    for (let i = 0; i < parts.length - 1; i++) {
+      acc = acc ? `${acc}/${parts[i]}` : parts[i];
+      set.add(acc);
+    }
+  }
+  return Array.from(set).sort();
+}
+function openLibraryMoveSheet(entry) {
+  const form = el('form', { class: 'sheet-form', novalidate: true });
+  form.append(el('label', { class: 'field-label', for: 'lib-move-dest' }, 'Move to folder'));
+  const sel = el('select', { class: 'input', id: 'lib-move-dest' });
+  for (const d of libDirsList()) sel.append(el('option', { value: d }, d));
+  form.append(sel, el('p', { class: 'inline-note error', id: 'lib-move-error', role: 'alert', hidden: true }));
+  const save = el('button', { type: 'submit', class: 'btn btn-primary', id: 'lib-move-save' }, 'Move');
+  form.append(save);
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const errEl = $('#lib-move-error');
+    save.disabled = true;
+    try { await libApi('library.move', { path: entry.p, dir: sel.value }); U.lib.indexDirty = true; closeSheet(); toast('Moved.', 1800); loadLibraryIndex(true); }
+    catch (e2) { save.disabled = false; errEl.textContent = 'Couldn’t move — try again.'; errEl.hidden = false; }
+  });
+  openSheet({ type: 'library-move', title: `Move ${libBase(entry.p)}`, body: [form], actions: [{ label: 'Cancel', kind: 'ghost', id: 'lib-move-cancel', onClick: closeSheet }] });
+}
+function openLibraryDeleteSheet(entry) {
+  openSheet({
+    type: 'library-delete',
+    title: 'Delete permanently?',
+    body: [
+      el('p', { class: 'sheet-text' }, `“${libBase(entry.p)}” will be deleted from the Library.`),
+      el('p', { class: 'inline-note warn' }, 'Deleting is permanent — there is no trash.'),
+    ],
+    actions: [
+      { label: 'Delete', kind: 'danger', id: 'lib-delete-confirm', onClick: async () => {
+        const btn = $('#lib-delete-confirm'); if (btn) btn.disabled = true;
+        try { await libApi('library.delete', { path: entry.p }); U.lib.indexDirty = true; closeSheet(); toast('Deleted.', 1800); loadLibraryIndex(true); }
+        catch (err) { if (btn) btn.disabled = false; setSheetError('Couldn’t delete — try again.'); }
+      } },
+      { label: 'Cancel', kind: 'ghost', id: 'lib-delete-cancel', onClick: closeSheet },
+    ],
+  });
+}
+
+function openPhotoViewer(list, idx) {
+  const items = (list || []).filter(Boolean);
+  if (!items.length) return;
+  const i = Math.max(0, Math.min(idx || 0, items.length - 1));
+  const e = items[i];
+  const ext = libExt(e.p);
+  const body = [];
+  body.push(el('img', { class: 'lib-preview-img', id: 'lib-photo-img', src: mediaUrl(e.p), alt: libBase(e.p) }));
+  if ((ext === 'heic' || ext === 'heif') && !isIOS()) {
+    body.push(el('p', { class: 'inline-note warn', id: 'lib-heic-note' }, 'HEIC photos open in Safari on iPhone and iPad. On this device, download it or open it in the Files app.'));
+  }
+  body.push(el('p', { class: 'sheet-text' }, `${libBase(e.p)} · ${i + 1} of ${items.length}`));
+  body.push(el('a', { class: 'lib-download-link', href: mediaUrl(e.p), download: libBase(e.p), target: '_blank', rel: 'noopener noreferrer' }, 'Download / open full size'));
+  const actions = [];
+  if (items.length > 1) actions.push({ label: 'Next', kind: 'primary', id: 'lib-photo-next', onClick: () => openPhotoViewer(items, (i + 1) % items.length) });
+  actions.push({ label: 'Close', kind: 'ghost', id: 'lib-photo-close', onClick: closeSheet });
+  openSheet({ type: 'library-photo', title: libBase(e.p), body, actions });
+}
+
+function openVideoSheet(entry) {
+  const ext = libExt(entry.p);
+  if (!LIB_VIDEO_OK.includes(ext)) {
+    const body = [
+      el('p', { class: 'sheet-text', id: 'lib-video-unsupported' }, `Travel Cat can’t play .${ext || 'this'} videos in the browser, and it doesn’t transcode.`),
+      el('p', { class: 'sheet-text' }, 'Download it and open it in VLC, or use the Files app over SMB (smb://travel.cat) or WebDAV.'),
+      el('a', { class: 'lib-download-link', href: mediaUrl(entry.p), download: libBase(entry.p), target: '_blank', rel: 'noopener noreferrer' }, 'Download video'),
+    ];
+    openSheet({ type: 'library-video', title: libBase(entry.p), body, actions: [{ label: 'Close', kind: 'ghost', id: 'lib-video-close', onClick: closeSheet }] });
+    return;
+  }
+  const body = [
+    el('video', { class: 'lib-preview-media', id: 'lib-video-player', controls: true, playsinline: true, src: mediaUrl(entry.p) }),
+    el('p', { class: 'sheet-text' }, `${formatBytes(entry.size)}${entry.mtime ? ' · ' + formatWhen(entry.mtime) : ''}`),
+    el('a', { class: 'lib-download-link', href: mediaUrl(entry.p), download: libBase(entry.p), target: '_blank', rel: 'noopener noreferrer' }, 'Download video'),
+  ];
+  openSheet({ type: 'library-video', title: libBase(entry.p), body, actions: [{ label: 'Close', kind: 'ghost', id: 'lib-video-close', onClick: closeSheet }] });
+}
+
+function openFilePreview(entry) {
+  const ext = libExt(entry.p);
+  const body = [];
+  if (entry.kind === 'image') {
+    body.push(el('img', { class: 'lib-preview-img', id: 'lib-preview-img', src: mediaUrl(entry.p), alt: libBase(entry.p) }));
+    if ((ext === 'heic' || ext === 'heif') && !isIOS()) {
+      body.push(el('p', { class: 'inline-note warn', id: 'lib-heic-note' }, 'HEIC photos open in Safari on iPhone and iPad. On this device, download it or open it in the Files app.'));
+    }
+  } else if (entry.kind === 'video') {
+    if (LIB_VIDEO_OK.includes(ext)) body.push(el('video', { class: 'lib-preview-media', id: 'lib-preview-video', controls: true, playsinline: true, src: mediaUrl(entry.p) }));
+    else body.push(el('p', { class: 'sheet-text', id: 'lib-video-unsupported' }, `Travel Cat can’t play .${ext || 'this'} videos in the browser. Download it and open it in VLC or the Files app.`));
+  } else if (entry.kind === 'audio') {
+    body.push(el('audio', { class: 'lib-preview-media', id: 'lib-preview-audio', controls: true, src: mediaUrl(entry.p) }));
+  } else if (ext === 'pdf' || ext === 'txt' || ext === 'md' || ext === 'json' || ext === 'csv') {
+    body.push(el('iframe', { class: 'lib-preview-frame', id: 'lib-preview-frame', src: mediaUrl(entry.p), title: libBase(entry.p) }));
+  } else {
+    body.push(el('p', { class: 'sheet-text' }, 'This file can be downloaded and opened in another app.'));
+  }
+  body.push(el('p', { class: 'sheet-text' }, `${formatBytes(entry.size)}${entry.mtime ? ' · ' + formatWhen(entry.mtime) : ''}`));
+  body.push(el('a', { class: 'lib-download-link', href: mediaUrl(entry.p), download: libBase(entry.p), target: '_blank', rel: 'noopener noreferrer' }, 'Download'));
+  openSheet({ type: 'library-preview', title: libBase(entry.p), body, actions: [{ label: 'Close', kind: 'ghost', id: 'lib-preview-close', onClick: closeSheet }] });
+}
+
+function openNowPlayingSheet() {
+  const t = currentTrack();
+  if (!t) return;
+  const cover = playerCover(t);
+  const body = [];
+  const art = el('div', { class: 'album-art', id: 'lib-now-cover', 'aria-hidden': 'true' });
+  if (cover) art.append(el('img', { src: mediaUrl(cover.p), alt: '' })); else art.append(el('span', {}, '🐾'));
+  body.push(art);
+  body.push(el('p', { class: 'sheet-status', id: 'lib-now-title' }, libBase(t.p).replace(/\.[A-Za-z0-9]+$/, '')));
+  body.push(el('p', { class: 'sheet-text' }, libFolder(t.p) || 'Music'));
+  const ctr = el('div', { class: 'storage-extra-actions' });
+  const pv = el('button', { type: 'button', class: 'btn', id: 'lib-now-prev', 'aria-label': 'Previous track' }, '⏮ Previous');
+  const pp = el('button', { type: 'button', class: 'btn btn-primary', id: 'lib-now-play' }, U.player.playing ? 'Pause' : 'Play');
+  const nx = el('button', { type: 'button', class: 'btn', id: 'lib-now-next', 'aria-label': 'Next track' }, 'Next ⏭');
+  pv.addEventListener('click', () => { prevTrack(); openNowPlayingSheet(); });
+  pp.addEventListener('click', () => { togglePlay(); setText($('#lib-now-play'), U.player.playing ? 'Pause' : 'Play'); });
+  nx.addEventListener('click', () => { nextTrack(); openNowPlayingSheet(); });
+  ctr.append(pv, pp, nx);
+  body.push(ctr);
+  body.push(el('label', { class: 'field-label', for: 'lib-playlist-name' }, 'Save this queue as a playlist'));
+  const inp = el('input', { class: 'input', id: 'lib-playlist-name', type: 'text', maxlength: '64', placeholder: 'Playlist name', autocomplete: 'off' });
+  body.push(inp);
+  body.push(el('p', { class: 'inline-note error', id: 'lib-playlist-error', role: 'alert', hidden: true }));
+  const save = el('button', { type: 'button', class: 'btn btn-primary', id: 'lib-playlist-save' }, 'Save playlist');
+  save.addEventListener('click', async () => {
+    const name = inp.value.trim();
+    const errEl = $('#lib-playlist-error');
+    if (!name || name.includes('/') || name.startsWith('.') || /[\x00-\x1f]/.test(name)) { errEl.textContent = 'That playlist name isn’t valid.'; errEl.hidden = false; return; }
+    save.disabled = true; errEl.hidden = true;
+    try {
+      await libApi('library.playlist.save', { name, tracks: U.player.queue.map((x) => x.p) });
+      U.lib.indexDirty = true;
+      closeSheet();
+      toast('Playlist saved.', 1800);
+      loadLibraryIndex(true);
+    } catch (err) {
+      save.disabled = false; errEl.textContent = 'Couldn’t save that playlist — try again.'; errEl.hidden = false;
+    }
+  });
+  body.push(save);
+  const del = el('button', { type: 'button', class: 'btn btn-ghost', id: 'lib-now-clear' }, 'Stop player');
+  del.addEventListener('click', () => { const a = ensureAudio(); if (a) { a.pause(); a.removeAttribute('src'); } U.player.queue = []; U.player.playing = false; closeSheet(); renderPlayer(); });
+  body.push(del);
+  openSheet({ type: 'library-now', title: 'Now playing', body, actions: [{ label: 'Close', kind: 'ghost', id: 'lib-now-close', onClick: closeSheet }] });
+}
+
+/* ----- uploads (streamed through tc-api into /srv/media/.travelcat/tmp) ----- */
+function startUploadFiles(fileList, dir) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  const targetDir = dir || 'Files';
+  const v = libraryView(S.state);
+  let free = Number(v.free) || 0;
+  for (const f of files) {
+    const item = { id: ++U.lib.uploadSeq, name: f.name, size: f.size, pct: 0, status: 'queued', error: '', xhr: null, dir: targetDir, file: f };
+    if (f.size > 4294967296) { item.status = 'error'; item.error = 'Files can be up to 4 GB.'; }
+    else if (free > 0 && free < (f.size + 268435456)) { item.status = 'error'; item.error = 'Storage full — delete something to make room.'; }
+    else { free = Math.max(0, free - f.size); item.status = 'pending'; }
+    U.lib.uploads.push(item);
+  }
+  renderLibrary(S.state);
+  uploadNext();
+}
+function uploadNext() {
+  const item = U.lib.uploads.find((u) => u.status === 'pending');
+  if (!item) {
+    U.lib.indexDirty = true;
+    loadLibraryIndex(true);
+    return;
+  }
+  item.status = 'uploading';
+  renderLibrary(S.state);
+  const xhr = new XMLHttpRequest();
+  item.xhr = xhr;
+  xhr.open('POST', `${API}?op=library.upload&dir=${encodeURIComponent(item.dir)}&name=${encodeURIComponent(item.name)}`, true);
+  const token = libAuthToken();
+  if (token) xhr.setRequestHeader('Authorization', 'Basic ' + token);
+  xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+  xhr.upload.onprogress = (e) => {
+    if (e.lengthComputable) {
+      item.pct = Math.max(0, Math.min(100, Math.round((e.loaded / e.total) * 100)));
+      renderLibrary(S.state);
+    }
+  };
+  xhr.onload = () => {
+    let r = null;
+    try { r = JSON.parse(xhr.responseText); } catch (err) { r = null; }
+    if (xhr.status >= 200 && xhr.status < 300 && r && r.ok) {
+      item.status = 'done'; item.pct = 100;
+    } else {
+      item.status = 'error';
+      item.error = (r && (r.hint || r.error)) ? (r.hint || r.error) : 'Upload failed — try again.';
+      if (r && r.error === 'auth') setLibAuth('');
+      toast(item.error, 3200);
+    }
+    U.lib.indexDirty = true;
+    renderLibrary(S.state);
+    uploadNext();
+  };
+  xhr.onerror = () => {
+    item.status = 'error'; item.error = 'Couldn’t reach Travel Cat — try again.';
+    U.lib.indexDirty = true; renderLibrary(S.state); uploadNext();
+  };
+  xhr.onabort = () => {
+    item.status = 'cancelled'; item.pct = 0; renderLibrary(S.state); uploadNext();
+  };
+  xhr.send(item.file);
+}
+
 /* ---------- sheet engine ---------- */
 function openSheet({ type, title, body, actions, focus }) {
   syncViewport();
@@ -3351,6 +4673,10 @@ function openSheet({ type, title, body, actions, focus }) {
   U.updateStarting = false;
   U.storageAdmin = { phase: null, error: '' };
   U.storageSheetSig = '';
+  U.lib.admin = { phase: null, error: '' };
+  U.lib.sheetSig = '';
+  U.lib.settingsSig = '';
+  if (type !== 'library') U.lib.newPassword = null;
   U.sheetError = '';
   setText($('#sheet-title'), title || '');
   const bodyEl = $('#sheet-body');
@@ -3388,6 +4714,12 @@ function closeSheet() {
   U.updateStarting = false;
   if (type === 'update') U.sawUpdateRunning = false;
   if (type === 'storage') { U.storageAdmin = { phase: null, error: '' }; U.storageSheetSig = ''; }
+  if (type === 'library') {
+    U.lib.admin = { phase: null, error: '' };
+    U.lib.sheetSig = '';
+    U.lib.newPassword = null;
+  }
+  if (type === 'library-settings') { U.lib.settingsSig = ''; }
   U.sheetError = '';
   $('#sheet-backdrop').hidden = true;
   if (!U.wtOpen) document.body.classList.remove('modal-open');
@@ -3403,13 +4735,40 @@ function setSheetError(msg) {
 }
 
 /* ---------- routing ---------- */
-const SCREENS = ['home', 'networks', 'protection', 'vpn', 'dns', 'settings'];
+const SCREENS = ['home', 'networks', 'protection', 'vpn', 'dns', 'settings', 'library'];
 function route() {
-  let name = (location.hash || '#home').replace(/^#\/?/, '');
+  const raw = (location.hash || '#home').replace(/^#\/?/, '');
+  const parts = raw.split('/');
+  const sub = parts[1] || '';
+  let name = parts[0];
   if (!SCREENS.includes(name)) name = 'home';
   U.route = name;
   for (const sec of $$('.screen')) sec.hidden = sec.id !== `screen-${name}`;
   window.scrollTo(0, 0);
+  if (name === 'library') {
+    if (['photos', 'music', 'videos', 'files'].includes(sub)) U.lib.tab = sub;
+    if (sub === 'shared') {
+      U.lib.tab = 'files';
+      U.lib.folder = '';
+      U.lib.sharedFocus = true;
+      setTimeout(() => {
+        if (U.route !== 'library' || U.sheet) return;
+        const lv = libraryView(S.state);
+        if (lv.mode === 'active') openSharedSheet(); else openLibrarySetupSheet();
+      }, 60);
+    }
+    renderLibrary(S.state);
+    const lv = libraryView(S.state);
+    if (lv.mode === 'active') loadLibraryIndex(true);
+  }
+}
+function selectLibTab(tab) {
+  U.lib.tab = tab;
+  const want = '#library/' + tab;
+  if (location.hash !== want) {
+    try { history.replaceState(null, '', want); } catch (err) { location.hash = want; }
+  }
+  renderLibrary(S.state);
 }
 function go(hash) {
   if (location.hash === hash) { route(); return; }
@@ -3438,6 +4797,26 @@ function wire() {
   $('#row-settings').addEventListener('click', () => go('#settings'));
   $('#row-storage').addEventListener('click', openStorageSheet);
   $('#storage-banner').addEventListener('click', openStorageSheet);
+  $('#row-library').addEventListener('click', () => {
+    const v = libraryView(S.state);
+    if (v.mode === 'active' || v.mode === 'missing') { if (v.mode === 'active') go('#library'); else go('#library'); }
+    else openLibrarySetupSheet();
+  });
+  $('#library-banner').addEventListener('click', () => {
+    const v = libraryView(S.state);
+    if (v.mode === 'formatting') openLibrarySetupSheet(); else go('#library');
+  });
+  $$('[data-lib-tab]').forEach((b) => b.addEventListener('click', () => selectLibTab(b.dataset.libTab)));
+  $('#library-settings-btn').addEventListener('click', openLibrarySettingsSheet);
+  $('#mp-open').addEventListener('click', openNowPlayingSheet);
+  $('#mp-play').addEventListener('click', togglePlay);
+  $('#mp-prev').addEventListener('click', prevTrack);
+  $('#mp-next').addEventListener('click', nextTrack);
+  $('#lib-file-input').addEventListener('change', (e) => {
+    const files = e.target.files;
+    if (files && files.length) startUploadFiles(files, U.lib.uploadDir);
+    e.target.value = '';
+  });
   $('#row-install').addEventListener('click', installClick);
   $('#update-banner').addEventListener('click', openUpdateSheet);
 
