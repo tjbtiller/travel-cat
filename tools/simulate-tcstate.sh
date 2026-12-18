@@ -919,6 +919,7 @@ scenario_api() {   # web/js/app.js is the contract: every field it reads and op 
       dns.set) cgi "op_$op" "$op" '{"profile":"quad9"}' ;;
       rename) cgi "op_$op" "$op" '{"family_name":"Miller"}' ;;
       tier.set) cgi "op_$op" "$op" '{"tier":"basic"}' ;;
+      extras.install|extras.connect|extras.disconnect|extras.remove) cgi "op_$op" "$op" '{"name":"tailscale"}' ;;
       wifi.password.set) cgi "op_$op" "$op" '{"password":"api-test-pass"}' ;;
       wifi.password.clear) cgi "op_$op" "$op" '{}' ;;
       network.forget) cgi "op_$op" "$op" '{"ssid":"Nobody Knows"}' ;;
@@ -928,7 +929,7 @@ scenario_api() {   # web/js/app.js is the contract: every field it reads and op 
       echo "$OUT" | grep -q '"error":"unknown op"' || bad="$bad $op(answer)"
     elif [[ $op == admin.request ]]; then
       echo "$OUT" | grep -q '"granted":false' || bad="$bad $op"
-    elif [[ $op == update.install ]]; then
+    elif [[ $op == update.install || $op == storage.enable ]]; then
       echo "$OUT" | grep -q '"error":"admin"' || bad="$bad $op"
     else
       echo "$OUT" | grep -q '"queued":true' || bad="$bad $op"
