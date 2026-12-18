@@ -44,8 +44,9 @@ function freshState() {
     display_name: null, hostname: null, tier: 'simple', led_night: false,
     family_name: null, walkthrough_done: false, networks: [],
     uplink_trusted: null, protection: 'paused', saved_networks: [],
-    blocklist: { active: false, source: 'off', entries: 0 },
-    vpn: { connected: false, busy: false, error: null, active: null, profiles: [] },
+    blocklist: { active: false, source: 'off', entries: 0, updated: 0, busy: false, error: null },
+    vpn: { connected: false, busy: false, error: null, active: null, state: 'off', failed_id: null,
+      action: { id: null, type: null, status: 'idle', profile_id: null, error: null }, profiles: [] },
     update: { available: false, count: 0, running: false },
   };
 }
@@ -84,8 +85,9 @@ const MOCK = {
   cat: 'Mochi', display_name: 'Mochi', hostname: 'mochi',
   tier: 'simple', led_night: false, family_name: null, walkthrough_done: false,
   uplink_trusted: false, protection: 'strict', saved_networks: [],
-  blocklist: { active: true, source: 'live', entries: 363000 },
-  vpn: { connected: false, busy: false, error: null, active: null, profiles: [] },
+  blocklist: { active: true, source: 'live', entries: 363000, updated: Math.floor(Date.now() / 1000) - 7200, busy: false, error: null },
+  vpn: { connected: false, busy: false, error: null, active: null, state: 'off', failed_id: null,
+    action: { id: null, type: null, status: 'idle', profile_id: null, error: null }, profiles: [] },
   networks: [
     { ssid: 'HomeNet', bars: 4, locked: true, current: true },
     { ssid: 'Hilton Honors', bars: 3, locked: true },
@@ -108,15 +110,25 @@ function refreshMockProtection() {
     n.trusted = !!(s && s.trusted);
   }
   for (const s of m.saved_networks) s.current = s.ssid === active;
+  const prevUp = m.blocklist && m.blocklist.updated ? m.blocklist.updated : 0;
   if (m.state === 'ONLINE') {
     m.protection = m.uplink_trusted ? 'lenient' : 'strict';
     m.blocklist = m.protection === 'strict'
-      ? { active: true, source: 'live', entries: 363000 }
-      : { active: false, source: 'off', entries: 0 };
+      ? { active: true, source: 'live', entries: 363000, updated: prevUp, busy: false, error: null }
+      : { active: false, source: 'off', entries: 0, updated: prevUp, busy: false, error: null };
   } else {
     m.protection = 'paused';
-    m.blocklist = { active: false, source: 'off', entries: 0 };
+    m.blocklist = { active: false, source: 'off', entries: 0, updated: prevUp, busy: false, error: null };
   }
+}
+
+function syncMockVpn(v) {
+  if (!v) return;
+  if (v.connected) v.state = 'connected';
+  else if (v.active) v.state = 'connecting';
+  else if (v.error) v.state = 'error';
+  else v.state = 'off';
+  if (!v.action || typeof v.action !== 'object') v.action = { id: null, type: null, status: 'idle', profile_id: null, error: null };
 }
 
 function mockApi(op, body) {
@@ -142,7 +154,12 @@ function mockApi(op, body) {
     const extra = { ssid: 'Cafe_Free', bars: 2, locked: false };
     if (!m.networks.some((n) => n.ssid === extra.ssid)) m.networks.push(extra);
   } else if (op === 'blocklist.update') {
-    if (m.protection === 'strict') m.blocklist = { active: true, source: 'live', entries: 363000 };
+    if (m.protection === 'strict') {
+      m.blocklist = { ...m.blocklist, active: true, source: 'live', entries: 363000, busy: true, error: null };
+      setTimeout(() => {
+        m.blocklist = { active: true, source: 'live', entries: 363000, updated: Math.floor(Date.now() / 1000), busy: false, error: null };
+      }, 650);
+    }
   } else if (op === 'vpn.mullvad.setup') {
     const acct = String(b.account || '').replace(/\D/g, '');
     m.vpn.error = null;
@@ -150,39 +167,56 @@ function mockApi(op, body) {
     m.vpn.busy = true;
     const ctry = String(b.country || 'us').toLowerCase() || 'us';
     setTimeout(() => {
-      m.vpn.busy = false; m.vpn.error = null;
+      m.vpn.busy = false; m.vpn.error = null; m.vpn.failed_id = null;
       let p = m.vpn.profiles.find((x) => x.id === 'mullvad');
       if (!p) { p = { id: 'mullvad', provider: 'mullvad', name: 'Mullvad VPN', active: false, connected: false, endpoint: '185.65.134.2:51820', country: ctry }; m.vpn.profiles.push(p); }
       else { p.country = ctry; p.endpoint = '185.65.134.2:51820'; }
+      syncMockVpn(m.vpn);
     }, 600);
   } else if (op === 'vpn.import') {
-    m.vpn.error = null;
+    const rid = 'req-' + Date.now().toString(36);
+    m.vpn.failed_id = null;
+    m.vpn.action = { id: rid, type: 'import', status: 'busy', profile_id: null, error: null };
     const cfg = String(b.config || '');
-    if (!/\[Interface\]/.test(cfg) || !/PrivateKey\s*=/.test(cfg) || !/\[Peer\]/.test(cfg)) { m.vpn.error = 'That VPN file is not a valid WireGuard config'; return { ok: true, queued: true }; }
     const name = String(b.name || 'My VPN').slice(0, 32) || 'My VPN';
+    const epMatch = cfg.match(/Endpoint\s*=\s*([^\s]+)/);
+    const endp = epMatch ? epMatch[1] : 'vpn.example.net:51820';
     const baseId = name.toLowerCase().replace(/[^a-z0-9]+/g, '').slice(0, 12) || 'home';
     let id = baseId, n = 1;
     while (m.vpn.profiles.some((x) => x.id === id)) id = baseId + (++n);
-    const epMatch = cfg.match(/Endpoint\s*=\s*([^\s]+)/);
-    const endp = epMatch ? epMatch[1] : 'vpn.example.net:51820';
-    m.vpn.busy = true;
     setTimeout(() => {
-      m.vpn.busy = false;
+      if (!/\[Interface\]/.test(cfg) || !/PrivateKey\s*=/.test(cfg) || !/\[Peer\]/.test(cfg)) {
+        const msg = 'That VPN file is not a valid WireGuard config';
+        m.vpn.error = msg; m.vpn.busy = false;
+        m.vpn.action = { id: rid, type: 'import', status: 'error', profile_id: null, error: msg };
+        syncMockVpn(m.vpn);
+        return;
+      }
+      m.vpn.error = null; m.vpn.busy = false;
       m.vpn.profiles.push({ id, provider: 'wireguard', name, active: false, connected: false, endpoint: endp, country: null });
+      m.vpn.action = { id: rid, type: 'import', status: 'done', profile_id: id, error: null };
+      syncMockVpn(m.vpn);
     }, 450);
+    return { ok: true, queued: true, request_id: rid };
   } else if (op === 'vpn.connect') {
     m.vpn.error = null;
     const p = m.vpn.profiles.find((x) => x.id === b.id);
     if (!p) { m.vpn.error = 'That VPN profile is missing'; return { ok: true, queued: true }; }
     m.vpn.active = p.id; m.vpn.connected = false;
+    m.vpn.error = null; m.vpn.failed_id = null;
     for (const x of m.vpn.profiles) { x.active = x.id === p.id; x.connected = false; }
-    setTimeout(() => { if (m.vpn.active === p.id) { p.connected = true; m.vpn.connected = true; } }, 400);
+    syncMockVpn(m.vpn);
+    setTimeout(() => { if (m.vpn.active === p.id) { p.connected = true; m.vpn.connected = true; syncMockVpn(m.vpn); } }, 400);
   } else if (op === 'vpn.disconnect') {
     m.vpn.active = null; m.vpn.connected = false;
+    m.vpn.error = null; m.vpn.failed_id = null;
     for (const x of m.vpn.profiles) { x.active = false; x.connected = false; }
+    syncMockVpn(m.vpn);
   } else if (op === 'vpn.forget') {
     m.vpn.profiles = m.vpn.profiles.filter((x) => x.id !== b.id);
     if (m.vpn.active === b.id) { m.vpn.active = null; m.vpn.connected = false; }
+    if (m.vpn.failed_id === b.id) { m.vpn.failed_id = null; m.vpn.error = null; }
+    syncMockVpn(m.vpn);
   } else if (op === 'walkthrough.done') m.walkthrough_done = true;
   else if (op === 'rename') m.family_name = b.family_name || null;
   else if (op === 'tier.set') m.tier = b.tier;
@@ -441,9 +475,15 @@ function applyState(st) {
   S.state = { ...S.state, ...incoming };
   if (typeof S.state.protection !== 'string') S.state.protection = 'paused';
   if (!Array.isArray(S.state.saved_networks)) S.state.saved_networks = [];
-  if (!S.state.blocklist || typeof S.state.blocklist !== 'object') S.state.blocklist = { active: false, source: 'off', entries: 0 };
-  if (!S.state.vpn || typeof S.state.vpn !== 'object') S.state.vpn = { connected: false, busy: false, error: null, active: null, profiles: [] };
-  else if (!Array.isArray(S.state.vpn.profiles)) S.state.vpn = { ...S.state.vpn, profiles: [] };
+  const blIn = (incoming && incoming.blocklist && typeof incoming.blocklist === 'object')
+    ? incoming.blocklist : (S.state.blocklist || {});
+  S.state.blocklist = { active: false, source: 'off', entries: 0, updated: 0, busy: false, error: null, ...blIn };
+  const vpnIn = (incoming && incoming.vpn && typeof incoming.vpn === 'object')
+    ? incoming.vpn : (S.state.vpn || {});
+  const actionIn = (incoming && incoming.vpn && incoming.vpn.action) || vpnIn.action || {};
+  S.state.vpn = { connected: false, busy: false, error: null, active: null, state: 'off', failed_id: null, profiles: [],
+    ...vpnIn, action: { id: null, type: null, status: 'idle', profile_id: null, error: null, ...actionIn } };
+  if (!Array.isArray(S.state.vpn.profiles)) S.state.vpn.profiles = [];
   S.loaded = true;
   S.connLost = false;
 
@@ -484,7 +524,7 @@ function pollDelay() {
   const vpn = S.state.vpn || {};
   return (U.pendingJoin || U.joinRetry || U.wtDoneAt || S.state.joining
     || U.protUpdating || U.protMsg || U.vpnActionBusy
-    || vpn.busy || (vpn.active && !vpn.connected)) ? JOIN_POLL_MS : POLL_MS;
+    || vpn.busy || vpn.state === 'connecting' || (vpn.active && !vpn.connected)) ? JOIN_POLL_MS : POLL_MS;
 }
 function schedulePoll(ms) {
   clearTimeout(pollTimer);
@@ -650,6 +690,19 @@ function formatCount(n) {
   return String(v).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
 }
 
+function formatWhen(epoch) {
+  const t = Number(epoch) || 0;
+  if (!t) return '';
+  const d = new Date(t * 1000);
+  if (Number.isNaN(d.getTime())) return '';
+  const mins = Math.max(0, Math.round((Date.now() - d.getTime()) / 60000));
+  if (mins < 1) return 'just now';
+  if (mins < 60) return `${mins} min ago`;
+  if (mins < 24 * 60) return `${Math.round(mins / 60)} h ago`;
+  try { return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }); }
+  catch (err) { return d.toISOString().slice(0, 10); }
+}
+
 function protectionInfo(st) {
   const prot = st.protection || (st.state === 'ONLINE' ? (st.uplink_trusted ? 'lenient' : 'strict') : 'paused');
   const bl = st.blocklist || {};
@@ -702,16 +755,33 @@ function renderProtection(st) {
   setText($('#prot-detail'), p.detail);
   setText($('#prot-list-value'), p.listValue);
   setText($('#prot-list-sub'), p.listSub);
+  const bl = st.blocklist || {};
+  const updated = Number(bl.updated) || 0;
+  const updEl = $('#prot-updated');
+  if (updEl) {
+    if (bl.source === 'live' && updated > 0) {
+      setText(updEl, `Last updated ${formatWhen(updated)}. Mochi checks for a newer list every day.`);
+      setHidden(updEl, false);
+    } else if (bl.source === 'fallback') {
+      setText(updEl, 'Using the built-in backup list until the full list downloads.');
+      setHidden(updEl, false);
+    } else {
+      setHidden(updEl, true);
+    }
+  }
+  const msgText = U.protMsg || (bl.busy ? 'Checking for a newer list — it updates in the background.' : '');
   const msg = $('#prot-msg');
-  setHidden(msg, !U.protMsg);
-  if (U.protMsg) setText(msg, U.protMsg);
+  setHidden(msg, !msgText);
+  if (msgText) setText(msg, msgText);
+  const errText = U.protErr || (bl.error ? String(bl.error) : '');
   const err = $('#prot-err');
-  setHidden(err, !U.protErr);
-  if (U.protErr) setText(err, U.protErr);
+  setHidden(err, !errText);
+  if (errText) setText(err, errText);
   const btn = $('#btn-blocklist-update');
   if (btn) {
-    btn.disabled = !!U.protUpdating;
-    setText(btn, U.protUpdating ? 'Checking…' : 'Update blocklist now');
+    const busy = !!U.protUpdating || !!bl.busy;
+    btn.disabled = busy;
+    setText(btn, busy ? (bl.busy ? 'Updating…' : 'Checking…') : 'Update blocklist now');
   }
 }
 
@@ -724,6 +794,7 @@ async function updateBlocklist() {
   try {
     await api('blocklist.update', {});
     U.protMsg = 'Checking for a newer list — it updates in the background.';
+    if (S.state.blocklist) S.state.blocklist.busy = true;
     renderProtection(S.state);
     clearTimeout(U.protMsgTimer);
     U.protMsgTimer = setTimeout(() => {
@@ -748,16 +819,26 @@ function countryName(code) {
   return COUNTRY_NAMES[c] || c.toUpperCase();
 }
 
-function vpnRowValue(st) {
+function vpnUiState(st) {
   const vpn = st.vpn || {};
   const profiles = Array.isArray(vpn.profiles) ? vpn.profiles : [];
-  const active = profiles.find((p) => p.id === vpn.active) || null;
+  const activeProf = profiles.find((p) => p.id === vpn.active) || null;
+  let state = vpn.state;
+  if (state !== 'connected' && state !== 'connecting' && state !== 'error' && state !== 'off') {
+    state = vpn.connected ? 'connected' : activeProf ? 'connecting' : (vpn.error ? 'error' : 'off');
+  }
+  return { vpn, profiles, activeProf, state };
+}
+
+function vpnRowValue(st) {
+  const { vpn, activeProf, state } = vpnUiState(st);
   if (vpn.busy) return 'Working…';
-  if (active && vpn.connected) {
-    const c = countryName(active.country);
+  if (state === 'connected' && activeProf) {
+    const c = countryName(activeProf.country);
     return c ? `On · ${c}` : 'Connected';
   }
-  if (active) return 'Connecting…';
+  if (state === 'connecting' && activeProf) return 'Connecting…';
+  if (state === 'error' || (vpn.error && !activeProf)) return 'Check VPN';
   return 'Off';
 }
 
@@ -772,6 +853,16 @@ function vpnErrorText(raw) {
   }
   if (/Could not fetch Mullvad|relay|No Mullvad server/i.test(s)) {
     return 'Couldn’t reach Mullvad to pick a server. Check Mochi’s internet connection, then try again.';
+  }
+  if (/did not connect in time|check the VPN details/i.test(s)) {
+    return 'The VPN didn’t connect in time. Check the VPN details or try another server, then try again.';
+  }
+  if (/name is not valid|keep it short/i.test(s)) {
+    return 'That VPN name is too long or has characters that aren’t allowed. Keep it short and try again.';
+  }
+  if (/Could not read that VPN file/i.test(s)) return 'Couldn’t read that VPN file — try again.';
+  if (/could not be imported/i.test(s)) {
+    return 'That VPN file couldn’t be imported. Check it’s the complete WireGuard .conf from your home router.';
   }
   if (/not a valid WireGuard|valid private key|server key|pre-shared|valid address|AllowedIPs|endpoint|has no server|bad-line|many-peers|unknown-section/i.test(s)) {
     return 'That VPN file doesn’t look complete. Paste the whole WireGuard .conf file from your home router and try again.';
@@ -788,13 +879,17 @@ function providerLabel(p) {
 }
 
 function renderVpn(st) {
-  const vpn = st.vpn || {};
-  const profiles = Array.isArray(vpn.profiles) ? vpn.profiles : [];
-  const activeProf = profiles.find((p) => p.id === vpn.active) || null;
+  const { vpn, profiles, activeProf, state } = vpnUiState(st);
+  const failedId = vpn.failed_id || null;
+  const failedProf = failedId ? profiles.find((p) => p.id === failedId) : null;
   setText($('#row-vpn-value'), vpnRowValue(st));
 
   const card = $('#vpn-card');
-  const tone = vpn.busy ? 'wait' : (activeProf && vpn.connected ? 'strict' : activeProf ? 'wait' : 'off');
+  const isErr = state === 'error' || (!!vpn.error && !activeProf);
+  const tone = vpn.busy ? 'wait'
+    : state === 'connected' && activeProf ? 'strict'
+    : isErr ? 'error'
+    : (state === 'connecting' && activeProf) ? 'wait' : 'off';
   if (card && card.dataset.tone !== tone) card.dataset.tone = tone;
   let badge = 'Off', headline = 'VPN is off';
   let summary = 'No VPN is protecting your connection right now.';
@@ -802,32 +897,42 @@ function renderVpn(st) {
   if (vpn.busy) {
     badge = 'Working…'; headline = 'Talking to Mullvad…';
     summary = 'Setting up your Mullvad VPN — this takes a few seconds.';
-  } else if (activeProf && vpn.connected) {
+  } else if (state === 'connected' && activeProf) {
     badge = 'Connected'; headline = 'VPN is on';
     const c = countryName(activeProf.country);
     summary = `Connected via ${activeProf.name}${c ? ' · ' + c : ''}${activeProf.endpoint ? ' — ' + activeProf.endpoint : ''}.`;
     kill = 'Kill switch is on: if the VPN drops, Mochi blocks the internet so nothing leaks.';
-  } else if (activeProf) {
+  } else if (state === 'connecting' && activeProf) {
     badge = 'Connecting…'; headline = 'Connecting VPN…';
     summary = `Bringing up “${activeProf.name}”${activeProf.endpoint ? ' via ' + activeProf.endpoint : ''}.`;
     kill = 'Kill switch is on while this VPN connects — if it drops, Mochi blocks the internet.';
+  } else if (isErr) {
+    kill = 'Kill switch is off while no VPN is connected — your internet is working normally.';
+    if (failedId) {
+      badge = 'Not connected'; headline = 'Couldn’t connect';
+      const fname = failedProf ? (failedProf.name || failedProf.id) : failedId;
+      summary = `“${fname}” didn’t connect in time. Mochi restored normal internet — check the VPN details and try again.`;
+    } else {
+      badge = 'Needs attention'; headline = 'VPN needs attention';
+      summary = vpnErrorText(vpn.error);
+    }
   }
   setText($('#vpn-badge'), badge);
   setText($('#vpn-headline'), headline);
   setText($('#vpn-summary'), summary);
   setText($('#vpn-kill'), kill);
 
-  const errText = vpn.error ? vpnErrorText(vpn.error) : (U.vpnErr || '');
+  const bannerErr = U.vpnErr || (!isErr && vpn.error ? vpnErrorText(vpn.error) : '');
   const errEl = $('#vpn-error');
-  setHidden(errEl, !errText);
-  if (errText) setText(errEl, errText);
+  setHidden(errEl, !bannerErr);
+  if (bannerErr) setText(errEl, bannerErr);
 
   const heading = $('#vpn-saved-heading');
   const empty = $('#vpn-empty');
   setHidden(heading, profiles.length === 0);
   setHidden(empty, profiles.length > 0);
 
-  const sig = JSON.stringify([U.vpnActionBusy,
+  const sig = JSON.stringify([U.vpnActionBusy, vpn.state, vpn.failed_id, !!vpn.error,
     profiles.map((p) => [p.id, p.name, p.provider, p.active, p.connected, p.endpoint, p.country]),
     vpn.active, vpn.connected]);
   if (U.vpnSig === sig) return;
@@ -837,10 +942,11 @@ function renderVpn(st) {
   list.replaceChildren();
   for (const p of profiles) {
     const isActive = p.active === true || vpn.active === p.id;
-    const isConnected = isActive && (p.connected === true || vpn.connected === true);
+    const isConnected = isActive && (vpn.connected === true || p.connected === true);
+    const failed = !isActive && failedId === p.id && isErr;
     const cardEl = el('div', { class: 'vpn-profile' + (isActive ? ' active' : ''), 'data-vpn-id': p.id });
-    const status = el('span', { class: 'vpn-status' + (isConnected ? ' on' : isActive ? ' wait' : '') },
-      isActive ? (isConnected ? 'Connected' : 'Connecting…') : 'Off');
+    const status = el('span', { class: 'vpn-status' + (isConnected ? ' on' : failed ? ' bad' : isActive ? ' wait' : '') },
+      isActive ? (isConnected ? 'Connected' : 'Connecting…') : failed ? 'Didn’t connect' : 'Off');
     cardEl.append(el('div', { class: 'vpn-head' },
       el('span', { class: 'vpn-name' }, p.name || p.id),
       el('span', { class: 'vpn-provider' }, providerLabel(p)),
@@ -850,12 +956,13 @@ function renderVpn(st) {
     cardEl.append(el('div', { class: 'vpn-meta' }, metaBits.length ? metaBits.join(' · ') : 'No server details yet'));
     const actions = el('div', { class: 'vpn-actions' });
     const busy = !!U.vpnActionBusy;
+    const label = isActive ? 'Disconnect' : failed ? 'Try again' : 'Connect';
     const toggle = el('button', {
       type: 'button',
       class: 'btn ' + (isActive ? 'btn-ghost' : 'btn-primary'),
       disabled: busy,
-      'aria-label': `${isActive ? 'Disconnect' : 'Connect'} ${p.name || p.id}`,
-    }, U.vpnActionBusy === p.id ? 'Working…' : (isActive ? 'Disconnect' : 'Connect'));
+      'aria-label': `${label} ${p.name || p.id}`,
+    }, U.vpnActionBusy === p.id ? 'Working…' : label);
     toggle.addEventListener('click', () => toggleVpnProfile(p, isActive));
     const forget = el('button', {
       type: 'button', class: 'btn btn-ghost btn-forget', disabled: busy,
@@ -1822,8 +1929,9 @@ function openHomeVpnSheet() {
     const oldErr = S.state.vpn && S.state.vpn.error;
     const before = new Set(((S.state.vpn && S.state.vpn.profiles) || []).map((p) => p.id));
     const start = Date.now();
+    let resp = null;
     try {
-      await api('vpn.import', { provider: 'wireguard', name, config: cfg });
+      resp = await api('vpn.import', { provider: 'wireguard', name, config: cfg });
     } catch (e) {
       spinner.hide();
       btn.disabled = false;
@@ -1832,7 +1940,8 @@ function openHomeVpnSheet() {
       setHidden(err, false);
       return;
     }
-    let profile = null, failure = '';
+    const rid = resp && resp.request_id ? String(resp.request_id) : '';
+    let profile = null, failure = '', actionSeen = false;
     while (Date.now() - start < 20000) {
       await sleep(650);
       if (!U.sheet || U.sheet.seq !== seq) return;
@@ -1841,9 +1950,31 @@ function openHomeVpnSheet() {
       applyState(st);
       render();
       const v = st.vpn || {};
-      const prof = (v.profiles || []).find((p) => !before.has(p.id));
-      if (prof) { profile = prof; break; }
-      if (v.error && (Date.now() - start > 1500 || v.error !== oldErr)) { failure = v.error; break; }
+      const action = v.action || {};
+      if (rid) {
+        if (action.id === rid) {
+          actionSeen = true;
+          if (action.status === 'done') {
+            const prof = (v.profiles || []).find((p) => p.id === action.profile_id)
+              || (v.profiles || []).find((p) => !before.has(p.id));
+            if (prof) profile = prof;
+            else failure = 'Mochi saved the VPN but couldn’t find it — try again.';
+            break;
+          }
+          if (action.status === 'error') {
+            failure = action.error || v.error || 'That VPN file could not be imported — check it and try again.';
+            break;
+          }
+        } else if (!actionSeen && Date.now() - start > 3000) {
+          const prof = (v.profiles || []).find((p) => !before.has(p.id));
+          if (prof) { profile = prof; break; }
+          if (v.error && v.error !== oldErr) { failure = v.error; break; }
+        }
+      } else {
+        const prof = (v.profiles || []).find((p) => !before.has(p.id));
+        if (prof) { profile = prof; break; }
+        if (v.error && (Date.now() - start > 1500 || v.error !== oldErr)) { failure = v.error; break; }
+      }
     }
     if (!U.sheet || U.sheet.seq !== seq) return;
     if (!profile) {

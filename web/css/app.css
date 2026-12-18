@@ -483,6 +483,7 @@ main:focus { outline: none; }
 .info-card[data-tone="strict"] { border-color: color-mix(in srgb, var(--ok) 40%, var(--line)); }
 .info-card[data-tone="lenient"] { border-color: var(--accent); }
 .info-card[data-tone="wait"] { border-color: var(--caution-line); }
+.info-card[data-tone="error"] { border-color: color-mix(in srgb, var(--danger) 46%, var(--line)); }
 .info-card-top { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
 .badge {
   display: inline-block; padding: 4px 10px; border-radius: 999px;
@@ -492,6 +493,7 @@ main:focus { outline: none; }
 .info-card[data-tone="strict"] .badge { color: var(--ok); background: var(--ok-soft); }
 .info-card[data-tone="lenient"] .badge { color: var(--accent-strong); background: var(--accent-soft); }
 .info-card[data-tone="wait"] .badge { color: var(--caution-ink); background: var(--caution-bg); }
+.info-card[data-tone="error"] .badge { color: var(--danger); background: var(--danger-soft); }
 .info-title { font-size: 20px; font-weight: 700; letter-spacing: -.015em; line-height: 1.25; }
 .info-sub { font-size: 15px; color: var(--ink-muted); line-height: 1.45; margin-top: 6px; overflow-wrap: anywhere; }
 .info-line {
@@ -533,6 +535,7 @@ main:focus { outline: none; }
 .vpn-status { font-size: 12px; font-weight: 700; padding: 4px 9px; border-radius: 999px; background: var(--bg-soft); color: var(--ink-muted); white-space: nowrap; }
 .vpn-status.on { color: var(--ok); background: var(--ok-soft); }
 .vpn-status.wait { color: var(--accent-strong); background: var(--accent-soft); }
+.vpn-status.bad { color: var(--danger); background: var(--danger-soft); }
 .vpn-meta { font-size: 13px; color: var(--ink-muted); line-height: 1.4; overflow-wrap: anywhere; }
 .vpn-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .vpn-actions .btn { flex: 1 1 124px; min-height: 44px; margin: 0; padding: 10px 12px; font-size: 14px; }
@@ -553,6 +556,7 @@ textarea.input {
   font-size: 13px; line-height: 1.45; white-space: pre; overflow-x: auto;
 }
 .field-hint { font-size: 13px; color: var(--ink-muted); line-height: 1.4; margin: 0 0 10px; }
+.screen > .field-hint { margin: -4px 4px 10px; }
 .link-btn { text-decoration: underline; text-underline-offset: 2px; }
 .file-btn { display: inline-flex; align-items: center; justify-content: center; width: auto; max-width: 100%; min-height: 44px; margin: 2px 0 10px; padding: 10px 14px; font-size: 14px; }
 .file-input { display: none; }

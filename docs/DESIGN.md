@@ -459,7 +459,13 @@ and shows a "you can always come back" note).
   the 16-digit account number and optional country, and Home VPN accepts a pasted or uploaded
   WireGuard `.conf`. The kill-switch note is in plain words, and Tailscale is an honest
   "needs a USB stick" disclosure (not a toggle). All sheets share the visualViewport-scroll
-  engine, plain error/loading states, and 320×300 scroll reachability.
+  engine, plain error/loading states, and 320×300 scroll reachability. Net-contract pass:
+  Protection shows the last successful blocklist update (`blocklist.updated`), disables
+  Update with "Updating…" while `blocklist.busy`, and surfaces `blocklist.error` in plain
+  words. VPN surfaces terminal connect failure (`vpn.state:error`, `failed_id`) as
+  "Couldn’t connect" with the failed profile marked "Didn’t connect" and a "Try again"
+  action, and Home VPN correlates `vpn.import` via the returned `request_id` /
+  `vpn.action` busy → done/error instead of guessing from profile lists.
 - Show me around again (walkthrough replay)
 
 **Basic** (+):
