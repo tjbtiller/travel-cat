@@ -59,6 +59,15 @@
       <span class="chev" aria-hidden="true">›</span>
     </button>
 
+    <button class="notice-btn" id="storage-banner" type="button" hidden>
+      <span class="notice-dot" aria-hidden="true"></span>
+      <span class="row-main">
+        <span class="row-label" id="storage-banner-title">Extra storage</span>
+        <span class="row-sub2" id="storage-banner-sub">Tap to review</span>
+      </span>
+      <span class="chev" aria-hidden="true">›</span>
+    </button>
+
     <div class="rows" id="home-rows">
       <button class="row" id="row-protection" type="button">
         <span class="row-main"><span class="row-label">Protection</span></span>
@@ -197,7 +206,7 @@
 
     <details class="help" id="vpn-tailscale">
       <summary>Tailscale — needs a USB stick</summary>
-      <p>Tailscale is a separate add-on that <b>needs a USB stick</b> plugged into Travel Cat — it’s too big for the built-in 16 MB storage and isn’t included. To reach your home network, use <b>Home VPN</b> above; it does the same job with no extra hardware.</p>
+      <p>Tailscale is a separate add-on that <b>needs a USB stick</b> plugged into Travel Cat — it’s too big for the built-in 16 MB storage and isn’t included. To reach your home network, use <b>Home VPN</b> above; it does the same job with no extra hardware. When a stick is set up under <b>Settings → Extra storage</b>, you can add Tailscale there — it’s experimental, uses a lot of memory and may be slow.</p>
     </details>
     <details class="help">
       <summary>Is a VPN safe to use?</summary>
@@ -255,6 +264,17 @@
       </button>
     </div>
     <p class="inline-note warn" id="wifi-pw-note" role="status" hidden></p>
+
+    <h2 class="group-title" id="storage-heading">Extra storage</h2>
+    <div class="rows" aria-labelledby="storage-heading">
+      <button class="row storage-row" id="row-storage" type="button" data-tone="none">
+        <span class="row-main">
+          <span class="row-label" id="storage-label">Extra storage</span>
+          <span class="row-sub2" id="storage-sub">No USB stick plugged in</span>
+        </span>
+        <span class="chev" aria-hidden="true">›</span>
+      </button>
+    </div>
 
     <div id="settings-basic" hidden>
       <h2 class="group-title">Comfort</h2>

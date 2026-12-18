@@ -39,6 +39,19 @@ const VPN_COUNTRIES = [
 const COUNTRY_NAMES = { us: 'United States', ca: 'Canada', gb: 'United Kingdom', de: 'Germany',
   nl: 'Netherlands', se: 'Sweden', fr: 'France', jp: 'Japan', au: 'Australia' };
 
+function freshStorage() {
+  return {
+    present: false, device: null, model: null, size: 0,
+    extroot: { configured: false, active: false, state: 'none', label: 'travelcat-extroot',
+      uuid: null, free: 0, error: null, busy: null },
+    extras: {
+      tailscale: { installed: false, connected: false, enabled: false, state: 'not_installed',
+        auth_url: null, error: null, qr: null },
+      adguardhome: { installed: false, running: false },
+    },
+  };
+}
+
 function freshState() {
   return {
     state: 'OFFLINE', uplink_ssid: null, portal_url: null, joining: null,
@@ -52,6 +65,7 @@ function freshState() {
     vpn: { connected: false, busy: false, error: null, active: null, state: 'off', failed_id: null,
       action: { id: null, type: null, status: 'idle', profile_id: null, error: null }, profiles: [] },
     update: { available: false, count: 0, running: false },
+    storage: freshStorage(),
   };
 }
 
@@ -81,6 +95,8 @@ const U = {
   vpnSig: '', vpnActionBusy: null, vpnErr: '', vpnErrTimer: 0,
   wifiPwPending: null, wifiPwPosting: false, wifiPwPostAt: 0, wifiPwInitiated: false, wifiRejoin: null,
   sheetSeq: 0,
+  storageEnableAt: 0, storageAdmin: { phase: null, error: '' }, storageSheetSig: '',
+  tailscalePendingAt: 0,
 };
 
 /* ---------- mock (pre-hardware demo) ---------- */
@@ -101,6 +117,7 @@ const MOCK = {
     { ssid: 'Airport_WiFi', bars: 1, locked: true },
   ],
   update: { available: false, count: 0, running: false },
+  storage: freshStorage(),
 };
 
 function refreshMockProtection() {
@@ -223,7 +240,58 @@ function mockApi(op, body) {
     if (m.vpn.active === b.id) { m.vpn.active = null; m.vpn.connected = false; }
     if (m.vpn.failed_id === b.id) { m.vpn.failed_id = null; m.vpn.error = null; }
     syncMockVpn(m.vpn);
-  }   else if (op === 'walkthrough.done') m.walkthrough_done = true;
+  } else if (op === 'storage.enable') {
+    const s = m.storage;
+    if (!s.present || !s.device || b.device !== s.device || b.confirm !== 'erase'
+      || (b.size != null && Number(b.size) !== Number(s.size))) {
+      return { error: 'storage', hint: 'That USB stick changed — close this and try again.' };
+    }
+    s.extroot.state = 'formatting'; s.extroot.busy = 'format'; s.extroot.error = null;
+    s.extroot.configured = false; s.extroot.active = false;
+    setTimeout(() => {
+      m.storage.extroot.busy = null; m.storage.extroot.state = 'reboot_required';
+      m.storage.extroot.configured = true; m.storage.extroot.active = false;
+    }, 1200);
+    return { ok: true, queued: true };
+  } else if (op === 'storage.disable') {
+    const ex = m.storage.extroot;
+    ex.error = null; ex.busy = null;
+    ex.state = 'reboot_required';
+    return { ok: true, queued: true };
+  } else if (op === 'extras.install') {
+    if (b.name !== 'tailscale') return { error: 'storage', hint: 'That extra isn’t available.' };
+    if (m.state !== 'ONLINE') return { error: 'online', hint: 'No internet — connect Travel Cat to Wi-Fi first to download Tailscale (10 MB).' };
+    if (!m.storage.extroot.active) return { error: 'storage', hint: 'Extra storage isn’t active yet — restart Travel Cat first.' };
+    m.storage.extroot.busy = 'install'; m.storage.extroot.error = null;
+    const t = m.storage.extras.tailscale;
+    t.error = null; t.state = 'connecting';
+    setTimeout(() => {
+      m.storage.extroot.busy = null;
+      t.installed = true; t.enabled = true; t.connected = false;
+      t.state = 'needs_login'; t.auth_url = 'https://login.tailscale.com/a/demo-login';
+    }, 900);
+    return { ok: true, queued: true };
+  } else if (op === 'extras.connect') {
+    if (b.name !== 'tailscale') return { error: 'storage', hint: 'That extra isn’t available.' };
+    const t = m.storage.extras.tailscale;
+    if (!t.installed && t.state === 'not_installed') return { error: 'storage', hint: 'Tailscale isn’t added yet.' };
+    if (m.state !== 'ONLINE') return { error: 'online', hint: 'No internet — connect Travel Cat to Wi-Fi first to download Tailscale (10 MB).' };
+    t.error = null; t.state = 'connecting'; t.auth_url = null;
+    setTimeout(() => { t.state = 'needs_login'; t.auth_url = 'https://login.tailscale.com/a/demo-login'; }, 600);
+    return { ok: true, queued: true };
+  } else if (op === 'extras.disconnect') {
+    if (b.name !== 'tailscale') return { error: 'storage', hint: 'That extra isn’t available.' };
+    const t = m.storage.extras.tailscale;
+    t.connected = false; t.enabled = false; t.state = t.installed ? 'installed' : 'not_installed';
+    t.auth_url = null; t.error = null;
+    return { ok: true, queued: true };
+  } else if (op === 'extras.remove') {
+    if (b.name !== 'tailscale') return { error: 'storage', hint: 'That extra isn’t available.' };
+    m.storage.extroot.busy = null;
+    m.storage.extras.tailscale = { installed: false, connected: false, enabled: false,
+      state: 'not_installed', auth_url: null, error: null };
+    return { ok: true, queued: true };
+  } else if (op === 'walkthrough.done') m.walkthrough_done = true;
   else if (op === 'rename') m.family_name = b.family_name || null;
   else if (op === 'tier.set') m.tier = b.tier;
   else if (op === 'led.set') m.led_night = !!b.night;
@@ -515,7 +583,13 @@ function enterDemo() {
 }
 
 async function api(op, body) {
-  if (S.demo) return mockApi(op, body);
+  if (S.demo) {
+    const data = mockApi(op, body);
+    if (data && data.error) {
+      const e = new Error(data.error); e.code = data.error; e.data = data; throw e;
+    }
+    return data;
+  }
   const opts = op === 'state'
     ? { method: 'GET', cache: 'no-store' }
     : { method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) };
@@ -537,6 +611,51 @@ async function api(op, body) {
     const e = new Error(data.error); e.code = data.error; e.data = data; throw e;
   }
   return data;
+}
+
+function normalizeStorage(raw) {
+  const base = freshStorage();
+  const s = raw && typeof raw === 'object' ? raw : {};
+  const ex = s.extroot && typeof s.extroot === 'object' ? s.extroot : {};
+  const extras = s.extras && typeof s.extras === 'object' ? s.extras : {};
+  const ts = extras.tailscale && typeof extras.tailscale === 'object' ? extras.tailscale : {};
+  const ag = extras.adguardhome && typeof extras.adguardhome === 'object' ? extras.adguardhome : {};
+  const states = ['none', 'offer', 'formatting', 'reboot_required', 'active', 'missing', 'error'];
+  const tsStates = ['not_installed', 'installed', 'connecting', 'needs_login', 'connected', 'error'];
+  const tsState = tsStates.includes(ts.state) ? ts.state
+    : ts.connected ? 'connected' : ts.installed ? 'installed' : 'not_installed';
+  const installed = ts.installed === true || tsState === 'installed'
+    || tsState === 'needs_login' || tsState === 'connected';
+  const connected = ts.connected === true || tsState === 'connected';
+  const enabled = ts.enabled === true || connected || tsState === 'connecting' || tsState === 'needs_login';
+  const authUrl = typeof ts.auth_url === 'string' && ts.auth_url ? ts.auth_url
+    : (typeof ts.login_url === 'string' && ts.login_url ? ts.login_url : null);
+  const qr = typeof ts.qr === 'string' && ts.qr ? ts.qr
+    : (typeof ts.qr_url === 'string' && ts.qr_url ? ts.qr_url
+    : (typeof ts.qr_data === 'string' && ts.qr_data ? ts.qr_data : null));
+  return {
+    present: !!s.present,
+    device: typeof s.device === 'string' && s.device ? s.device : null,
+    model: typeof s.model === 'string' && s.model ? s.model : null,
+    size: Math.max(0, Number(s.size) || 0),
+    extroot: {
+      configured: !!ex.configured,
+      active: !!ex.active,
+      state: states.includes(ex.state) ? ex.state : base.extroot.state,
+      label: typeof ex.label === 'string' ? ex.label : base.extroot.label,
+      uuid: typeof ex.uuid === 'string' && ex.uuid ? ex.uuid : null,
+      free: Math.max(0, Number(ex.free) || 0),
+      error: typeof ex.error === 'string' && ex.error ? ex.error : null,
+      busy: ex.busy === 'format' || ex.busy === 'install' ? ex.busy : null,
+    },
+    extras: {
+      tailscale: {
+        installed, connected, enabled, state: tsState, auth_url: authUrl,
+        error: typeof ts.error === 'string' && ts.error ? ts.error : null, qr,
+      },
+      adguardhome: { installed: !!ag.installed, running: !!ag.running },
+    },
+  };
 }
 
 function applyState(st) {
@@ -575,6 +694,7 @@ function applyState(st) {
   S.state.vpn = { connected: false, busy: false, error: null, active: null, state: 'off', failed_id: null, profiles: [],
     ...vpnIn, action: { id: null, type: null, status: 'idle', profile_id: null, error: null, ...actionIn } };
   if (!Array.isArray(S.state.vpn.profiles)) S.state.vpn.profiles = [];
+  S.state.storage = normalizeStorage(S.state.storage);
   S.loaded = true;
   S.connLost = false;
 
@@ -648,11 +768,14 @@ let pollTimer = 0;
 let ticking = false;
 function pollDelay() {
   const vpn = S.state.vpn || {};
+  const ex = (S.state.storage && S.state.storage.extroot) || {};
   return (U.pendingJoin || U.joinRetry || U.wtDoneAt || U.wifiPwPending || S.state.joining
     || U.protUpdating || U.protMsg || U.vpnActionBusy
     || (S.state.blocklist && S.state.blocklist.busy)
     || (vpn.action && vpn.action.status === 'busy')
-    || vpn.busy || vpn.state === 'connecting' || (vpn.active && !vpn.connected)) ? JOIN_POLL_MS : POLL_MS;
+    || vpn.busy || vpn.state === 'connecting' || (vpn.active && !vpn.connected)
+    || ex.busy || U.storageEnableAt || U.tailscalePendingAt
+    || (U.sheet && U.sheet.type === 'storage' && U.storageAdmin && U.storageAdmin.phase)) ? JOIN_POLL_MS : POLL_MS;
 }
 function schedulePoll(ms) {
   clearTimeout(pollTimer);
@@ -723,10 +846,12 @@ function render() {
   renderNetworks(st);
   renderDns(st);
   renderSettings(st);
+  renderStorage(st);
   renderInstall();
   renderUpdateBanner(st);
   renderConn();
   renderUpdateSheet();
+  renderStorageSheet();
 }
 
 function renderStatus(st) {
@@ -1882,28 +2007,29 @@ function renderUpdateSheet() {
 }
 
 /* ---------- reboot / forget ---------- */
+async function startReboot() {
+  U.uptimeBefore = Number(S.state.uptime) || 0;
+  U.rebootAt = Date.now();
+  U.rebooting = true;
+  U.sawOffline = false;
+  go('#home');
+  render();
+  try {
+    await api('reboot', {});
+  } catch (err) {
+    U.rebooting = false;
+    render();
+    toast('Couldn’t restart Travel Cat — try again.');
+  }
+}
+
 function openRebootSheet() {
   openSheet({
     type: 'reboot',
     title: 'Restart Travel Cat?',
     body: [el('p', { class: 'sheet-text' }, 'Everything pauses for about 30 seconds, then Travel Cat comes back on its own. Your networks and settings stay put.')],
     actions: [
-      { label: 'Restart now', kind: 'primary', onClick: async () => {
-        closeSheet();
-        U.uptimeBefore = Number(S.state.uptime) || 0;
-        U.rebootAt = Date.now();
-        U.rebooting = true;
-        U.sawOffline = false;
-        go('#home');
-        render();
-        try {
-          await api('reboot', {});
-        } catch (err) {
-          U.rebooting = false;
-          render();
-          toast('Couldn’t restart Travel Cat — try again.');
-        }
-      } },
+      { label: 'Restart now', kind: 'primary', onClick: () => { closeSheet(); startReboot(); } },
       { label: 'Cancel', kind: 'ghost', onClick: closeSheet },
     ],
   });
@@ -2037,8 +2163,12 @@ function openForgetVpnSheet(p) {
   }
 }
 
-async function toggleVpnProfile(p, wasActive) {
+async function toggleVpnProfile(p, wasActive, skipTailscaleCheck) {
   if (U.vpnActionBusy) return;
+  if (!wasActive && !skipTailscaleCheck && tailscaleActive(S.state)) {
+    openTailscaleVpnConflictSheet(p);
+    return;
+  }
   U.vpnActionBusy = p.id;
   U.vpnErr = '';
   clearTimeout(U.vpnErrTimer);
@@ -2330,6 +2460,620 @@ function openHomeVpnSheet() {
   }
 }
 
+/* ---------- extra storage (USB extroot) + Tailscale extra ---------- */
+function formatBytes(n) {
+  const v = Math.max(0, Number(n) || 0);
+  const GB = 1e9, MB = 1e6;
+  if (v >= GB) {
+    const x = Math.round((v / GB) * 10) / 10;
+    return `${Number.isInteger(x) ? x.toFixed(0) : x.toFixed(1)} GB`;
+  }
+  if (v >= MB) return `${Math.round(v / MB)} MB`;
+  if (v >= 1000) return `${Math.round(v / 1000)} KB`;
+  return `${Math.round(v)} B`;
+}
+
+function storageErrorText(raw, code) {
+  const s = String(raw || '').trim();
+  const c = String(code || '').toLowerCase();
+  if (c === 'online' || /no internet|connect travel cat to wi-fi|wi-fi first|offline/i.test(s)) {
+    return 'No internet — connect Travel Cat to Wi-Fi first to download Tailscale (10 MB).';
+  }
+  if (/could not be formatted|couldn.t be formatted|format|mkfs|mke2fs|erase/i.test(s)) {
+    return 'That stick could not be formatted — try another USB stick.';
+  }
+  if (/too small|\bsize\b|1 ?gib/i.test(s)) {
+    return 'That USB stick is too small — use one with at least 1 GB of storage.';
+  }
+  if (/too big|not a usb|not usb|removable|computer|refus/i.test(s)) {
+    return 'Travel Cat can’t use that device as a USB stick — try another USB stick.';
+  }
+  if (/unmount|mounted|busy|lock/i.test(s)) return 'That stick is busy — wait a moment and try again.';
+  if (/tailscale|apk|install|package|packet/i.test(s)) {
+    return 'Tailscale didn’t install — check the internet connection and try again.';
+  }
+  if (/remove|uninstall/i.test(s)) return 'Tailscale couldn’t be removed — try again.';
+  if (/changed|disconnected|not connected|unplugged/i.test(s)) {
+    return 'That USB stick changed or was unplugged — plug it in and try again.';
+  }
+  if (s && /\s/.test(s) && /[a-z]/i.test(s)) {
+    return /[.!?]$/.test(s) ? s : `${s}.`;
+  }
+  return 'Something went wrong with the USB stick — try again or use another stick.';
+}
+
+function storageErrMessage(err) {
+  if (!err) return '';
+  if (err.offline || err.code === 'offline' || err.code === 'unreachable') {
+    return 'Can’t reach Travel Cat right now — try again in a moment.';
+  }
+  const hint = err.data && typeof err.data.hint === 'string' ? err.data.hint : '';
+  return storageErrorText(hint || err.message || '', err.code || '');
+}
+
+function storageView(st) {
+  const s = (st && st.storage && typeof st.storage === 'object') ? st.storage : freshStorage();
+  const ex = (s.extroot && typeof s.extroot === 'object') ? s.extroot : freshStorage().extroot;
+  const present = !!s.present;
+  const pendingEnable = !!(U.storageEnableAt && Date.now() - U.storageEnableAt < 20000);
+  let state;
+  if (ex.busy === 'format' || ex.state === 'formatting') state = 'formatting';
+  else if (ex.error) state = 'error';
+  else if (ex.state === 'reboot_required') state = 'reboot_required';
+  else if (ex.configured && ex.active) state = 'active';
+  else if (ex.configured && !ex.active) state = present ? 'reboot_required' : 'missing';
+  else if (pendingEnable) state = 'formatting';
+  else if (present) state = 'offer';
+  else state = 'none';
+  if (state === 'active' || state === 'error') U.storageEnableAt = 0;
+  return {
+    s, ex, present, state,
+    device: s.device || null, model: s.model || null, size: Number(s.size) || 0,
+    free: Number(ex.free) || 0, configured: !!ex.configured, active: !!ex.active,
+    busy: ex.busy || null, error: ex.error || null, label: ex.label || 'travelcat-extroot',
+    stopping: state === 'reboot_required' && !!ex.active,
+  };
+}
+
+function tailscaleInfo(st) {
+  const s = (st && st.storage && typeof st.storage === 'object') ? st.storage : freshStorage();
+  const ex = s.extroot || {};
+  const extras = s.extras || {};
+  const t = extras.tailscale || {};
+  const state = t.state || (t.connected ? 'connected' : t.installed ? 'installed' : 'not_installed');
+  const pending = !!(U.tailscalePendingAt && Date.now() - U.tailscalePendingAt < 15000
+    && !t.error && !t.connected && !t.auth_url && !(t.installed && state === 'needs_login'));
+  if (t.error || t.connected || t.auth_url || (t.installed && state === 'needs_login')) U.tailscalePendingAt = 0;
+  const busy = ex.busy === 'install' || state === 'connecting' || pending;
+  return {
+    installed: !!t.installed, connected: !!t.connected, enabled: !!t.enabled,
+    state, authUrl: t.auth_url || null, qr: t.qr || null, error: t.error || null,
+    busy, installing: ex.busy === 'install' || (pending && !t.installed),
+  };
+}
+
+function tailscaleActive(st) {
+  const t = tailscaleInfo(st);
+  return t.connected || t.enabled;
+}
+
+function renderStorage(st) {
+  const v = storageView(st);
+  const row = $('#row-storage');
+  if (row) {
+    const tone = v.state === 'active' ? 'on'
+      : (v.state === 'missing' || v.state === 'reboot_required' || v.state === 'formatting') ? 'warn'
+      : v.state === 'error' ? 'error' : 'none';
+    if (row.dataset.tone !== tone) row.dataset.tone = tone;
+  }
+  const errText = v.state === 'error' ? storageErrorText(v.error || '') : '';
+  let label = 'Extra storage';
+  let sub = 'No USB stick plugged in';
+  if (v.state === 'offer') {
+    label = 'Add features with this USB stick';
+    sub = `${v.model || 'USB stick'} · ${formatBytes(v.size)}`;
+  } else if (v.state === 'formatting') {
+    label = 'Setting up your USB stick…';
+    sub = 'Keep it plugged in and powered on';
+  } else if (v.state === 'reboot_required') {
+    label = v.stopping ? 'Restart to finish stopping extras' : 'Restart to turn on extras';
+    sub = v.stopping ? 'Tap to finish — nothing on the stick is erased' : 'USB stick is ready — restart Travel Cat to finish';
+  } else if (v.state === 'active') {
+    label = 'Extra storage active';
+    sub = `${v.model ? v.model + ' · ' : ''}${v.free > 0 ? formatBytes(v.free) + ' free' : 'free space unknown'}`;
+  } else if (v.state === 'missing') {
+    label = 'USB stick disconnected';
+    sub = 'Extras are off — plug it back in and restart Travel Cat';
+  } else if (v.state === 'error') {
+    label = 'Extra storage needs attention';
+    sub = errText;
+  }
+  setText($('#storage-label'), label);
+  setText($('#storage-sub'), sub);
+
+  const banner = $('#storage-banner');
+  if (!banner) return;
+  let show = false, bTitle = '', bSub = '';
+  if (v.state === 'missing') {
+    show = true; bTitle = 'USB stick disconnected — extras are off'; bSub = 'Plug it back in and restart Travel Cat';
+  } else if (v.state === 'reboot_required') {
+    show = true;
+    bTitle = v.stopping ? 'Restart to finish stopping extras' : 'Restart to turn on extras';
+    bSub = 'Tap for Restart Travel Cat';
+  } else if (v.state === 'formatting') {
+    show = true; bTitle = 'Setting up your USB stick…'; bSub = 'Keep it plugged in — tap to watch';
+  } else if (v.state === 'error') {
+    show = true; bTitle = 'Extra storage needs attention'; bSub = errText;
+  }
+  setHidden(banner, !show);
+  if (show) {
+    setText($('#storage-banner-title'), bTitle);
+    setText($('#storage-banner-sub'), bSub);
+  }
+}
+
+function storageActButton(spec) {
+  const kindClass = spec.kind === 'primary' ? 'btn-primary' : spec.kind === 'danger' ? 'btn-danger' : spec.kind === 'ghost' ? 'btn-ghost' : '';
+  const b = el('button', {
+    type: 'button', class: `btn ${kindClass}`.trim(), id: spec.id || null, disabled: !!spec.disabled,
+  }, spec.label);
+  b.addEventListener('click', spec.fn);
+  return b;
+}
+
+function openStorageSheet() {
+  U.storageSheetSig = '';
+  openSheet({
+    type: 'storage',
+    title: 'Extra storage',
+    body: [el('div', { id: 'storage-sheet-body', class: 'sheet-stack storage-sheet-body', 'aria-live': 'polite' })],
+    actions: [],
+  });
+  renderStorageSheet();
+}
+
+function storageSpinnerRow(msg, id) {
+  return el('div', { class: 'sheet-spinner-row', id: id || null, role: 'status', 'aria-live': 'polite' },
+    el('div', { class: 'spinner', 'aria-hidden': 'true' }),
+    el('span', { class: 'sheet-status' }, msg));
+}
+
+function renderStorageSheet() {
+  if (!U.sheet || U.sheet.type !== 'storage') return;
+  const bodyEl = $('#storage-sheet-body');
+  const actionsEl = $('#sheet-actions');
+  if (!bodyEl || !actionsEl) return;
+  const v = storageView(S.state);
+  const ts = tailscaleInfo(S.state);
+  const online = S.state.state === 'ONLINE';
+  const adminPhase = U.storageAdmin && U.storageAdmin.phase;
+  const adminErr = (U.storageAdmin && U.storageAdmin.error) || '';
+  const sig = JSON.stringify([adminPhase, adminErr, v.state, v.device, v.model, v.size, v.free, v.error,
+    v.busy, v.active, ts.installed, ts.connected, ts.enabled, ts.state, ts.busy, ts.authUrl, ts.error,
+    ts.qr, online]);
+  if (U.storageSheetSig === sig) return;
+  U.storageSheetSig = sig;
+
+  const nodes = [];
+  const acts = [];
+  const act = (label, kind, id, fn, disabled) => acts.push({ label, kind, id, fn, disabled: !!disabled });
+  const p = (cls, ...kids) => el('p', { class: cls }, ...kids);
+  let title = 'Extra storage';
+  let busyView = false;
+
+  if (adminPhase) {
+    title = 'One quick switch';
+    busyView = true;
+    if (adminPhase === 'wait') {
+      nodes.push(p('sheet-text', 'Flip the switch on the side of Travel Cat to allow formatting this USB stick. It unlocks for 60 seconds.'));
+      nodes.push(el('p', { class: 'sheet-status', id: 'storage-admin-wait', role: 'status' }, 'Waiting for the side switch…'));
+      act('Cancel', 'ghost', 'storage-admin-cancel', () => closeSheet());
+    } else {
+      nodes.push(storageSpinnerRow('Unlocked — setting up your USB stick…', 'storage-admin-wait'));
+      act('Setting up…', 'primary', 'storage-admin-sending', () => {}, true);
+    }
+  } else if (v.state === 'none') {
+    title = 'Extra storage';
+    nodes.push(p('sheet-text', 'No USB stick plugged in.'));
+    nodes.push(p('sheet-text', 'Plug a USB stick into Travel Cat to add extra storage for optional extras. The USB stick uses Travel Cat’s only USB port.'));
+    nodes.push(p('sheet-text', 'Nothing happens automatically — Travel Cat never formats or erases a stick on its own.'));
+    act('Close', 'ghost', 'storage-close', () => closeSheet());
+  } else if (v.state === 'offer') {
+    title = 'Add features with this USB stick';
+    nodes.push(el('p', { class: 'storage-stick-line', id: 'storage-stick-line' }, `${v.model || 'USB stick'} · ${formatBytes(v.size)}`));
+    nodes.push(p('inline-note warn', el('b', {}, 'Everything on this stick will be erased.'), ' Travel Cat will format it to add extra storage.'));
+    nodes.push(p('sheet-text', 'The USB stick uses Travel Cat’s only USB port. Keep it plugged in and Travel Cat powered on while it works.'));
+    nodes.push(p('sheet-text', 'Travel Cat will restart to finish. Nothing happens automatically — nothing is erased until you tap Erase & enable.'));
+    nodes.push(p('sheet-text', 'You’ll flip the switch on the side of Travel Cat to allow formatting.'));
+    act('Erase & enable', 'danger', 'storage-erase-confirm', () => beginStorageEnableFlow());
+    act('Cancel', 'ghost', 'storage-cancel', () => closeSheet());
+  } else if (v.state === 'formatting') {
+    title = 'Setting up your USB stick';
+    busyView = true;
+    nodes.push(storageSpinnerRow('Setting up your USB stick…', 'storage-busy'));
+    nodes.push(p('sheet-text', 'Erasing the stick and getting it ready for extra storage. This can take a minute — keep the stick plugged in and Travel Cat powered on.'));
+    nodes.push(p('sheet-text', 'The USB stick uses Travel Cat’s only USB port. Travel Cat will restart to finish when it’s ready.'));
+    act('Close', 'ghost', 'storage-close', () => closeSheet());
+  } else if (v.state === 'reboot_required') {
+    if (v.stopping) {
+      title = 'Restart to finish';
+      nodes.push(p('sheet-text', 'Travel Cat will restart to finish stopping extra storage and its extras. Nothing on the USB stick is erased.'));
+    } else {
+      title = 'Restart to turn on extras';
+      nodes.push(p('sheet-text', 'The USB stick is ready. Travel Cat will restart to finish — about 30 seconds.'));
+    }
+    nodes.push(p('sheet-text', 'Keep the stick plugged in while Travel Cat restarts. The USB stick uses Travel Cat’s only USB port.'));
+    if (v.model) nodes.push(p('storage-stick-line', `${v.model} · ${formatBytes(v.size)}`));
+    act('Restart Travel Cat', 'primary', 'storage-restart', () => { closeSheet(); startReboot(); });
+    act('Close', 'ghost', 'storage-close', () => closeSheet());
+  } else if (v.state === 'active') {
+    title = 'Extra storage';
+    const freeTxt = v.free > 0 ? `${formatBytes(v.free)} free` : 'free space unknown';
+    nodes.push(el('p', { class: 'storage-active-line sheet-status', id: 'storage-active-line' }, `Extra storage active · ${freeTxt}`));
+    nodes.push(el('p', { class: 'storage-stick-line', id: 'storage-stick-line' }, `${v.model || 'USB stick'} · ${formatBytes(v.size)}`));
+    nodes.push(p('sheet-text', 'Keep the stick plugged in while Travel Cat is on. The USB stick uses Travel Cat’s only USB port. If you unplug it while Travel Cat is on, extras turn off until you plug it back in and restart.'));
+    nodes.push(el('h3', { class: 'group-title', id: 'storage-extras-heading' }, 'Extras'));
+
+    const card = el('div', { class: 'vpn-profile', id: 'storage-tailscale', 'aria-labelledby': 'storage-tailscale-name' });
+    const tsLabel = ts.busy
+      ? (ts.installed || ts.state === 'needs_login' ? 'Connecting…' : 'Adding…')
+      : ts.connected ? 'Connected'
+      : ts.state === 'needs_login' ? 'Needs sign-in'
+      : ts.installed ? 'Added'
+      : ts.error ? 'Didn’t work'
+      : 'Not added';
+    const tsStatusCls = 'vpn-status' + (ts.connected ? ' on' : ts.error ? ' bad' : (ts.busy || ts.installed || ts.state === 'needs_login') ? ' wait' : '');
+    card.append(el('div', { class: 'vpn-head' },
+      el('span', { class: 'vpn-name', id: 'storage-tailscale-name' }, 'Tailscale'),
+      el('span', { class: 'vpn-provider' }, 'Experimental'),
+      el('span', { class: tsStatusCls, id: 'storage-tailscale-status' }, tsLabel)));
+    card.append(el('p', { class: 'vpn-meta', id: 'storage-tailscale-caveat' },
+      'Optional and experimental. Needs internet (downloads 10 MB). This uses a lot of Travel Cat’s memory and may make it slow. Home VPN and Mullvad work without a USB stick.'));
+    if (ts.busy) {
+      card.append(storageSpinnerRow(ts.installed || ts.state === 'needs_login'
+        ? 'Connecting Tailscale… Keep Travel Cat online.'
+        : 'Adding Tailscale… Keep Travel Cat online and powered on.', 'storage-tailscale-busy'));
+    }
+    if (ts.error) {
+      card.append(el('p', { class: 'vpn-profile-err', id: 'storage-tailscale-error', role: 'alert' }, storageErrorText(ts.error)));
+    }
+    if (ts.connected) {
+      card.append(el('p', { class: 'vpn-meta', id: 'storage-tailscale-state' },
+        'Tailscale is connected. Remote access is on — it may use a lot of memory and slow Travel Cat.'));
+    } else if (ts.installed || ts.state === 'needs_login') {
+      if (ts.authUrl) {
+        card.append(el('p', { class: 'vpn-meta' }, 'Open this sign-in link in your browser to approve Travel Cat:'));
+        card.append(el('p', { class: 'storage-auth-url', id: 'storage-auth-url' }, ts.authUrl));
+        if (/^https?:\/\//i.test(ts.authUrl)) {
+          card.append(el('a', {
+            class: 'btn', id: 'storage-auth-link', href: ts.authUrl,
+            target: '_blank', rel: 'noopener noreferrer',
+          }, 'Open sign-in link'));
+        }
+        if (ts.qr && (/^data:image\/(png|jpeg|webp|svg\+xml);/i.test(ts.qr) || ts.qr.startsWith('/'))) {
+          card.append(el('img', { class: 'storage-qr', id: 'storage-auth-qr', src: ts.qr, alt: 'Tailscale sign-in QR code', width: '148', height: '148' }));
+          card.append(el('p', { class: 'storage-qr-note' }, 'Or scan this code with your phone.'));
+        }
+        card.append(el('p', { class: 'vpn-meta' }, 'The screen updates on its own after you approve Travel Cat.'));
+      } else if (!ts.busy) {
+        card.append(el('p', { class: 'vpn-meta', id: 'storage-tailscale-state' },
+          'Tailscale is added. Tap Connect Tailscale to get a sign-in link.'));
+      }
+    }
+    const cardActs = el('div', { class: 'storage-extra-actions' });
+    if (ts.connected) {
+      const dis = el('button', {
+        type: 'button', class: 'btn btn-ghost', id: 'storage-disconnect-tailscale', disabled: ts.busy,
+      }, 'Disconnect Tailscale');
+      dis.addEventListener('click', disconnectTailscale);
+      const rem = el('button', {
+        type: 'button', class: 'btn btn-ghost btn-forget', id: 'storage-remove-tailscale', disabled: ts.busy,
+      }, 'Remove Tailscale');
+      rem.addEventListener('click', openTailscaleRemoveSheet);
+      cardActs.append(dis, rem);
+    } else if (ts.installed || ts.state === 'needs_login') {
+      const conn = el('button', {
+        type: 'button', class: 'btn btn-primary', id: 'storage-connect-tailscale', disabled: ts.busy,
+      }, ts.busy ? 'Connecting…' : 'Connect Tailscale');
+      conn.addEventListener('click', openTailscaleSheet);
+      const rem = el('button', {
+        type: 'button', class: 'btn btn-ghost btn-forget', id: 'storage-remove-tailscale', disabled: ts.busy,
+      }, 'Remove Tailscale');
+      rem.addEventListener('click', openTailscaleRemoveSheet);
+      cardActs.append(conn, rem);
+    } else {
+      const add = el('button', {
+        type: 'button', class: 'btn btn-primary', id: 'storage-add-tailscale', disabled: ts.busy,
+      }, ts.busy ? 'Adding…' : 'Add Tailscale');
+      add.addEventListener('click', openTailscaleSheet);
+      cardActs.append(add);
+    }
+    card.append(cardActs);
+    nodes.push(card);
+
+    act('Restart Travel Cat', 'plain', 'storage-restart-sheet', openRebootSheet, ts.busy);
+    act('Stop using this stick', 'plain', 'storage-stop', openStorageStopSheet, ts.busy);
+    act('Close', 'ghost', 'storage-close', () => closeSheet());
+  } else if (v.state === 'missing') {
+    title = 'USB stick disconnected';
+    nodes.push(p('inline-note warn', el('b', {}, 'USB stick disconnected — extras are off.'), ' Plug it back in and restart Travel Cat.'));
+    nodes.push(p('sheet-text', 'Travel Cat still works normally for Wi-Fi and protection.'));
+    nodes.push(p('sheet-text', 'Nothing on the USB stick is erased — it’s just not connected right now.'));
+    nodes.push(p('sheet-text', 'Keep the stick plugged in while Travel Cat is on. The USB stick uses Travel Cat’s only USB port.'));
+    act('Restart Travel Cat', 'primary', 'storage-restart', () => { closeSheet(); startReboot(); });
+    act('Close', 'ghost', 'storage-close', () => closeSheet());
+  } else {
+    title = 'Extra storage needs attention';
+    const errTxt = storageErrorText(v.error || '');
+    nodes.push(el('p', { class: 'inline-note error', id: 'storage-error-text', role: 'alert' }, errTxt));
+    nodes.push(p('sheet-text', 'Nothing happens on its own — you can try again or use another USB stick.'));
+    if (v.present && v.device) {
+      nodes.push(el('p', { class: 'storage-stick-line', id: 'storage-stick-line' }, `${v.model || 'USB stick'} · ${formatBytes(v.size)}`));
+      act('Erase & try again', 'danger', 'storage-retry-enable', () => beginStorageEnableFlow());
+    } else if (v.configured) {
+      act('Restart Travel Cat', 'primary', 'storage-restart', () => { closeSheet(); startReboot(); });
+    }
+    act('Close', 'ghost', 'storage-close', () => closeSheet());
+  }
+
+  setText($('#sheet-title'), title);
+  bodyEl.replaceChildren(...nodes);
+  if (busyView) bodyEl.setAttribute('aria-busy', 'true'); else bodyEl.removeAttribute('aria-busy');
+  actionsEl.replaceChildren(...acts.map(storageActButton));
+  setSheetError(adminPhase ? '' : adminErr);
+}
+
+async function beginStorageEnableFlow() {
+  if (!U.sheet || U.sheet.type !== 'storage' || (U.storageAdmin && U.storageAdmin.phase)) return;
+  const v = storageView(S.state);
+  if (!v.present || !v.device) {
+    U.storageAdmin = { phase: null, error: 'That USB stick is no longer connected. Plug it in and try again.' };
+    U.storageSheetSig = '';
+    renderStorageSheet();
+    return;
+  }
+  const seq = U.sheet.seq;
+  U.storageAdmin = { phase: 'wait', error: '' };
+  U.storageSheetSig = '';
+  renderStorageSheet();
+  const token = ++U.adminToken;
+  const until = Date.now() + 60000;
+  (async () => {
+    while (token === U.adminToken && Date.now() < until) {
+      if (!U.sheet || U.sheet.type !== 'storage' || U.sheet.seq !== seq) return;
+      let r = null;
+      try { r = await api('admin.request', {}); } catch (err) { await sleep(900); continue; }
+      if (token !== U.adminToken) return;
+      if (r && r.granted) {
+        if (!U.sheet || U.sheet.type !== 'storage' || U.sheet.seq !== seq) return;
+        U.storageAdmin = { phase: 'sending', error: '' };
+        U.storageSheetSig = '';
+        renderStorageSheet();
+        await postStorageEnable(seq, v);
+        return;
+      }
+      await sleep(900);
+    }
+    if (token === U.adminToken && U.sheet && U.sheet.type === 'storage' && U.sheet.seq === seq) {
+      U.storageAdmin = { phase: null, error: 'The side switch didn’t unlock formatting — flip it and tap Erase & enable.' };
+      U.storageSheetSig = '';
+      renderStorageSheet();
+    }
+  })();
+}
+
+async function postStorageEnable(seq, v) {
+  if (!U.sheet || U.sheet.type !== 'storage' || U.sheet.seq !== seq) return;
+  try {
+    await api('storage.enable', { device: v.device, size: v.size, confirm: 'erase' });
+  } catch (err) {
+    if (!U.sheet || U.sheet.type !== 'storage' || U.sheet.seq !== seq) return;
+    const msg = err && err.code === 'admin'
+      ? 'The unlock expired — flip the side switch again and tap Erase & enable.'
+      : (storageErrMessage(err) || 'That stick could not be formatted — try another USB stick.');
+    U.storageAdmin = { phase: null, error: msg };
+    U.storageSheetSig = '';
+    renderStorageSheet();
+    return;
+  }
+  U.storageAdmin = { phase: null, error: '' };
+  U.storageEnableAt = Date.now();
+  U.storageSheetSig = '';
+  renderStorageSheet();
+  tick();
+  schedulePoll(350);
+}
+
+function openStorageStopSheet() {
+  openSheet({
+    type: 'storage-stop',
+    title: 'Stop using this stick?',
+    body: [
+      el('p', { class: 'sheet-text' }, 'Travel Cat will go back to its built-in storage. Nothing on the USB stick is erased — you can use it again later.'),
+      el('p', { class: 'sheet-text' }, 'Extras on the stick, like Tailscale, will stop. Travel Cat may restart to finish.'),
+    ],
+    actions: [
+      { id: 'storage-disable-btn', label: 'Stop using this stick', kind: 'primary', onClick: stopUsingStorage },
+      { id: 'storage-disable-cancel', label: 'Cancel', kind: 'ghost', onClick: closeSheet },
+    ],
+  });
+}
+
+async function stopUsingStorage() {
+  const seq = U.sheet && U.sheet.seq;
+  const btn = $('#storage-disable-btn');
+  if (btn) btn.disabled = true;
+  setSheetError('');
+  try {
+    await api('storage.disable', {});
+  } catch (err) {
+    if (!U.sheet || U.sheet.seq !== seq) return;
+    if (btn) btn.disabled = false;
+    setSheetError(storageErrMessage(err) || 'Couldn’t stop using the stick — try again.');
+    return;
+  }
+  if (!U.sheet || U.sheet.seq !== seq) return;
+  closeSheet();
+  toast('Extra storage is stopping — restart Travel Cat to finish.', 2800);
+  await tick();
+  render();
+}
+
+function openTailscaleSheet() {
+  const ts = tailscaleInfo(S.state);
+  const online = S.state.state === 'ONLINE';
+  const vpnInfo = vpnUiState(S.state);
+  const activeVpn = vpnInfo.activeProf || vpnInfo.profiles.find((p) => p.active === true) || null;
+  const conflict = !!activeVpn;
+  const isConnect = ts.installed || ts.state === 'needs_login';
+  const title = isConnect ? 'Connect Tailscale' : 'Add Tailscale';
+  const body = [];
+  body.push(el('p', { class: 'sheet-text' }, 'Tailscale is an optional, experimental extra that runs on the USB stick.'));
+  body.push(el('p', { class: 'sheet-text' }, 'Needs internet (downloads 10 MB). This uses a lot of Travel Cat’s memory and may make it slow.'));
+  if (conflict) {
+    body.push(el('p', { class: 'inline-note warn', id: 'tailscale-vpn-warn' },
+      `Your ${activeVpn.name || 'VPN'} VPN is on. Tailscale and a VPN can’t run at the same time — Travel Cat will turn off ${activeVpn.name || 'that VPN'} first.`));
+  }
+  if (!online) {
+    body.push(el('p', { class: 'inline-note warn', id: 'tailscale-offline-note' },
+      'No internet — connect Travel Cat to Wi-Fi first to download Tailscale (10 MB).'));
+  }
+  body.push(el('p', { class: 'sheet-text' }, 'Keep the USB stick plugged in while Travel Cat is on. The USB stick uses Travel Cat’s only USB port. Nothing installs or connects until you tap.'));
+  const label = !online ? 'Connect to Wi-Fi first'
+    : conflict ? (isConnect ? 'Turn off VPN & connect Tailscale' : 'Turn off VPN & add Tailscale')
+    : (isConnect ? 'Connect Tailscale' : 'Add Tailscale');
+  const actions = [
+    { id: 'tailscale-install-btn', label, kind: 'primary', disabled: !online,
+      onClick: () => doTailscaleAction(conflict ? activeVpn : null, isConnect) },
+    { id: 'tailscale-cancel', label: 'Cancel', kind: 'ghost', onClick: closeSheet },
+  ];
+  if (!online) {
+    actions.splice(1, 0, {
+      id: 'tailscale-goto-wifi', label: 'Go to Wi-Fi networks', kind: 'ghost',
+      onClick: () => { closeSheet(); go('#networks'); },
+    });
+  }
+  openSheet({ type: 'tailscale-install', title, body, actions });
+  if (ts.error) setSheetError(storageErrorText(ts.error));
+}
+
+async function doTailscaleAction(activeVpn, isConnect) {
+  const seq = U.sheet && U.sheet.seq;
+  if (S.state.state !== 'ONLINE') {
+    setSheetError('No internet — connect Travel Cat to Wi-Fi first to download Tailscale (10 MB).');
+    return;
+  }
+  const btn = $('#tailscale-install-btn');
+  const origLabel = btn ? btn.textContent : '';
+  for (const b of $$('#sheet-actions button')) b.disabled = true;
+  if (btn) setText(btn, activeVpn ? 'Turning off VPN…' : (isConnect ? 'Connecting…' : 'Adding…'));
+  setSheetError('');
+  try {
+    if (activeVpn) {
+      await api('vpn.disconnect', {});
+      try { applyState(await api('state')); } catch (err) { /* poll catches up */ }
+    }
+    await api(isConnect ? 'extras.connect' : 'extras.install', { name: 'tailscale' });
+  } catch (err) {
+    if (!U.sheet || U.sheet.type !== 'tailscale-install' || U.sheet.seq !== seq) return;
+    for (const b of $$('#sheet-actions button')) { if (b.id !== 'tailscale-cancel') b.disabled = false; }
+    if (btn) setText(btn, origLabel);
+    const msg = err && err.code === 'online'
+      ? 'No internet — connect Travel Cat to Wi-Fi first to download Tailscale (10 MB).'
+      : (storageErrMessage(err) || 'Tailscale didn’t install — check the internet connection and try again.');
+    setSheetError(msg);
+    return;
+  }
+  if (!U.sheet || U.sheet.type !== 'tailscale-install' || U.sheet.seq !== seq) return;
+  U.tailscalePendingAt = Date.now();
+  U.storageSheetSig = '';
+  closeSheet();
+  openStorageSheet();
+  tick();
+  schedulePoll(300);
+}
+
+function openTailscaleRemoveSheet() {
+  openSheet({
+    type: 'storage-remove-extra',
+    title: 'Remove Tailscale?',
+    body: [
+      el('p', { class: 'sheet-text' }, 'Tailscale will be turned off and removed from the USB stick. Your Wi-Fi, protection and other settings stay.'),
+      el('p', { class: 'sheet-text' }, 'Extra storage stays set up on the stick — only Tailscale is removed. Nothing else on the stick is erased.'),
+      el('p', { class: 'sheet-text' }, 'Home VPN and Mullvad work without a USB stick if you need a VPN later.'),
+    ],
+    actions: [
+      { id: 'tailscale-remove-btn', label: 'Remove Tailscale', kind: 'danger', onClick: async () => {
+          const btn = $('#tailscale-remove-btn');
+          if (btn) btn.disabled = true;
+          setSheetError('');
+          try {
+            await api('extras.remove', { name: 'tailscale' });
+          } catch (err) {
+            if (btn) btn.disabled = false;
+            setSheetError(storageErrMessage(err) || 'Couldn’t remove Tailscale — try again.');
+            return;
+          }
+          U.tailscalePendingAt = 0;
+          closeSheet();
+          toast('Tailscale removed.', 2200);
+          await tick();
+          U.storageSheetSig = '';
+          openStorageSheet();
+        } },
+      { id: 'tailscale-remove-cancel', label: 'Cancel', kind: 'ghost', onClick: closeSheet },
+    ],
+  });
+}
+
+async function disconnectTailscale() {
+  const btn = $('#storage-disconnect-tailscale');
+  if (btn) btn.disabled = true;
+  setSheetError('');
+  try {
+    await api('extras.disconnect', { name: 'tailscale' });
+  } catch (err) {
+    if (btn) btn.disabled = false;
+    setSheetError(storageErrMessage(err) || 'Couldn’t disconnect Tailscale — try again.');
+    return;
+  }
+  U.tailscalePendingAt = 0;
+  toast('Tailscale disconnected.', 2200);
+  await tick();
+  U.storageSheetSig = '';
+  renderStorageSheet();
+  schedulePoll(350);
+}
+
+function openTailscaleVpnConflictSheet(p) {
+  openSheet({
+    type: 'vpn-tailscale-conflict',
+    title: 'Turn off Tailscale first?',
+    body: [
+      el('p', { class: 'sheet-text' }, 'Tailscale and a VPN can’t run at the same time on Travel Cat.'),
+      el('p', { class: 'sheet-text' }, `To connect ${p.name || 'this VPN'}, Travel Cat will turn off and remove Tailscale from the USB stick. Your VPN profile stays.`),
+    ],
+    actions: [
+      { id: 'vpn-conflict-btn', label: 'Turn off Tailscale & connect', kind: 'primary', onClick: async () => {
+          const btn = $('#vpn-conflict-btn');
+          if (btn) btn.disabled = true;
+          setSheetError('');
+          try {
+            await api('extras.remove', { name: 'tailscale' });
+          } catch (err) {
+            if (btn) btn.disabled = false;
+            setSheetError(storageErrMessage(err) || 'Couldn’t turn off Tailscale — try again.');
+            return;
+          }
+          U.tailscalePendingAt = 0;
+          closeSheet();
+          toggleVpnProfile(p, false, true);
+        } },
+      { id: 'vpn-conflict-cancel', label: 'Cancel', kind: 'ghost', onClick: closeSheet },
+    ],
+  });
+}
+
 /* ---------- install as app ---------- */
 let deferredPrompt = null;
 
@@ -2563,6 +3307,8 @@ function openSheet({ type, title, body, actions, focus }) {
   U.updateChecking = false;
   U.adminWaiting = false;
   U.updateStarting = false;
+  U.storageAdmin = { phase: null, error: '' };
+  U.storageSheetSig = '';
   U.sheetError = '';
   setText($('#sheet-title'), title || '');
   const bodyEl = $('#sheet-body');
@@ -2599,6 +3345,7 @@ function closeSheet() {
   U.adminWaiting = false;
   U.updateStarting = false;
   if (type === 'update') U.sawUpdateRunning = false;
+  if (type === 'storage') { U.storageAdmin = { phase: null, error: '' }; U.storageSheetSig = ''; }
   U.sheetError = '';
   $('#sheet-backdrop').hidden = true;
   if (!U.wtOpen) document.body.classList.remove('modal-open');
@@ -2647,6 +3394,8 @@ function wire() {
   $('#row-settings-dns').addEventListener('click', () => go('#dns'));
   $('#row-networks').addEventListener('click', () => go('#networks'));
   $('#row-settings').addEventListener('click', () => go('#settings'));
+  $('#row-storage').addEventListener('click', openStorageSheet);
+  $('#storage-banner').addEventListener('click', openStorageSheet);
   $('#row-install').addEventListener('click', installClick);
   $('#update-banner').addEventListener('click', openUpdateSheet);
 
