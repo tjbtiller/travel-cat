@@ -57,6 +57,8 @@ stage() {
   extract_rootfs "$IMG" "$B/pristine"   # (which starts from an empty directory)
   mkdir -p "$B/pristine/tc-sim/shims" "$B/pristine/tc-sim/mock"
   cp -a files/. "$B/pristine/"   # what the next build ships in place of the image's copies
+  grep -q -x /etc/travelcat/extras-state.json "$B/pristine/lib/upgrade/keep.d/travelcat" ||   # the overlay ships the extras record in the keep list
+    { echo "overlay keep list lacks /etc/travelcat/extras-state.json" >&2; exit 1; }
   # the unit's identity is gitignored (whatever the builder baked): read it from the image
   ID_HOST=$(jq -r .hostname "$B/pristine/etc/travelcat/unit.json")
   ID_SSID=$(jq -r .ssid "$B/pristine/etc/travelcat/unit.json")
@@ -548,7 +550,7 @@ newrom() {   # newrom <build> <pubkey marker>: a fresh ROM with this overlay —
   printf 'untrusted comment: marker\n%s\n' "$2" > "$B/rom/etc/travelcat/ota.pubkey"
 }
 ev() { sed -n "s/^$1=//p" <<<"$OUT"; }
-KEPT='etc/config/travelcat etc/config/travelmate etc/config/wireless etc/shadow etc/travelcat/ota-state.json etc/uci-defaults/10_disable_services '
+KEPT='etc/config/travelcat etc/config/travelmate etc/config/wireless etc/shadow etc/travelcat/extras-state.json etc/travelcat/ota-state.json etc/uci-defaults/10_disable_services '
 
 scenario_keep() {   # the image's own `sysupgrade -b` on a configured cat, unpacked on a new ROM, booted
   local mine; mine=$(my_build)
@@ -577,6 +579,10 @@ uci commit wireless
 sed -i 's|^root:[^:]*:|root:$1$abc$xyzhash:|' /etc/shadow
 rm -f /etc/rc.d/S20https-dns-proxy
 jq -n '{schema:1,pending:{target:2,from:1,started:1,boots:1,rollback:false},blocked:[],seen:null,last_check:5,last_applied:null,last_applied_version:null,outcome:null,problem:null}' > /etc/travelcat/ota-state.json
+# … and an extra it added from the private channel: the RECORD is the cat's (kept); the files are
+# not in the keep list on purpose — the new ROM's overlay replaces them and the next check restores them
+jq -n '{schema:1,installed:{demo:{version:"1.0.0",sha256:"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",installed:5}},seen:{},seen_at:5,last_check:5,outcome:"ok",problem:null,action:null}' > /etc/travelcat/extras-state.json
+mkdir -p /usr/lib/travelcat/extras/demo /etc/travelcat/extras/demo && echo x > /usr/lib/travelcat/extras/demo/lib.sh && echo y > /etc/travelcat/extras/demo/demo.conf
 /sbin/sysupgrade -b /tc-sim/mock/sysupgrade.tgz   # the image's real one, not the recording shim
 EOF
   cat > "$B/reboot.sh" <<'EOF'
@@ -605,6 +611,8 @@ echo "travelcat_dns=$(uci -q get dhcp.@dnsmasq[0].address | grep -o '/travel.cat
 echo "build=$(jq -r .build_id /etc/travelcat/version.json)"
 echo "key=$(sed -n 2p /etc/travelcat/ota.pubkey | cut -c1-16)"
 echo "pending=$(jq -c .pending /etc/travelcat/ota-state.json)"
+echo "extras=$(jq -c '{installed: (.installed | keys), version: .installed.demo.version}' /etc/travelcat/extras-state.json 2>/dev/null)"
+echo "extras_files=$([ -e /usr/lib/travelcat/extras/demo ] || [ -e /etc/travelcat/extras/demo ] && echo kept || echo gone)"
 echo "defaults=[$(ls /etc/uci-defaults | tr '\n' ' ')]"
 echo "schema=$(uci -q get travelcat.config.schema)"
 echo "doh_link=$([ -e /etc/rc.d/S20https-dns-proxy ] && echo yes || echo no)"
@@ -622,6 +630,8 @@ EOF
   ck "travel.cat exactly once, although the uci-defaults ran again" "$(ev travelcat_dns)" 1
   ck "version, key and pending marker are the NEW image's" "$(ev build) $(ev key) $(ev pending)" \
      "$(( mine + 100 )) NEW-ROM-KEY {\"target\":2,\"from\":1,\"started\":1,\"boots\":1,\"rollback\":false}"
+  ck "an extra's record rides over (the next check restores its files); the files themselves do not" "$(ev extras) $(ev extras_files)" \
+     '{"installed":["demo"],"version":"1.0.0"} gone'
   ck "every uci-defaults script of the new ROM ran again and was consumed" "$(ev defaults)" "[]"
   ck "…the schema stamp lives in the kept config" "$(ev schema)" 2
   ck "a service the owner switched off stays off" "$(ev doh_link)" no

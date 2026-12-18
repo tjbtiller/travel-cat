@@ -30,6 +30,8 @@ TICK=1 PROBE_EVERY=3 DOH_EVERY=3 SCAN_CACHE=4 JOIN_TIMEOUT=3 VPN_TIMEOUT=4 TAILS
 # The namespace, the qemu registration, the sandbox and the first-boot code are simulate-firstboot.sh's.
 # shellcheck source=tools/simulate-firstboot.sh
 source tools/simulate-firstboot.sh
+# shellcheck source=tools/extras-lib.sh
+. tools/extras-lib.sh   # the private extras channel as the host stages it (and ota-lib.sh: the release key, usign)
 sim_prologue "$@"
 B=$PWD/build/sim-tcstate
 
@@ -41,6 +43,13 @@ stage() {   # pristine: the image with this repo's files/ overlaid, first-booted
   extract_rootfs "$IMG" "$B/pristine"
   cp -a files/. "$B/pristine/"   # what the next build ships in place of the image's copies
   mkdir -p "$B/pristine/srv/media"
+  if [ ! -s "$TC_OTA_KEY" ]; then   # no release key here (another host): a throwaway pair, trusted by this sandbox only
+    TC_OTA_KEY=$B/test.sec; export TC_OTA_KEY
+    ota_usign -G -p "$B/pristine/etc/travelcat/ota.pubkey" -s "$TC_OTA_KEY" -c "simulate-tcstate throwaway key" >/dev/null
+    export TC_OTA_PUBKEY=$B/pristine/etc/travelcat/ota.pubkey
+  fi
+  grep -q -x /etc/travelcat/extras-state.json "$B/pristine/lib/upgrade/keep.d/travelcat" ||   # the overlay ships the extras record in the keep list
+    { echo "overlay keep list lacks /etc/travelcat/extras-state.json" >&2; exit 1; }
   # the unit's identity is gitignored (whatever the builder baked): read it from the image
   ID_CAT=$(jq -r .cat_name "$B/pristine/etc/travelcat/unit.json")
   ID_HOST=$(jq -r .hostname "$B/pristine/etc/travelcat/unit.json")
@@ -177,6 +186,14 @@ case $url in
 	else
 		exit 6
 	fi ;;
+*/travelcat/extras/*)
+	# The private extras channel (tc-extras): a static tree the host stages in $M/channel, found by the
+	# URL's last path segment — the real manifest, the real signature, the real archive. $M/extras-offline
+	# = the channel cannot be reached (a cat offline); a missing file is what -f makes of a 404.
+	[ -f "$M/extras-offline" ] && exit 7
+	p=${url##*/}
+	if [ -f "$M/channel/$p" ] && [ -n "$out" ]; then cp "$M/channel/$p" "$out"; exit 0; fi
+	exit 22 ;;
 *) exit 6 ;;
 esac
 if [ "$fixture" = 0 ]; then
@@ -1860,8 +1877,193 @@ scenario_library() {   # Library MVP: offer/format/active/upload/index/missing/r
   ck "re-prepare refusal erased nothing" "$(cat "$B/root/srv/media/Files/note.txt" 2>/dev/null)" "hello"
 }
 
+# ---- the private extras channel (tc-extras) ----------------------------------------------------------------
+xstat() { jq -r "$@" "$RUNH/extras-channel.json" 2>/dev/null; }   # what tc-api serves
+xfstate() { jq -r "$@" "$B/root/etc/travelcat/extras-state.json" 2>/dev/null; }   # the record on flash
+extras_fixture() {   # extras_fixture <version> [min-build] [notes]: the channel as the host stages it — a real
+  local ver=$1 min=${2:-0} notes=${3:-"A test extra"} root=$B/extras-payload n=demo   # bundle and manifest, signed with the release key
+  rm -rf "$root" "$MOCK/channel"; mkdir -p "$root/usr/lib/travelcat/extras/$n" "$root/etc/travelcat/extras/$n" "$root/www/travelcat/extras/$n" "$MOCK/channel"
+  printf '#!/bin/sh\n. /usr/lib/travelcat/extras/%s/lib.sh\ndemo_run\n' "$n" > "$root/usr/lib/travelcat/extras/$n/run.sh"; chmod 755 "$root/usr/lib/travelcat/extras/$n/run.sh"
+  printf 'demo_lib=%s\n' "$ver" > "$root/usr/lib/travelcat/extras/$n/lib.sh"   # names its version: an upgrade is visible in the bytes
+  printf 'mode=off\n' > "$root/etc/travelcat/extras/$n/settings.conf"
+  printf 'body{}\n' > "$root/www/travelcat/extras/$n/app.css"
+  EXTRAS_BUILD=$B/extras-build extras_stage "$root" "$n" "$ver" "$notes" "$min"
+  EXTRAS_BUILD=$B/extras-build extras_manifest "$MOCK/channel"
+}
+extras_resign() {   # extras_resign <jq filter on entry.json>: a manifest the client must still refuse — properly
+  local dir=$B/extras-build/demo                                   # signed, its entry exact, but carrying what it must not
+  jq "$@" "$dir/entry.json" > "$dir/e.tmp"; mv -f "$dir/e.tmp" "$dir/entry.json"
+  EXTRAS_BUILD=$B/extras-build extras_manifest "$MOCK/channel"
+}
+extras_evil() {   # extras_evil <version> <tar-root> <tar members…>: a bundle, properly signed, that breaks the member rule
+  local ver=$1 root=$2 dir=$B/extras-build/demo; shift 2
+  rm -f "$dir"/demo-*.tar.gz "$dir"/demo-*.sig
+  tar -czf "$dir/demo-$ver.tar.gz" --numeric-owner --owner=0 --group=0 --mtime=@0 -C "$root" "$@"
+  ota_usign -S -s "$TC_OTA_KEY" -m "$dir/demo-$ver.tar.gz" -x "$dir/demo-$ver.sig" >/dev/null
+  extras_resign --arg f "demo-$ver.tar.gz" --arg ver "$ver" --arg sha "$(sha256sum "$dir/demo-$ver.tar.gz" | cut -d' ' -f1)" \
+    --argjson size "$(stat -c %s "$dir/demo-$ver.tar.gz")" --arg sig "$(sed -n 2p "$dir/demo-$ver.sig")" \
+    '.file = $f | .version = $ver | .sha256 = $sha | .size = $size | .signature = $sig'
+}
+
+scenario_extras_channel() {   # the private signed extras channel (tc-extras): the offer, the gates, install, every refusal, restore, offline
+  boot_engine; online
+  extras_fixture 1.0.0
+  local sha size other evil; sha=$(sha256sum "$MOCK/channel/demo-1.0.0.tar.gz" | cut -d' ' -f1); size=$(stat -c %s "$MOCK/channel/demo-1.0.0.tar.gz")
+  console x0 '/usr/bin/tc-extras status'
+  ck "before any check: an empty offer and no error" "$(echo "$OUT" | jq -cS .)" '{"action":null,"available":[],"busy":null,"installed":[],"last_check":null,"outcome":null,"problem":null}'
+  ck "nothing is on flash beyond the empty record" "$(xfstate 'del(.schema) | to_entries | map(select(.value != null and .value != {})) | length')" 0
+
+  # the offer
+  cgi e1 extras.check '{}'
+  ck "extras.check is queued — no grant needed" "$OUT" '{"ok":true,"queued":true}'
+  has "the offer is published" 25 jq -e '.outcome == "ok" and (.available | length) == 1 and .busy == null' "$RUNH/extras-channel.json"
+  ck "…generic fields only: name, version, size, one line of notes" "$(xstat -c '.available[0]')" "{\"name\":\"demo\",\"version\":\"1.0.0\",\"size\":$size,\"notes\":\"A test extra\",\"min_build\":0,\"needs_firmware\":false,\"installed\":false,\"update\":false,\"missing\":false}"
+  ck "the last verified offer is on flash" "$(xfstate '.seen.demo.sha256')" "$sha"
+  cgi s1 state '{}' GET
+  ck "tc-api serves it as state.extras_channel" "$(echo "$OUT" | jq -c '.extras_channel | {busy, outcome, offered: [.available[].name]}')" '{"busy":null,"outcome":"ok","offered":["demo"]}'
+  ck "the Tailscale extra's own status is untouched" "$(echo "$OUT" | jq -c '.storage.extras.tailscale.state')" '"not_installed"'
+
+  # the gates
+  console g0 'rm -f /var/run/travelcat/admin.token'
+  cgi i1 extras.install '{"name":"demo","confirm":true}'
+  ck "no grant: tc-api refuses an install" "$OUT" '{"error":"admin","hint":"flip the side switch (60s)"}'
+  drop_action extras.install '{"name":"demo","confirm":true}'
+  has "…and the engine refuses what reached the spool anyway" 6 grep -q 'action refused: extras.install without an admin grant' "$LOG"
+  ck "nothing was installed" "$([ -e "$B/root/usr/lib/travelcat/extras/demo" ] && echo yes || echo no)" no
+  console g1 'touch /var/run/travelcat/admin.token'
+  cgi i2 extras.install '{"name":"demo"}'
+  ck "a grant without confirm: refused" "$OUT" '{"error":"extras","hint":"Confirm to add this extra."}'
+  cgi i3 extras.install '{"name":"../../etc","confirm":true}'
+  ck "a name that climbs is no extra" "$OUT" '{"error":"extras","hint":"Unknown extra."}'
+  cgi i4 extras.install '{"name":"nope","confirm":true}'
+  ck "a name the channel never offered is no extra" "$OUT" '{"error":"extras","hint":"Unknown extra."}'
+  ck "nothing of that was queued" "$(spool_count)" 0
+
+  # the install
+  cgi i5 extras.install '{"name":"demo","confirm":true}'
+  ck "grant + confirm: queued" "$OUT" '{"ok":true,"queued":true}'
+  has "installed under the extra's own three directories" 30 bash -c "test -f '$B/root/usr/lib/travelcat/extras/demo/run.sh' && test -f '$B/root/etc/travelcat/extras/demo/settings.conf' && test -f '$B/root/www/travelcat/extras/demo/app.css'"
+  ck "…the bytes and the modes the bundle carries" "$(tr '\n' ' ' < "$B/root/usr/lib/travelcat/extras/demo/run.sh")$(stat -c %a "$B/root/usr/lib/travelcat/extras/demo/run.sh")/$(stat -c %a "$B/root/etc/travelcat/extras/demo/settings.conf")" "#!/bin/sh . /usr/lib/travelcat/extras/demo/lib.sh demo_run 755/644"
+  ck "no staging leftovers" "$(find "$B/root/usr/lib/travelcat/extras" "$B/root/etc/travelcat/extras" "$B/root/www/travelcat/extras" -maxdepth 1 -name '.*' 2>/dev/null | wc -l)" 0
+  has "the status: installed, the action ok, nothing to warn about" 10 jq -e '.available[0].installed and .available[0].update == false and .installed[0].missing == false and .installed[0].version == "1.0.0" and .action.op == "install" and .action.status == "ok" and .problem == null and .busy == null' "$RUNH/extras-channel.json"
+  ck "the record on flash: the version and the sha256 it was verified against" "$(xfstate -c '.installed.demo | del(.installed)')" "{\"version\":\"1.0.0\",\"sha256\":\"$sha\"}"
+
+  # what must be refused, is
+  printf 'X' | dd of="$MOCK/channel/demo-1.0.0.tar.gz" bs=1 seek=64 conv=notrunc 2>/dev/null
+  console g2 'touch /var/run/travelcat/admin.token'
+  cgi i6 extras.install '{"name":"demo","confirm":true}'
+  has "a tampered archive is refused: sha256" 25 grep -q 'install demo: image' "$LOG"
+  has "…said calmly; the installed files are untouched" 6 bash -c "jq -e '.action.status == \"image\" and .problem == \"That extra did not match what was signed. Nothing was changed.\"' '$RUNH/extras-channel.json' && test \"\$(cat '$B/root/usr/lib/travelcat/extras/demo/lib.sh')\" = demo_lib=1.0.0"
+  other=$B/other; echo other > "$other"; ota_usign -S -s "$TC_OTA_KEY" -m "$other" -x "$other.sig" >/dev/null
+  extras_fixture 1.0.1
+  extras_resign --arg sig "$(sed -n 2p "$other.sig")" '.signature = $sig'   # the entry carries ANOTHER file's signature
+  console g3 'touch /var/run/travelcat/admin.token'
+  cgi i7 extras.install '{"name":"demo","confirm":true}'
+  has "a bundle is checked against its own signature, not trusted from the manifest" 25 grep -q 'install demo: unsigned' "$LOG"
+  ck "…still the first version" "$(xfstate '.installed.demo.version')" 1.0.0
+  evil=$B/extras-evil; rm -rf "$evil"; mkdir -p "$evil/etc/travelcat/extras/demo"; echo ok > "$evil/etc/travelcat/extras/demo/ok.sh"; echo pwn > "$evil/evil.sh"
+  extras_fixture 1.0.2
+  extras_evil 1.0.2 "$evil" etc/travelcat/extras/demo/ok.sh evil.sh
+  console g4 'touch /var/run/travelcat/admin.token'
+  cgi i8 extras.install '{"name":"demo","confirm":true}'
+  has "a member outside the extra's own directories refuses the whole bundle" 25 grep -q 'install demo: malformed' "$LOG"
+  ck "…before anything was unpacked" "$([ -e "$B/root/evil.sh" ] || [ -e "$B/root/etc/travelcat/extras/demo/ok.sh" ] && echo written || echo nothing)" nothing
+  ln -s /etc/passwd "$evil/etc/travelcat/extras/demo/link"   # a member list that passes, a staged tree that must not
+  extras_evil 1.0.3 "$evil" etc/travelcat/extras/demo/link
+  console g4b 'touch /var/run/travelcat/admin.token'
+  cgi i8b extras.install '{"name":"demo","confirm":true}'
+  has "a link inside the bundle is refused before anything is swapped" 25 grep -q 'link or a special file' "$LOG"
+  has "…the install is recorded as failed" 4 grep -q 'install demo: failed' "$LOG"
+  ck "…nothing of it landed" "$([ -e "$B/root/etc/travelcat/extras/demo/link" ] && echo yes || echo no)" no
+  ck "…and the extra that verified is still the one installed" "$(cat "$B/root/usr/lib/travelcat/extras/demo/lib.sh")" demo_lib=1.0.0
+
+  # a new version over an installed one: the old copy aside, the new one in, nothing left behind
+  extras_fixture 1.0.1
+  cgi e2 extras.check '{}'
+  has "a newer version on the channel is an update" 25 jq -e '.available[0].version == "1.0.1" and .available[0].update == true and .available[0].installed' "$RUNH/extras-channel.json"
+  console g4c 'touch /var/run/travelcat/admin.token'
+  cgi i8c extras.install '{"name":"demo","confirm":true}'
+  has "installed over the old copy — the bytes are the new version's" 30 bash -c "test \"\$(cat '$B/root/usr/lib/travelcat/extras/demo/lib.sh')\" = demo_lib=1.0.1"
+  has "…recorded, and no longer an update" 8 jq -e '.installed[0].version == "1.0.1" and .available[0].update == false and .available[0].installed and .action.status == "ok"' "$RUNH/extras-channel.json"
+  ck "…no old copy left behind" "$(find "$B/root/usr/lib/travelcat/extras" "$B/root/etc/travelcat/extras" "$B/root/www/travelcat/extras" -maxdepth 1 -name '.*' 2>/dev/null | wc -l)" 0
+
+  # remove
+  cgi r1 extras.remove '{"name":"demo"}'
+  ck "remove is queued — no grant needed" "$OUT" '{"ok":true,"queued":true}'
+  has "the files are gone from all three directories" 15 bash -c "! test -e '$B/root/usr/lib/travelcat/extras/demo' && ! test -e '$B/root/etc/travelcat/extras/demo' && ! test -e '$B/root/www/travelcat/extras/demo'"
+  has "…and so is the record" 5 jq -e '.installed == [] and (.available[0].installed | not) and .action.op == "remove" and .action.status == "ok"' "$RUNH/extras-channel.json"
+  cgi r2 extras.remove '{"name":"nope"}'
+  ck "an unknown extra cannot be removed either" "$OUT" '{"error":"extras","hint":"Unknown extra."}'
+
+  # what a firmware update does: the files go with the old overlay, the record stays
+  extras_fixture 1.0.0
+  console g5 'touch /var/run/travelcat/admin.token'
+  cgi i9 extras.install '{"name":"demo","confirm":true}'
+  has "installed again" 30 test -f "$B/root/www/travelcat/extras/demo/app.css"
+  has "…and recorded" 10 jq -e '.installed[0].version == "1.0.0" and .action.status == "ok" and .busy == null' "$RUNH/extras-channel.json"
+  console w1 'rm -rf /usr/lib/travelcat/extras/demo /etc/travelcat/extras/demo /www/travelcat/extras/demo'
+  console x1 '/usr/bin/tc-extras status'
+  ck "an installed extra whose files a firmware update removed is shown as missing" "$(xstat -c '.installed[0]')" '{"name":"demo","version":"1.0.0","missing":true,"on_channel":true}'
+  cgi e3 extras.check '{}'
+  has "the next check restores it from the signed channel — nobody asked" 30 test -f "$B/root/usr/lib/travelcat/extras/demo/lib.sh"
+  has "…and says so" 3 grep -q 'restoring demo: a firmware update removed its files' "$LOG"
+  has "…no longer missing" 5 jq -e '.installed[0].missing == false' "$RUNH/extras-channel.json"
+
+  # offline is normal
+  : > "$MOCK/extras-offline"
+  console w2 'rm -rf /usr/lib/travelcat/extras/demo /etc/travelcat/extras/demo /www/travelcat/extras/demo'   # as a firmware update leaves it: no root at all
+  cgi e4 extras.check '{}'
+  has "offline: the check ends unreachable, and quietly" 20 jq -e '.outcome == "unreachable" and .problem == null and (.available | length) == 1 and .busy == null' "$RUNH/extras-channel.json"
+  ck "…the last verified offer and every record stay" "$(xfstate '(.seen | keys | join(",")) + " " + (.installed | keys | join(","))')" "demo demo"
+  console g6 'touch /var/run/travelcat/admin.token'
+  cgi i10 extras.install '{"name":"demo","confirm":true}'
+  has "offline: an install refuses as unreachable, nothing changes" 25 grep -q 'install demo: unreachable' "$LOG"
+  ck "…the files are not half there" "$([ -e "$B/root/usr/lib/travelcat/extras/demo" ] && echo yes || echo no)" no
+  rm -f "$MOCK/extras-offline"
+
+  # once per boot, when the clock is first trusted
+  local n0
+  has "…and the client is idle again" 10 jq -e '.busy == null' "$RUNH/extras-channel.json"
+  console h0 'rm -f /var/run/travelcat/extras.bootcheck; sleep 2'   # the last pass has let go of its lock
+  n0=$(log_count 'curl .*travelcat/extras/manifest.json$')
+  console h1 'ACTION=step stratum=2 /etc/hotplug.d/ntp/35-travelcat-extras'
+  has "the boot check asks the channel once the clock is trusted" 40 bash -c "[[ \$(grep -c 'curl .*travelcat/extras/manifest.json\$' '$LOG') -gt $n0 ]]"
+  console h2 'ACTION=step stratum=2 /etc/hotplug.d/ntp/35-travelcat-extras; sleep 3; echo "flag=$([ -e /var/run/travelcat/extras.bootcheck ] && echo yes || echo no) n=$(grep -c "curl .*travelcat/extras/manifest.json$" /tc-sim/mock/log)"'
+  ck "…exactly once per boot: a second clock event changes nothing" "$OUT" "flag=yes n=$((n0 + 1))"
+  has "…and it restored the extra the offline pass could not" 40 test -f "$B/root/usr/lib/travelcat/extras/demo/lib.sh"
+  console c1 '/usr/bin/tc-extras cron; /usr/bin/tc-extras cron; crontab -l | grep -c -E "^[0-9]{1,2} 04 \* \* \* /usr/bin/tc-extras check$"; sh -n /etc/init.d/tc-extras && echo init-ok'
+  ck "the nightly line: an hour after the firmware's, exactly once; the init script parses" "$(echo "$OUT" | tail -n 2 | tr '\n' ' ')" "1 init-ok "
+
+  # the channel's address: uci overrides the baked default, and only a signed manifest may move it
+  console u1 'uci set travelcat.config.extras_url=https://elsewhere.invalid/travelcat/extras; uci commit travelcat; chmod 644 /etc/config/travelcat; /usr/bin/tc-extras check; echo "$(jq -r .outcome /var/run/travelcat/extras-channel.json) $(uci -q get travelcat.config.extras_url)"'
+  ck "where to ask is uci's to say — and the signed manifest's to move" "$OUT" "ok https://tyler-browning.com/travelcat/extras"
+  console u2 'uci set travelcat.config.extras_url=http://plain.example/x; uci commit travelcat; chmod 644 /etc/config/travelcat; n=$(grep -c "is not https" /var/run/travelcat/extras.log); /usr/bin/tc-extras check; echo "refused=$(( $(grep -c "is not https" /var/run/travelcat/extras.log) - n )) outcome=$(jq -r .outcome /var/run/travelcat/extras-channel.json)"'
+  ck "a channel that is not https is refused before a request is made" "$OUT" "refused=1 outcome=ok"
+  console u3 'uci set travelcat.config.extras_url=https://tyler-browning.com/travelcat/extras; uci commit travelcat; chmod 644 /etc/config/travelcat'
+
+  # the manifest itself: an extra that needs a newer firmware, edited bytes, a firmware manifest
+  extras_fixture 1.0.0 999999999999 "Needs a newer firmware"
+  cgi e5 extras.check '{}'
+  has "an extra that needs a newer firmware is offered as such" 25 jq -e '.available[0].needs_firmware == true and .available[0].notes == "Needs a newer firmware"' "$RUNH/extras-channel.json"
+  console g7 'touch /var/run/travelcat/admin.token'
+  cgi i11 extras.install '{"name":"demo","confirm":true}'
+  has "…and cannot be installed on this cat" 25 grep -q 'install demo: too-old' "$LOG"
+  sed -i 's/"1.0.0"/"9.9.9"/' "$MOCK/channel/manifest.json"
+  cgi e6 extras.check '{}'
+  has "a manifest edited after signing is refused" 25 jq -e '.outcome == "unsigned" and .problem == "The extras channel did not pass its security check. Nothing was changed."' "$RUNH/extras-channel.json"
+  ck "…and the last verified offer stays on show" "$(xstat '.available[0].version')" 1.0.0
+  jq '.product = "travel-cat"' "$MOCK/channel/manifest.json" > "$B/m.json"; mv -f "$B/m.json" "$MOCK/channel/manifest.json"
+  ota_usign -S -s "$TC_OTA_KEY" -m "$MOCK/channel/manifest.json" -x "$MOCK/channel/manifest.json.sig" >/dev/null
+  cgi e7 extras.check '{}'
+  has "a firmware manifest is not an extras manifest, signature or not" 25 jq -e '.outcome == "malformed"' "$RUNH/extras-channel.json"
+  extras_fixture 1.0.0
+  cgi e8 extras.check '{}'
+  has "…and the real one is accepted again, the warning gone" 25 jq -e '.outcome == "ok" and .problem == null and .available[0].installed and .available[0].needs_firmware == false' "$RUNH/extras-channel.json"
+  stop_engine
+}
+
 # ---- main -------------------------------------------------------------------------------------------------
-SCENARIOS=(walk adopt dns portal_dance degraded actions led update init api generic restart drain connect trust vpn vpn_timeout wifi_password admin storage storage_safety extras library storage_race storage_lock)
+SCENARIOS=(walk adopt dns portal_dance degraded actions led update init api generic restart drain connect trust vpn vpn_timeout wifi_password admin storage storage_safety extras extras_channel library storage_race storage_lock)
 if [[ ${1:-} == list ]]; then printf '%s\n' "${SCENARIOS[@]}"; exit 0; fi
 if [[ ${1:-} == bench ]]; then   # bench '<command>' — one command on a fresh device (engine off), for writing scenarios
   [[ $# -eq 2 ]] || { echo "usage: $0 bench '<command>'" >&2; exit 2; }

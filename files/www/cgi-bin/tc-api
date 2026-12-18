@@ -8,7 +8,8 @@
 #                            root — the uci commit behind walkthrough.done included — is the
 #                            engine's, and invalid input is refused there.
 # update.install additionally needs a fresh token from the side-switch handler
-# (/var/run/travelcat/admin.token, 60s TTL — DESIGN §4).
+# (/var/run/travelcat/admin.token, 60s TTL — DESIGN §4); so does extras.install for an extra that
+# comes from the private extras channel (tc-extras), plus an explicit confirm in the body.
 # LAN-only is enforced by uhttpd binding (uci-defaults), not here. Same-origin;
 # no CORS headers by design.
 set -eu
@@ -64,6 +65,10 @@ if [ "$op" = "state" ]; then
   ota=$(cat "$RUN/ota.json" 2>/dev/null || echo null)
   case "$ota" in \{*) ;; *) ota=null ;; esac
   set -- "$@" --argjson o "$ota"
+  # the private extras channel's offer (tc-extras): generic fields only — names, versions, sizes
+  xtras=$(cat "$RUN/extras-channel.json" 2>/dev/null || echo null)
+  case "$xtras" in \{*) ;; *) xtras=null ;; esac
+  set -- "$@" --argjson x "$xtras"
   emit "$(jq -cn "$@" '
     '"$body"' + {
       cat: ('"$unit"'.cat_name // '"$body"'.cat),
@@ -75,7 +80,7 @@ if [ "$op" = "state" ]; then
         saved: (('"$body"'.saved_networks // []) | any(.ssid == $x.ssid)),
         trusted: (('"$body"'.saved_networks // []) | any(.ssid == $x.ssid and .trusted))
       }))
-    } + {ota: $o}')"
+    } + {ota: $o, extras_channel: $x}')"
   exit 0
 fi
 
@@ -119,6 +124,11 @@ enqueue() {   # $1 = op, the body is on stdin
 
 admin_granted() {   # the token's age is its mtime (BusyBox here has no stat)
   [ -f "$TOKEN" ] && [ $(( $(date +%s) - $(date -r "$TOKEN" +%s 2>/dev/null || echo 0) )) -le 60 ]
+}
+channel_extra_ok() {   # a well-formed name the last VERIFIED extras manifest offered (tc-extras keeps it on flash)
+  case "$1" in ''|[0-9-]*|*[!a-z0-9_-]*) return 1 ;; esac
+  [ ${#1} -le 32 ] && [ -x /usr/bin/tc-extras ] &&
+    jq -e --arg n "$1" '(.seen // {})[$n] != null' /etc/travelcat/extras-state.json >/dev/null 2>&1
 }
 
 cfg_opt() {   # read one quoted option from /etc/config/travelcat without spawning uci
@@ -316,11 +326,22 @@ case "$op" in
     tailscale)
       enqueue_body "$op" "$raw" && emit '{"ok":true,"queued":true}' ;;
     *)
-      emit '{"error":"extras","hint":"Unknown extra."}' ;;
+      # any other extra comes from the private signed channel (tc-extras). Adding one is the
+      # admin's — a fresh side-switch grant and an explicit confirm; removing one needs neither.
+      if channel_extra_ok "$name" && [ "$op" = extras.install ]; then
+        confirm=$(printf '%s' "$raw" | jq -r '.confirm // empty' 2>/dev/null || true)
+        if ! admin_granted; then emit '{"error":"admin","hint":"flip the side switch (60s)"}'
+        elif [ "$confirm" != true ]; then emit '{"error":"extras","hint":"Confirm to add this extra."}'
+        else enqueue_body "$op" "$raw" && emit '{"ok":true,"queued":true}'; fi
+      elif channel_extra_ok "$name" && [ "$op" = extras.remove ]; then
+        enqueue_body "$op" "$raw" && emit '{"ok":true,"queued":true}'
+      else
+        emit '{"error":"extras","hint":"Unknown extra."}'
+      fi ;;
     esac ;;
   vpn.import)
     enqueue "$op" && emit "{\"ok\":true,\"queued\":true,\"request_id\":\"$RID\"}" ;;
-  dns.set|network.join|network.forget|network.trust.set|network.scan|portal.check|update.check|walkthrough.done|rename|led.set|reboot|ota.check|ota.auto|blocklist.update|vpn.mullvad.setup|vpn.connect|vpn.disconnect|vpn.forget)
+  dns.set|network.join|network.forget|network.trust.set|network.scan|portal.check|update.check|walkthrough.done|rename|led.set|reboot|ota.check|ota.auto|extras.check|blocklist.update|vpn.mullvad.setup|vpn.connect|vpn.disconnect|vpn.forget)
     enqueue "$op" && emit '{"ok":true,"queued":true}' ;;
   *)
     emit '{"error":"unknown op"}' ;;

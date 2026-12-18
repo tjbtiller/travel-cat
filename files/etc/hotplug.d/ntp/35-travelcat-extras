@@ -1,0 +1,12 @@
+#!/bin/sh
+# 35-travelcat-extras — once per boot, when the clock is first trusted (the network is up by
+# then), ask the extras channel in the background. A firmware update removes every installed
+# extra with the old overlay; this is how they come back without anyone asking. Offline is not an
+# error: the check finds nothing to restore and the nightly line tries again.
+[ "$ACTION" = step ] || [ "$ACTION" = stratum ] || exit 0
+case "${stratum:-2}" in ''|*[!0-9]*) exit 0 ;; esac
+[ "${stratum:-2}" -lt 16 ] || exit 0
+mkdir -p /var/run/travelcat
+[ -e /var/run/travelcat/extras.bootcheck ] && exit 0
+touch /var/run/travelcat/extras.bootcheck
+( /usr/bin/tc-extras check </dev/null >/dev/null 2>&1 ) &

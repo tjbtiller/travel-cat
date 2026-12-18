@@ -1,6 +1,9 @@
 # travelcat — what an upgrade KEEPS (docs/OTA.md). The device's own state only:
 #	/etc/config/travelcat          every setting the PWA changes
 #	/etc/travelcat/ota-state.json  the updater's memory (an update in flight, rolled-back builds)
+#	/etc/travelcat/extras-state.json  the extras channel's memory (which extras this cat added: an
+#	                               upgrade removes their files with the old overlay; the next check
+#	                               restores them from the signed channel — never keep the files)
 # Everything else under /etc/travelcat is the image's — unit identity, version.json,
 # ota.pubkey — and must come from the NEW image: a keep-config sysupgrade restores whatever
 # is listed here over the new ROM, and an old version.json would make an updated cat report
@@ -9,3 +12,4 @@
 /etc/travelcat/ota-state.json
 # root-only (0600) library password material; tc-media regenerates the lighttpd/ksmbd auth from it
 /etc/travelcat/library.auth
+/etc/travelcat/extras-state.json

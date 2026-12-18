@@ -860,6 +860,29 @@ extras_status_fail() {   # $1 = plain error; writes extras.status error state
 }
 
 extras_whitelist_ok() { [ "$1" = tailscale ]; }
+# ---- private extras channel (tc-extras): a separate signed channel for everything that is not base firmware.
+# An extra it offers is NOT the Tailscale extra above: adding one is the admin's (a fresh side-switch
+# grant and an explicit confirm), and what may be asked for is what the last verified manifest offered.
+extras_channel_ok() {
+	case "$1" in ''|[0-9-]*|*[!a-z0-9_-]*) return 1 ;; esac
+	[ ${#1} -le 32 ] && [ -x /usr/bin/tc-extras ] && jq -e --arg n "$1" '(.seen // {})[$n] != null' /etc/travelcat/extras-state.json >/dev/null 2>&1
+}
+extras_channel_busy() { ( exec 9>>"$RUN/extras-channel.lock"; ! flock -n 9 ); }
+act_extras_check() {   # ask the private channel (never adds anything new; restores what an update removed); tc-extras owns its lock and status
+	( /usr/bin/tc-extras check >/dev/null 2>&1 ) &
+}
+act_extras_channel() {   # $1 = install|remove, $2 = spool file, $3 = name
+	local op=$1 f=$2 name=$3
+	extras_channel_ok "$name" || { log "action refused: extras.$op unknown extra"; return; }
+	extras_channel_busy && { log "action refused: extras.$op while another extras pass runs"; return; }
+	if [ "$op" = install ]; then
+		admin_granted || { log "action refused: extras.install without an admin grant"; return; }
+		[ "$(body "$f" confirm)" = true ] || { log "action refused: extras.install without confirm"; return; }
+		[ "$state" = ONLINE ] || { log "action refused: extras.install while not ONLINE"; return; }
+	fi
+	( /usr/bin/tc-extras "$op" "$name" >/dev/null 2>&1 ) &
+	log "extras $op requested (channel): $name"
+}
 
 storage_busy_vpn() {
 	[ -n "${vpn_active_id_cur:-}" ] || [ "${vpn_connected:-0}" = 1 ]
@@ -927,7 +950,7 @@ act_storage_disable() {   # non-destructive: no admin grant; no erase
 act_extras_install() {
 	local f=$1 name
 	name=$(body "$f" name)
-	extras_whitelist_ok "$name" || { log "action refused: extras.install unknown extra"; return; }
+	extras_whitelist_ok "$name" || { act_extras_channel install "$f" "$name"; return; }
 	if tc_lock_live "$RUN/extras.lock"; then log "action refused: extras.install already running"; return; fi
 	storage_probe
 	if [ "${st_ts_installed:-0}" = 1 ]; then log "action refused: extras.install already installed"; return; fi
@@ -953,7 +976,7 @@ act_extras_install() {
 act_extras_remove() {
 	local f=$1 name
 	name=$(body "$f" name)
-	extras_whitelist_ok "$name" || { log "action refused: extras.remove unknown extra"; return; }
+	extras_whitelist_ok "$name" || { act_extras_channel remove "$f" "$name"; return; }
 	if tc_lock_live "$RUN/extras.lock"; then log "action refused: extras.remove already running"; return; fi
 	( /usr/bin/tc-storage remove-extra "$name" ) >/dev/null 2>&1 &
 	log "extras remove requested: $name"
@@ -1304,6 +1327,7 @@ drain_actions() {
 		wifi.password.clear) act_wifi_password_clear ;;
 		led.set) act_led_set "$f" ;;
 		ota.check) act_ota_check ;;
+		extras.check) act_extras_check ;;
 		ota.install) act_ota_install ;;
 		ota.auto) act_ota_auto "$f" ;;
 		blocklist.update) act_blocklist_update ;;
