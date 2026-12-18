@@ -31,6 +31,7 @@ const DEFAULTS = {
   dns_profile: 'adguard', dns_degraded: false, uptime: 120, cat: 'Mochi',
   display_name: 'Mochi', hostname: 'mochi', tier: 'simple', led_night: false,
   family_name: null, walkthrough_done: false, networks: [],
+  wifi_password_set: false, wifi_password_rev: 0, admin: { unlocked: false, seconds_left: 0 },
   uplink_trusted: null, protection: 'paused', saved_networks: [],
   blocklist: { active: false, source: 'off', entries: 0, updated: 0, busy: false, error: null },
   vpn: { connected: false, busy: false, error: null, active: null, state: 'off', failed_id: null,
@@ -45,6 +46,10 @@ const dev = {
   mullvadPosts: 0, importPosts: 0, vpnConnectPosts: 0, vpnDisconnectPosts: 0, vpnForgetPosts: 0,
   mullvadError: '', importError: '', blocklistEngineError: '',
   mullvadDelayMs: 650, importDelayMs: 450,
+  adminGranted: false, adminRequests: 0, tierAdminError: 0, tierPosts: 0,
+  updatePosts: 0, updateInstallError: 0,
+  wifiPasswordPosts: 0, wifiClearPosts: 0, wifiFailures: 0, wifiEngineDelayMs: 500,
+  lastWifiPassword: '',
   lastVpnSetup: null, lastImport: null, lastImportRid: '', importSeq: 0,
   timers: [],
 };
@@ -58,6 +63,10 @@ function resetDev(over = {}) {
     mullvadPosts: 0, importPosts: 0, vpnConnectPosts: 0, vpnDisconnectPosts: 0, vpnForgetPosts: 0,
     mullvadError: '', importError: '', blocklistEngineError: '',
     mullvadDelayMs: 650, importDelayMs: 450,
+    adminGranted: false, adminRequests: 0, tierAdminError: 0, tierPosts: 0,
+    updatePosts: 0, updateInstallError: 0,
+    wifiPasswordPosts: 0, wifiClearPosts: 0, wifiFailures: 0, wifiEngineDelayMs: 500,
+    lastWifiPassword: '',
     lastVpnSetup: null, lastImport: null, lastImportRid: '', importSeq: 0,
     timers: [],
   });
@@ -146,6 +155,66 @@ const server = http.createServer((req, res) => {
       if (op === 'network.scan' || op === 'portal.check' || op === 'update.check' || op === 'reboot') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end('{"ok":true,"queued":true}');
+        return;
+      }
+      if (op === 'admin.request') {
+        dev.adminRequests++;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(dev.adminGranted ? '{"granted":true}' : '{"granted":false,"hint":"flip the side switch (60s)"}');
+        return;
+      }
+      if (op === 'tier.set') {
+        dev.tierPosts++;
+        const denied = body.tier === 'advanced' && (!dev.adminGranted || dev.tierAdminError > 0);
+        if (body.tier === 'advanced' && dev.tierAdminError > 0) {
+          dev.tierAdminError--;
+          dev.adminGranted = false; // the grant expires/refuses the action
+        }
+        if (denied) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end('{"error":"admin","hint":"flip the side switch (60s)"}');
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{"ok":true,"queued":true}');
+        later(80, () => { if (body.tier) dev.state.tier = body.tier; });
+        return;
+      }
+      if (op === 'update.install') {
+        dev.updatePosts++;
+        if (!dev.adminGranted || dev.updateInstallError > 0) {
+          if (dev.updateInstallError > 0) dev.updateInstallError--;
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end('{"error":"admin","hint":"flip the side switch (60s)"}');
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{"ok":true,"queued":true}');
+        dev.state.update = { ...(dev.state.update || {}), running: true, available: false, count: 0 };
+        later(2500, () => { dev.state.update = { ...(dev.state.update || {}), running: false }; });
+        return;
+      }
+      if (op === 'wifi.password.set' || op === 'wifi.password.clear') {
+        const isSet = op === 'wifi.password.set';
+        if (isSet) {
+          dev.wifiPasswordPosts++;
+          dev.lastWifiPassword = String(body.password || '');
+          const pw = String(body.password || '');
+          if (pw.length < 8 || pw.length > 63 || /[\x00-\x1f\x7f]/.test(pw)) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end('{"error":"password","hint":"Wi-Fi passwords must be 8–63 printable characters."}');
+            return;
+          }
+        } else {
+          dev.wifiClearPosts++;
+        }
+        if (dev.wifiFailures > 0) { dev.wifiFailures--; req.socket.destroy(); return; }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{"ok":true,"queued":true}');
+        later(dev.wifiEngineDelayMs, () => {
+          dev.state.wifi_password_set = isSet;
+          dev.state.wifi_password_rev = (Number(dev.state.wifi_password_rev) || 0) + 1;
+        });
         return;
       }
       if (op === 'network.trust.set') {
@@ -310,8 +379,6 @@ const server = http.createServer((req, res) => {
         if (body.profile) dev.state.dns_profile = body.profile;
       } else if (op === 'rename') {
         dev.state.family_name = body.family_name || null;
-      } else if (op === 'tier.set') {
-        if (body.tier) dev.state.tier = body.tier;
       } else if (op === 'led.set') {
         dev.state.led_night = !!body.night;
       } else if (op === 'network.forget') {
@@ -695,7 +762,7 @@ try {
       { id: 'home', provider: 'wireguard', name: 'Home', active: false, connected: false, endpoint: 'vpn.example.net:51820', country: null },
     ] },
   });
-  for (const route of ['home', 'networks', 'protection', 'vpn']) {
+  for (const route of ['home', 'networks', 'protection', 'vpn', 'settings']) {
     await chrome.goto(`/travelcat/#${route}`);
     await sleep(300);
     const m = JSON.parse(await chrome.ev(`JSON.stringify({
@@ -739,7 +806,152 @@ try {
   await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-title').textContent.includes('Forget')`, 1500);
   await sheetFit('forget VPN');
   await chrome.ev(`document.querySelector('#sheet-actions .btn-ghost').click()`);
+  await chrome.goto('/travelcat/#settings');
+  await chrome.waitFor(`!!document.querySelector('#row-wifi-password')`, 1500);
+  await chrome.ev(`document.querySelector('#row-wifi-password').click()`);
+  await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && !!document.querySelector('#ap-pw-input')`, 1500);
+  await sheetFit('Wi-Fi password');
+  await chrome.ev(`document.querySelector('#ap-pw-input').value = 'Mochi-Pass-2026'; document.querySelector('#ap-pw-submit').click()`);
+  await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && !!document.querySelector('#ap-pw-confirm')`, 1500);
+  await sheetFit('Wi-Fi password confirm');
+  await chrome.ev(`document.querySelector('#sheet-actions .btn-ghost').click()`);
   await chrome.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 664, deviceScaleFactor: 2, mobile: true });
+
+  /* ===== I: Wi-Fi password — validation, confirm, pending across AP drop, clear ===== */
+  resetDev({
+    walkthrough_done: true, state: 'ONLINE', uplink_ssid: 'HomeNet',
+    saved_networks: [{ ssid: 'HomeNet', trusted: true, current: true }],
+    networks: [{ ssid: 'HomeNet', bars: 4, locked: true, current: true, saved: true, trusted: true }],
+    uplink_trusted: true, protection: 'lenient', blocklist: { active: false, source: 'off', entries: 0 },
+    wifi_password_set: false, wifi_password_rev: 0, admin: { unlocked: false, seconds_left: 0 },
+  });
+  await chrome.goto('/travelcat/#settings');
+  await chrome.ev(`localStorage.clear(); sessionStorage.clear()`);
+  await chrome.goto('/travelcat/#settings');
+  ck('settings shows the open Wi-Fi password row', await chrome.waitFor(`document.querySelector('#wifi-pw-value').textContent === 'Open' && document.querySelector('#row-wifi-password').innerText.includes('Wi-Fi password')`, 3000), await chrome.ev(`document.querySelector('#row-wifi-password').innerText`));
+  await chrome.ev(`document.querySelector('#row-wifi-password').click()`);
+  ck('password sheet has a hidden field, show/hide, 8–63 hint and Set password', await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-title').textContent === 'Set Wi-Fi password' && !!document.querySelector('#ap-pw-input') && document.querySelector('#ap-pw-input').type === 'password' && document.querySelector('#ap-pw-hint').textContent.includes('8–63') && document.querySelector('#ap-pw-submit').textContent === 'Set password'`, 2500), await chrome.ev(`document.querySelector('#sheet-body').innerText`));
+  await chrome.ev(`document.querySelector('#sheet-body .link-btn').click()`);
+  ck('Show toggles the Wi-Fi password field to text and back', await chrome.ev(`document.querySelector('#ap-pw-input').type === 'text' && document.querySelector('#sheet-body .link-btn').textContent === 'Hide'`) && await chrome.ev(`document.querySelector('#sheet-body .link-btn').click(); document.querySelector('#ap-pw-input').type === 'password'`));
+  await chrome.ev(`document.querySelector('#ap-pw-input').value = 'short'; document.querySelector('#ap-pw-submit').click()`);
+  ck('short Wi-Fi password is rejected before posting', await chrome.waitFor(`!document.querySelector('#ap-pw-error').hidden && document.querySelector('#ap-pw-error').textContent.includes('8–63')`, 1500) && dev.wifiPasswordPosts === 0, `posts=${dev.wifiPasswordPosts}`);
+  await chrome.ev(`document.querySelector('#ap-pw-input').value = '${'x'.repeat(64)}'; document.querySelector('#ap-pw-submit').click()`);
+  ck('64-character Wi-Fi password is rejected before posting', await chrome.waitFor(`document.querySelector('#ap-pw-error').textContent.includes('8–63')`, 1500) && dev.wifiPasswordPosts === 0);
+  await chrome.ev(`document.querySelector('#ap-pw-input').value = 'Mochi-Pass-2026'; document.querySelector('#ap-pw-submit').click()`);
+  ck('confirm sheet warns this phone disconnects and how to reconnect', await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-title').textContent === 'Turn on Wi-Fi password?' && document.querySelector('#sheet-body').innerText.includes('disconnect') && document.querySelector('#sheet-body').innerText.includes('new password') && document.querySelector('#sheet-body').innerText.includes('travel.cat')`, 2000), await chrome.ev(`document.querySelector('#sheet-body').innerText`));
+  dev.wifiFailures = 1;
+  dev.wifiEngineDelayMs = 600;
+  await chrome.ev(`document.querySelector('#ap-pw-confirm').click()`);
+  ck('confirm posts and stores the pending password change across the link drop', await chrome.waitFor(`!!localStorage.getItem('tc-wifi-pw-pending') && !document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-title').textContent.includes('Changing Wi-Fi password') && document.querySelector('#sheet-body').innerText.includes('reconnect') && document.querySelector('#sheet-body').innerText.includes('new password')`, 2500), await chrome.ev(`localStorage.getItem('tc-wifi-pw-pending')`));
+  dev.stateFailures = 2;
+  ck('link drop shows the reconnect hint rather than a generic error', await chrome.waitFor(`!document.querySelector('#conn-banner').hidden && document.querySelector('#conn-banner').textContent.includes('reconnect') && document.querySelector('#conn-banner').textContent.includes('new password') && document.querySelector('#conn-banner').textContent.includes('travel.cat')`, 5000), await chrome.ev(`document.querySelector('#conn-banner').textContent`));
+  for (let i = 0; i < 50 && dev.wifiPasswordPosts < 2; i++) await sleep(100);
+  ck('pending change retries after the lost POST', dev.wifiPasswordPosts >= 2, `posts=${dev.wifiPasswordPosts}`);
+  const wifiSetConfirmed = await chrome.waitFor(`localStorage.getItem('tc-wifi-pw-pending') === null && document.querySelector('#sheet-title').textContent === 'Wi-Fi password is on' && document.querySelector('#sheet-body').innerText.includes('Reconnect')`, 8000, 100);
+  ck('engine revision confirms the change and swaps to reconnect guidance', wifiSetConfirmed && dev.state.wifi_password_set === true && dev.lastWifiPassword === 'Mochi-Pass-2026' && dev.wifiPasswordPosts >= 2, JSON.stringify({ posts: dev.wifiPasswordPosts, set: dev.state.wifi_password_set }));
+  await chrome.ev(`document.querySelector('#sheet-actions .btn-primary').click()`);
+  ck('settings row updates to Password on and rejoin hint remains after close', await chrome.waitFor(`document.querySelector('#wifi-pw-value').textContent === 'Password on' && !document.querySelector('#wifi-pw-note').hidden && document.querySelector('#wifi-pw-note').textContent.includes('new password')`, 3000), await chrome.ev(`document.querySelector('#wifi-pw-value').textContent + ' / ' + document.querySelector('#wifi-pw-note').textContent`));
+
+  resetDev({
+    walkthrough_done: true, state: 'ONLINE', uplink_ssid: 'HomeNet',
+    saved_networks: [{ ssid: 'HomeNet', trusted: true, current: true }],
+    networks: [{ ssid: 'HomeNet', bars: 4, locked: true, current: true, saved: true, trusted: true }],
+    uplink_trusted: true, protection: 'lenient', blocklist: { active: false, source: 'off', entries: 0 },
+    wifi_password_set: true, wifi_password_rev: 4, admin: { unlocked: false, seconds_left: 0 },
+  });
+  dev.wifiEngineDelayMs = 2500;
+  await chrome.goto('/travelcat/#settings');
+  await chrome.ev(`localStorage.clear(); sessionStorage.clear()`);
+  await chrome.goto('/travelcat/#settings');
+  await chrome.waitFor(`document.querySelector('#wifi-pw-value').textContent === 'Password on'`, 3000);
+  await chrome.ev(`document.querySelector('#row-wifi-password').click()`);
+  await chrome.waitFor(`!!document.querySelector('#ap-pw-input')`, 1500);
+  ck('existing password sheet offers Remove password (open Wi-Fi)', await chrome.ev(`document.querySelector('#ap-pw-remove').textContent.includes('Remove password')`));
+  await chrome.ev(`document.querySelector('#ap-pw-input').value = 'Second-Pass-2026'; document.querySelector('#ap-pw-submit').click()`);
+  await chrome.waitFor(`document.querySelector('#sheet-title').textContent === 'Change Wi-Fi password?' && document.querySelector('#sheet-body').innerText.includes('disconnect')`, 1500);
+  await chrome.ev(`document.querySelector('#ap-pw-confirm').click()`);
+  await sleep(350);
+  ck('pending change is persisted before the phone disconnects', await chrome.ev(`!!localStorage.getItem('tc-wifi-pw-pending')`));
+  dev.stateFailures = 2;
+  await chrome.goto('/travelcat/#settings');
+  await sleep(300);
+  ck('reload keeps the pending change and shows the reconnect hint while offline', await chrome.ev(`!!localStorage.getItem('tc-wifi-pw-pending') && !document.querySelector('#conn-banner').hidden && document.querySelector('#conn-banner').textContent.includes('reconnect') && document.querySelector('#conn-banner').textContent.includes('new password')`), await chrome.ev(`document.querySelector('#conn-banner').textContent`));
+  const afterReload = await chrome.waitFor(`localStorage.getItem('tc-wifi-pw-pending') === null && document.querySelector('#wifi-pw-value').textContent === 'Password on'`, 9000, 100);
+  ck('server revision clears pending after reconnect and keeps Password on', afterReload && dev.state.wifi_password_set === true && dev.state.wifi_password_rev > 4, JSON.stringify({ rev: dev.state.wifi_password_rev, posts: dev.wifiPasswordPosts }));
+
+  resetDev({
+    walkthrough_done: true, state: 'ONLINE', uplink_ssid: 'HomeNet',
+    saved_networks: [{ ssid: 'HomeNet', trusted: true, current: true }],
+    networks: [{ ssid: 'HomeNet', bars: 4, locked: true, current: true, saved: true, trusted: true }],
+    uplink_trusted: true, protection: 'lenient', blocklist: { active: false, source: 'off', entries: 0 },
+    wifi_password_set: true, wifi_password_rev: 7, admin: { unlocked: false, seconds_left: 0 },
+  });
+  dev.wifiEngineDelayMs = 200;
+  await chrome.goto('/travelcat/#settings');
+  await chrome.ev(`localStorage.clear(); sessionStorage.clear()`);
+  await chrome.goto('/travelcat/#settings');
+  await chrome.waitFor(`document.querySelector('#wifi-pw-value').textContent === 'Password on'`, 3000);
+  await chrome.ev(`document.querySelector('#row-wifi-password').click()`);
+  await chrome.waitFor(`!!document.querySelector('#ap-pw-remove')`, 1500);
+  await chrome.ev(`document.querySelector('#ap-pw-remove').click()`);
+  ck('clear confirm warns anyone nearby can join and this phone disconnects', await chrome.waitFor(`document.querySelector('#sheet-title').textContent === 'Remove Wi-Fi password?' && document.querySelector('#sheet-body').innerText.includes('anyone nearby') && document.querySelector('#sheet-body').innerText.includes('disconnect') && document.querySelector('#sheet-body').innerText.includes('no password')`, 1500), await chrome.ev(`document.querySelector('#sheet-body').innerText`));
+  await chrome.ev(`document.querySelector('#ap-pw-confirm').click()`);
+  ck('clear posts wifi.password.clear and completes to Wi-Fi is open again', await chrome.waitFor(`document.querySelector('#sheet-title').textContent === 'Wi-Fi is open again' && document.querySelector('#sheet-body').innerText.includes('no password')`, 7000, 100) && dev.wifiClearPosts === 1 && dev.state.wifi_password_set === false && dev.state.wifi_password_rev === 8, JSON.stringify({ clr: dev.wifiClearPosts, open: !dev.state.wifi_password_set, rev: dev.state.wifi_password_rev }));
+  await chrome.ev(`document.querySelector('#sheet-actions .btn-primary').click()`);
+  ck('settings row returns to Open for revert-to-open', await chrome.waitFor(`document.querySelector('#wifi-pw-value').textContent === 'Open' && localStorage.getItem('tc-wifi-pw-pending') === null`, 3000));
+
+  /* ===== J: admin slider grant unlocks Advanced and gates the update flow ===== */
+  resetDev({ walkthrough_done: true, state: 'ONLINE', uplink_ssid: 'HomeNet', tier: 'simple', admin: { unlocked: false, seconds_left: 0 } });
+  await chrome.goto('/travelcat/#settings');
+  await chrome.ev(`localStorage.clear(); sessionStorage.clear()`);
+  await chrome.goto('/travelcat/#settings');
+  await chrome.waitFor(`!!document.querySelector('#tier-list input[value="advanced"]')`, 2000);
+  ck('admin note is hidden while locked', await chrome.ev(`document.querySelector('#admin-note').hidden`));
+  await chrome.ev(`document.querySelector('#tier-list input[value="advanced"]').click()`);
+  ck('Advanced asks for the physical side switch', await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-title').textContent === 'Unlock Advanced' && document.querySelector('#sheet-body').innerText.includes('side of Mochi') && document.querySelector('#admin-wait').textContent.includes('Waiting')`, 2500), await chrome.ev(`document.querySelector('#sheet-body').innerText`));
+  dev.adminGranted = true;
+  dev.state.admin = { unlocked: true, seconds_left: 60 };
+  ck('slider grant unlocks Advanced via admin.request and shows state.admin note', await chrome.waitFor(`document.querySelector('#sheet-backdrop').hidden && !document.querySelector('#settings-advanced').hidden && document.querySelector('#admin-note').textContent === 'Admin unlocked by switch — 60 s' && !document.querySelector('#admin-note').hidden`, 7000, 100) && dev.tierPosts === 1, JSON.stringify({ tierPosts: dev.tierPosts, tier: dev.state.tier, note: await chrome.ev(`document.querySelector('#admin-note').textContent`) }));
+
+  resetDev({ walkthrough_done: true, state: 'ONLINE', tier: 'simple', admin: { unlocked: false, seconds_left: 0 } });
+  await chrome.goto('/travelcat/#settings');
+  await chrome.waitFor(`!!document.querySelector('#tier-list input[value="advanced"]')`, 2000);
+  await chrome.ev(`document.querySelector('#tier-list input[value="advanced"]').click()`);
+  await chrome.waitFor(`document.querySelector('#sheet-title').textContent === 'Unlock Advanced'`, 2000);
+  dev.adminGranted = true;
+  dev.tierAdminError = 1;
+  dev.state.admin = { unlocked: true, seconds_left: 60 };
+  ck('Advanced error from expired grant shows a plain message', await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && !document.querySelector('#sheet-error').hidden && document.querySelector('#sheet-error').textContent.includes('unlock expired')`, 5000, 100), await chrome.ev(`document.querySelector('#sheet-error').textContent`));
+  dev.adminGranted = true;
+  dev.state.admin = { unlocked: true, seconds_left: 60 };
+  const advancedRetryUi = await chrome.waitFor(`document.querySelector('#sheet-backdrop').hidden && !document.querySelector('#settings-advanced').hidden`, 9000, 100);
+  for (let i = 0; i < 20 && dev.state.tier !== 'advanced'; i++) await sleep(50);
+  ck('Advanced retries and succeeds once the grant is accepted', advancedRetryUi && dev.tierPosts >= 2 && dev.state.tier === 'advanced', JSON.stringify({ tierPosts: dev.tierPosts, tier: dev.state.tier }));
+
+  resetDev({ walkthrough_done: true, state: 'ONLINE', tier: 'basic', update: { available: true, count: 2, running: false }, admin: { unlocked: false, seconds_left: 0 } });
+  dev.adminGranted = false;
+  await chrome.goto('/travelcat/#settings');
+  await chrome.waitFor(`document.querySelector('#update-state').textContent === '2 ready'`, 3000);
+  await chrome.ev(`document.querySelector('#row-update').click()`);
+  await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-title').textContent === 'Update ready'`, 2000);
+  await chrome.ev(`document.querySelector('#sheet-actions .btn-primary').click()`);
+  ck('Update now waits for the side switch when no admin grant exists', await chrome.waitFor(`document.querySelector('#sheet-title').textContent === 'One quick switch' && document.querySelector('#sheet-body').innerText.includes('Flip the switch') && document.querySelector('#sheet-body').innerText.includes('Waiting for the side switch')`, 2500), await chrome.ev(`document.querySelector('#sheet-body').innerText`));
+  dev.adminGranted = true;
+  dev.state.admin = { unlocked: true, seconds_left: 60 };
+  ck('update starts after slider grant and shows Updating Mochi', await chrome.waitFor(`document.querySelector('#sheet-title').textContent === 'Updating Mochi…' && document.querySelector('#sheet-body').innerText.includes('Keep Mochi plugged in')`, 7000, 100) && dev.updatePosts === 1 && dev.state.update.running === true, JSON.stringify({ posts: dev.updatePosts, running: dev.state.update.running }));
+
+  resetDev({ walkthrough_done: true, state: 'ONLINE', tier: 'basic', update: { available: true, count: 2, running: false }, admin: { unlocked: false, seconds_left: 0 } });
+  dev.adminGranted = false;
+  await chrome.goto('/travelcat/#settings');
+  await chrome.waitFor(`document.querySelector('#update-state').textContent === '2 ready'`, 3000);
+  await chrome.ev(`document.querySelector('#row-update').click()`);
+  await chrome.waitFor(`document.querySelector('#sheet-actions .btn-primary').textContent === 'Update now'`, 2000);
+  await chrome.ev(`document.querySelector('#sheet-actions .btn-primary').click()`);
+  await chrome.waitFor(`document.querySelector('#sheet-title').textContent === 'One quick switch'`, 2500);
+  dev.adminGranted = true;
+  dev.updateInstallError = 1;
+  dev.state.admin = { unlocked: true, seconds_left: 60 };
+  ck('update.install admin refusal shows a plain unlock-timeout error', await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && !document.querySelector('#sheet-error').hidden && document.querySelector('#sheet-error').textContent.includes('unlock timed out')`, 6000, 100), await chrome.ev(`document.querySelector('#sheet-error').textContent`));
 } finally {
   const errs = chrome.errors.filter((e) => !/Failed to load resource|ERR_EMPTY_RESPONSE|ERR_CONNECTION/.test(e));
   ck('no JS exceptions / CSP errors', errs.length === 0, errs.join(' || '));

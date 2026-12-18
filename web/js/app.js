@@ -12,6 +12,8 @@ const API = '/cgi-bin/tc-api';
 const POLL_MS = 1500;        // foreground status poll (cheap single-jq state endpoint)
 const JOIN_POLL_MS = 1000;   // while joining / saving walkthrough: react as soon as reality changes
 const WT_PENDING_MS = 90000; // how long a just-finished walkthrough is protected from stale state
+const WIFI_PW_PENDING_MS = 10 * 60 * 1000; // the phone may take minutes to rejoin after the AP drops
+const WIFI_REJOIN_MS = 2 * 60 * 1000;
 const REAL_HOST = location.hostname === 'travel.cat';
 
 const DNS_PROFILES = [
@@ -43,6 +45,8 @@ function freshState() {
     dns_profile: 'adguard', dns_degraded: false, uptime: 0, cat: null,
     display_name: null, hostname: null, tier: 'simple', led_night: false,
     family_name: null, walkthrough_done: false, networks: [],
+    wifi_password_set: false, wifi_password_rev: 0,
+    admin: { unlocked: false, seconds_left: 0 },
     uplink_trusted: null, protection: 'paused', saved_networks: [],
     blocklist: { active: false, source: 'off', entries: 0, updated: 0, busy: false, error: null },
     vpn: { connected: false, busy: false, error: null, active: null, state: 'off', failed_id: null,
@@ -75,6 +79,7 @@ const U = {
   sawUpdateRunning: false, checkTimer: 0,
   savedSig: '', protUpdating: false, protMsg: '', protErr: '', protMsgTimer: 0,
   vpnSig: '', vpnActionBusy: null, vpnErr: '', vpnErrTimer: 0,
+  wifiPwPending: null, wifiPwPosting: false, wifiPwPostAt: 0, wifiPwInitiated: false, wifiRejoin: null,
   sheetSeq: 0,
 };
 
@@ -84,6 +89,7 @@ const MOCK = {
   dns_profile: 'adguard', dns_degraded: false, uptime: 14400,
   cat: 'Mochi', display_name: 'Mochi', hostname: 'mochi',
   tier: 'simple', led_night: false, family_name: null, walkthrough_done: false,
+  wifi_password_set: false, wifi_password_rev: 0, admin: { unlocked: false, seconds_left: 0 },
   uplink_trusted: false, protection: 'strict', saved_networks: [],
   blocklist: { active: true, source: 'live', entries: 363000, updated: Math.floor(Date.now() / 1000) - 7200, busy: false, error: null },
   vpn: { connected: false, busy: false, error: null, active: null, state: 'off', failed_id: null,
@@ -217,12 +223,18 @@ function mockApi(op, body) {
     if (m.vpn.active === b.id) { m.vpn.active = null; m.vpn.connected = false; }
     if (m.vpn.failed_id === b.id) { m.vpn.failed_id = null; m.vpn.error = null; }
     syncMockVpn(m.vpn);
-  } else if (op === 'walkthrough.done') m.walkthrough_done = true;
+  }   else if (op === 'walkthrough.done') m.walkthrough_done = true;
   else if (op === 'rename') m.family_name = b.family_name || null;
   else if (op === 'tier.set') m.tier = b.tier;
   else if (op === 'led.set') m.led_night = !!b.night;
-  else if (op === 'admin.request') return { granted: true };
-  else if (op === 'update.check') return { ok: true, queued: true };
+  else if (op === 'admin.request') { m.admin = { unlocked: true, seconds_left: 60 }; return { granted: true }; }
+  else if (op === 'wifi.password.set') {
+    const pw = String(b.password || '');
+    if (pw.length < 8 || pw.length > 63 || /[\x00-\x1f\x7f]/.test(pw)) return { error: 'password', hint: 'Wi-Fi passwords must be 8–63 printable characters.' };
+    m.wifi_password_set = true; m.wifi_password_rev = (Number(m.wifi_password_rev) || 0) + 1;
+  } else if (op === 'wifi.password.clear') {
+    m.wifi_password_set = false; m.wifi_password_rev = (Number(m.wifi_password_rev) || 0) + 1;
+  } else if (op === 'update.check') return { ok: true, queued: true };
   else if (op === 'update.install') {
     m.update.running = true; m.update.available = false;
     setTimeout(() => { m.update.running = false; }, 2500);
@@ -405,6 +417,74 @@ async function sendWalkthroughDone() {
   }
 }
 
+/* ---------- Wi-Fi password change across the AP link drop ---------- */
+function wifiPendingHint(p) {
+  if (!p) return '';
+  return p.expect
+    ? 'Mochi is changing its Wi-Fi password. This phone will disconnect — reconnect to Mochi’s Wi-Fi with the new password, then open travel.cat again.'
+    : 'Mochi is turning off its Wi-Fi password. This phone will disconnect — reconnect to Mochi’s Wi-Fi with no password, then open travel.cat again.';
+}
+function wifiRejoinHint(expect) {
+  return expect
+    ? 'Wi-Fi password is on. Reconnect to Mochi’s Wi-Fi with the new password, then open travel.cat again.'
+    : 'Wi-Fi is open again. Reconnect to Mochi’s Wi-Fi with no password, then open travel.cat again.';
+}
+function saveWifiPwPending(p) {
+  U.wifiPwPending = p;
+  try { localStorage.setItem('tc-wifi-pw-pending', JSON.stringify(p)); } catch (err) { /* private mode */ }
+}
+function clearWifiPwPending() {
+  U.wifiPwPending = null;
+  try { localStorage.removeItem('tc-wifi-pw-pending'); } catch (err) { /* private mode */ }
+}
+function wifiPwPendingActive() {
+  const p = U.wifiPwPending;
+  if (!p) return null;
+  if (Date.now() - (Number(p.ts) || 0) > WIFI_PW_PENDING_MS) { clearWifiPwPending(); return null; }
+  return p;
+}
+function loadWifiPwPending() {
+  try {
+    const raw = localStorage.getItem('tc-wifi-pw-pending');
+    if (!raw) return;
+    const p = JSON.parse(raw);
+    if (!p || (p.op !== 'wifi.password.set' && p.op !== 'wifi.password.clear')
+        || typeof p.expect !== 'boolean' || typeof p.rev !== 'number' || typeof p.ts !== 'number'
+        || Date.now() - p.ts > WIFI_PW_PENDING_MS) {
+      localStorage.removeItem('tc-wifi-pw-pending');
+      return;
+    }
+    U.wifiPwPending = p;
+  } catch (err) { /* private mode / bad JSON */ }
+}
+function setWifiRejoin(expect) {
+  const r = { expect: !!expect, ts: Date.now() };
+  U.wifiRejoin = r;
+  try { localStorage.setItem('tc-wifi-pw-rejoin', JSON.stringify(r)); } catch (err) { /* private mode */ }
+}
+function clearWifiRejoin() {
+  U.wifiRejoin = null;
+  try { localStorage.removeItem('tc-wifi-pw-rejoin'); } catch (err) { /* private mode */ }
+}
+function wifiRejoinActive() {
+  const r = U.wifiRejoin;
+  if (!r) return null;
+  if (Date.now() - (Number(r.ts) || 0) > WIFI_REJOIN_MS) { clearWifiRejoin(); return null; }
+  return r;
+}
+function loadWifiRejoin() {
+  try {
+    const raw = localStorage.getItem('tc-wifi-pw-rejoin');
+    if (!raw) return;
+    const r = JSON.parse(raw);
+    if (!r || typeof r.expect !== 'boolean' || typeof r.ts !== 'number' || Date.now() - r.ts > WIFI_REJOIN_MS) {
+      localStorage.removeItem('tc-wifi-pw-rejoin');
+      return;
+    }
+    U.wifiRejoin = r;
+  } catch (err) { /* private mode / bad JSON */ }
+}
+
 async function flushJoinRetry() {
   if (!U.joinRetry || U.joinPosting) return;
   U.joinPosting = true;
@@ -475,6 +555,17 @@ function applyState(st) {
   S.state = { ...S.state, ...incoming };
   if (typeof S.state.protection !== 'string') S.state.protection = 'paused';
   if (!Array.isArray(S.state.saved_networks)) S.state.saved_networks = [];
+  const adminIn = incoming && incoming.admin && typeof incoming.admin === 'object' ? incoming.admin : null;
+  if (adminIn) {
+    S.state.admin = {
+      unlocked: !!adminIn.unlocked,
+      seconds_left: Math.max(0, Math.round(Number(adminIn.seconds_left) || 0)),
+    };
+  } else if (!S.state.admin || typeof S.state.admin !== 'object') {
+    S.state.admin = { unlocked: false, seconds_left: 0 };
+  }
+  S.state.wifi_password_set = !!S.state.wifi_password_set;
+  S.state.wifi_password_rev = Math.max(0, Math.round(Number(S.state.wifi_password_rev) || 0));
   const blIn = (incoming && incoming.blocklist && typeof incoming.blocklist === 'object')
     ? incoming.blocklist : (S.state.blocklist || {});
   S.state.blocklist = { active: false, source: 'off', entries: 0, updated: 0, busy: false, error: null, ...blIn };
@@ -506,6 +597,41 @@ function applyState(st) {
     }
   }
 
+  const wpPend = wifiPwPendingActive();
+  if (wpPend && (Number(S.state.wifi_password_rev) || 0) > (Number(wpPend.rev) || 0)) {
+    const live = !!U.wifiPwInitiated;
+    const expect = !!wpPend.expect;
+    clearWifiPwPending();
+    if (live) {
+      setWifiRejoin(expect);
+      if (U.sheet && U.sheet.type === 'wifi-password-wait') {
+        setText($('#sheet-title'), expect ? 'Wi-Fi password is on' : 'Wi-Fi is open again');
+        const sb = $('#sheet-body');
+        if (sb) sb.replaceChildren(
+          el('p', { class: 'sheet-text' }, wifiRejoinHint(expect)),
+          el('p', { class: 'sheet-text' }, 'The Wi-Fi name stays the same.'));
+        const sa = $('#sheet-actions');
+        if (sa) {
+          sa.replaceChildren();
+          const done = el('button', { type: 'button', class: 'btn btn-primary' }, 'Done');
+          done.addEventListener('click', closeSheet);
+          sa.append(done);
+        }
+      } else {
+        toast(wifiRejoinHint(expect), 5000);
+      }
+    } else {
+      toast(expect ? 'Wi-Fi password is updated.' : 'Wi-Fi is open again.', 3200);
+    }
+  }
+  if (!U.wifiPwInitiated) {
+    const rj = wifiRejoinActive();
+    if (rj) {
+      clearWifiRejoin();
+      toast(rj.expect ? 'Back on the new Wi-Fi password.' : 'Back on open Wi-Fi.', 2600);
+    }
+  }
+
   if (U.rebooting) {
     const elapsed = Date.now() - U.rebootAt;
     const reset = typeof incoming.uptime === 'number' && incoming.uptime < (U.uptimeBefore || 0);
@@ -522,7 +648,7 @@ let pollTimer = 0;
 let ticking = false;
 function pollDelay() {
   const vpn = S.state.vpn || {};
-  return (U.pendingJoin || U.joinRetry || U.wtDoneAt || S.state.joining
+  return (U.pendingJoin || U.joinRetry || U.wtDoneAt || U.wifiPwPending || S.state.joining
     || U.protUpdating || U.protMsg || U.vpnActionBusy
     || (S.state.blocklist && S.state.blocklist.busy)
     || (vpn.action && vpn.action.status === 'busy')
@@ -546,6 +672,9 @@ async function tick() {
     if (!serverWtDone && wtPending() && !U.wtPosting && Date.now() - U.wtPostAt > 1200) sendWalkthroughDone();
     // retry a join POST lost to the AP drop (idempotent on the engine)
     if (U.joinRetry && !U.joinPosting && Date.now() - U.joinPostAt > 1200) flushJoinRetry();
+    // retry a Wi-Fi password POST lost to the AP reload (deterministic + revision-checked)
+    const wp = wifiPwPendingActive();
+    if (wp && !wp.posted && !U.wifiPwPosting && Date.now() - U.wifiPwPostAt > 1200) flushWifiPwRetry();
     if (S.state.state === 'ONLINE' && !U.autoChecked) {
       // DESIGN §4.1: release check on PWA open, cached; never auto-installs.
       U.autoChecked = true;
@@ -999,13 +1128,20 @@ function renderUpdateBanner(st) {
 
 function renderConn() {
   const b = $('#conn-banner');
-  const show = S.connLost || U.rebooting;
-  setHidden(b, !show);
-  if (show) {
-    setText(b, U.rebooting
+  const wp = wifiPwPendingActive();
+  const rj = wifiRejoinActive();
+  let show = false;
+  let text = '';
+  if (wp) { show = true; text = wifiPendingHint(wp); }
+  else if (S.connLost && rj) { show = true; text = wifiRejoinHint(rj.expect); }
+  else if (S.connLost || U.rebooting) {
+    show = true;
+    text = U.rebooting
       ? (S.connLost ? 'Mochi is restarting — back in about 30 seconds…' : 'Restarting Mochi — back in about 30 seconds…')
-      : 'Mochi went quiet — trying again…');
-  }
+      : 'Mochi went quiet — trying again…';
+  } else if (rj && !S.loaded) { show = true; text = wifiRejoinHint(rj.expect); }
+  setHidden(b, !show);
+  if (show) setText(b, text);
 }
 
 /* ---------- networks ---------- */
@@ -1294,11 +1430,32 @@ function renderSettings(st) {
   const ssid = st.uplink_ssid;
   setHidden($('#row-forget'), !ssid);
   if (ssid) setText($('#forget-ssid'), `“${ssid}”`);
+
+  setText($('#wifi-pw-value'), st.wifi_password_set ? 'Password on' : 'Open');
+  const adminNote = $('#admin-note');
+  const adm = st.admin || {};
+  if (adm.unlocked) {
+    setText(adminNote, `Admin unlocked by switch — ${Math.max(0, Math.round(Number(adm.seconds_left) || 0))} s`);
+    setHidden(adminNote, false);
+  } else {
+    setHidden(adminNote, true);
+  }
+  const wpNote = $('#wifi-pw-note');
+  const wpPend = wifiPwPendingActive();
+  const rj = !wpPend ? wifiRejoinActive() : null;
+  let wpNoteText = '';
+  if (wpPend) wpNoteText = wifiPendingHint(wpPend);
+  else if (rj) wpNoteText = wifiRejoinHint(rj.expect);
+  setText(wpNote, wpNoteText);
+  setHidden(wpNote, !wpNoteText);
 }
 
 async function setTier(tier) {
   if (tier === S.state.tier) return;
-  if (tier === 'advanced' && !S.demo) { openAdminTierSheet(tier); return; }
+  if (tier === 'advanced' && !S.demo && !(S.state.admin && S.state.admin.unlocked)) {
+    openAdminTierSheet(tier);
+    return;
+  }
   const prev = S.state.tier;
   S.state.tier = tier;
   renderSettings(S.state);
@@ -1308,6 +1465,10 @@ async function setTier(tier) {
   } catch (err) {
     S.state.tier = prev;
     renderSettings(S.state);
+    if (err.code === 'admin' && !S.demo) {
+      openAdminTierSheet(tier, 'The unlock expired — flip the side switch again.');
+      return;
+    }
     toast(err.code === 'offline' ? 'Can’t reach Mochi right now.' : 'Couldn’t change that — try again.');
   }
 }
@@ -1327,7 +1488,14 @@ function startAdminWait(onGranted, onTimeout) {
   })();
 }
 
-function openAdminTierSheet(tier) {
+function adminSheetErrorText(err) {
+  if (!err) return '';
+  if (err.code === 'admin') return 'The unlock expired before the switch took effect — flip the side switch again and try again.';
+  if (err.offline || err.code === 'offline') return 'Can’t reach Mochi right now — flip the switch again in a moment.';
+  return 'Couldn’t switch to Advanced — try again.';
+}
+
+function openAdminTierSheet(tier, initialError) {
   renderSettings(S.state); // radio snaps back until the switch unlocks
   openSheet({
     type: 'admin',
@@ -1338,23 +1506,38 @@ function openAdminTierSheet(tier) {
     ],
     actions: [{ label: 'Cancel', kind: 'ghost', onClick: closeSheet }],
   });
-  startAdminWait(async () => {
-    if (!U.sheet || U.sheet.type !== 'admin') return;
-    closeSheet();
-    const prev = S.state.tier;
-    S.state.tier = tier;
-    renderSettings(S.state);
-    try {
-      await api('tier.set', { tier });
-      toast('Advanced unlocked.', 2200);
-    } catch (err) {
-      S.state.tier = prev;
+  if (initialError) setSheetError(initialError);
+  const seq = U.sheet && U.sheet.seq;
+  const attempt = () => {
+    startAdminWait(async () => {
+      if (!U.sheet || U.sheet.type !== 'admin' || U.sheet.seq !== seq) return;
+      setSheetError('');
+      const wait = $('#admin-wait');
+      if (wait) setText(wait, 'Unlocked — switching to Advanced…');
+      const prev = S.state.tier;
+      S.state.tier = tier;
       renderSettings(S.state);
-      toast(err.code === 'offline' ? 'Can’t reach Mochi right now.' : 'Couldn’t switch — try again.');
-    }
-  }, () => {
-    if (U.sheet && U.sheet.type === 'admin') setText($('#admin-wait'), 'Didn’t feel the switch. Close this and try again when you’re ready.');
-  });
+      try {
+        await api('tier.set', { tier });
+        if (!U.sheet || U.sheet.seq !== seq) return;
+        closeSheet();
+        toast('Advanced unlocked.', 2200);
+      } catch (err) {
+        S.state.tier = prev;
+        renderSettings(S.state);
+        if (!U.sheet || U.sheet.seq !== seq) return;
+        setSheetError(adminSheetErrorText(err));
+        if (wait) setText(wait, 'Flip the side switch again to retry.');
+        attempt();
+      }
+    }, () => {
+      if (U.sheet && U.sheet.type === 'admin' && U.sheet.seq === seq) {
+        setText($('#admin-wait'), 'Didn’t feel the switch. Close this and try again when you’re ready.');
+        setSheetError('The side switch didn’t unlock Advanced — flip it and try again.');
+      }
+    });
+  };
+  attempt();
 }
 
 async function toggleLed() {
@@ -1369,6 +1552,149 @@ async function toggleLed() {
     renderSettings(S.state);
     toast('Couldn’t change the light — try again.');
   }
+}
+
+/* ---------- router Wi-Fi password (link drop expected) ---------- */
+function openWifiPasswordSheet(errorMsg) {
+  const isSet = !!S.state.wifi_password_set;
+  const input = el('input', {
+    class: 'input', id: 'ap-pw-input', type: 'password', maxlength: '63',
+    autocomplete: 'new-password', autocapitalize: 'none', autocorrect: 'off', spellcheck: 'false',
+    enterkeyhint: 'next', placeholder: isSet ? 'New Wi-Fi password' : 'Wi-Fi password',
+    'aria-describedby': 'ap-pw-error ap-pw-hint',
+  });
+  const showBtn = el('button', { class: 'link-btn', type: 'button', 'aria-label': 'Show password' }, 'Show');
+  showBtn.addEventListener('click', () => {
+    const show = input.type === 'password';
+    input.type = show ? 'text' : 'password';
+    showBtn.textContent = show ? 'Hide' : 'Show';
+    showBtn.setAttribute('aria-label', show ? 'Hide password' : 'Show password');
+    input.focus();
+  });
+  const err = el('p', { class: 'field-error', id: 'ap-pw-error', role: 'alert', hidden: !errorMsg }, errorMsg || '');
+  const form = el('form', { class: 'sheet-form', novalidate: true },
+    el('label', { class: 'field-label', for: 'ap-pw-input' }, 'New Wi-Fi password'),
+    el('div', { class: 'field-row' }, input, showBtn),
+    el('p', { class: 'sheet-text', id: 'ap-pw-hint' }, 'Use 8–63 characters. Spaces and symbols are fine.'),
+    err);
+  const submit = () => {
+    const msg = validatePsk(input.value);
+    if (msg) { setText(err, msg); setHidden(err, false); input.focus(); return; }
+    setText(err, '');
+    setHidden(err, true);
+    openWifiPasswordConfirm('set', input.value);
+  };
+  form.addEventListener('submit', (e) => { e.preventDefault(); submit(); });
+  const actions = [{ label: isSet ? 'Continue' : 'Set password', kind: 'primary', id: 'ap-pw-submit', onClick: submit }];
+  if (isSet) actions.push({ label: 'Remove password (open Wi-Fi)', kind: 'danger', id: 'ap-pw-remove', onClick: () => openWifiPasswordConfirm('clear') });
+  actions.push({ label: 'Cancel', kind: 'ghost', onClick: closeSheet });
+  openSheet({
+    type: 'wifi-password',
+    title: isSet ? 'Change Wi-Fi password' : 'Set Wi-Fi password',
+    body: [
+      el('p', { class: 'sheet-text' }, isSet
+        ? 'Mochi’s Wi-Fi currently has a password. Set a new one for both bands; the Wi-Fi name stays the same.'
+        : 'Mochi’s Wi-Fi is open right now. Add a password so only people you share it with can join.'),
+      form,
+    ],
+    actions,
+    focus: input,
+  });
+}
+
+function openWifiPasswordConfirm(mode, pw) {
+  const isClear = mode === 'clear';
+  const wasSet = !!S.state.wifi_password_set;
+  const expect = !isClear;
+  const title = isClear ? 'Remove Wi-Fi password?' : (wasSet ? 'Change Wi-Fi password?' : 'Turn on Wi-Fi password?');
+  const warning = isClear
+    ? 'This turns off the Wi-Fi password, so anyone nearby can join Mochi’s Wi-Fi again. This phone will disconnect — reconnect to Mochi’s Wi-Fi with no password, then open travel.cat again.'
+    : (wasSet
+      ? 'This changes Mochi’s Wi-Fi password on both bands. This phone will disconnect — reconnect to Mochi’s Wi-Fi with the new password, then open travel.cat again.'
+      : 'This turns on a Wi-Fi password for Mochi on both bands. This phone will disconnect — reconnect to Mochi’s Wi-Fi with the new password, then open travel.cat again.');
+  const label = isClear ? 'Remove password' : (wasSet ? 'Change password' : 'Turn on password');
+  openSheet({
+    type: 'wifi-password-confirm',
+    title,
+    body: [
+      el('p', { class: 'sheet-text' }, warning),
+      el('p', { class: 'sheet-text' }, 'The Wi-Fi name stays the same.'),
+    ],
+    actions: [
+      { label, kind: 'primary', id: 'ap-pw-confirm', onClick: () => {
+        submitWifiPassword(isClear ? 'wifi.password.clear' : 'wifi.password.set', isClear ? {} : { password: pw }, expect);
+      } },
+      { label: 'Cancel', kind: 'ghost', onClick: closeSheet },
+    ],
+  });
+}
+
+function openWifiWaitSheet(p) {
+  openSheet({
+    type: 'wifi-password-wait',
+    title: p.expect ? 'Changing Wi-Fi password…' : 'Turning off Wi-Fi password…',
+    body: [
+      el('p', { class: 'sheet-text' }, wifiPendingHint(p)),
+      el('p', { class: 'sheet-text' }, 'This takes a few seconds. The Wi-Fi name stays the same.'),
+    ],
+    actions: [{ label: 'Close', kind: 'ghost', onClick: closeSheet }],
+  });
+}
+
+async function submitWifiPassword(op, body, expect) {
+  const p = {
+    op, body, expect: !!expect,
+    rev: Number(S.state.wifi_password_rev) || 0,
+    posted: false, ts: Date.now(),
+  };
+  U.wifiPwInitiated = true;
+  saveWifiPwPending(p);
+  openWifiWaitSheet(p);
+  U.wifiPwPosting = true;
+  U.wifiPwPostAt = Date.now();
+  try {
+    await api(op, body);
+    if (U.wifiPwPending === p) { p.posted = true; saveWifiPwPending(p); }
+  } catch (err) {
+    if (U.wifiPwPending !== p) return;
+    if (err && (err.offline || err.code === 'offline')) {
+      // The AP can drop before or while tc-api answers: keep the pending change for retry.
+    } else {
+      clearWifiPwPending();
+      const msg = err && err.code === 'password'
+        ? ((err.data && err.data.hint) || 'Wi-Fi passwords must be 8–63 printable characters.')
+        : 'Couldn’t change the Wi-Fi password — try again.';
+      openWifiPasswordSheet(msg);
+      return;
+    }
+  } finally {
+    U.wifiPwPosting = false;
+  }
+  if (U.wifiPwPending === p) {
+    render();
+    tick().catch(() => {});
+  }
+}
+
+async function flushWifiPwRetry() {
+  const p = wifiPwPendingActive();
+  if (!p || p.posted || U.wifiPwPosting) return;
+  U.wifiPwPosting = true;
+  U.wifiPwPostAt = Date.now();
+  try {
+    await api(p.op, p.body);
+    if (U.wifiPwPending === p) { p.posted = true; saveWifiPwPending(p); }
+  } catch (err) {
+    if (U.wifiPwPending !== p) return;
+    if (err && (err.offline || err.code === 'offline')) return;
+    if (err && err.code === 'password') {
+      clearWifiPwPending();
+      toast((err.data && err.data.hint) || 'Wi-Fi passwords must be 8–63 printable characters.', 3600);
+    }
+  } finally {
+    U.wifiPwPosting = false;
+  }
+  render();
 }
 
 /* ---------- update flow ---------- */
@@ -2316,6 +2642,7 @@ function wire() {
   $('#row-add-mullvad').addEventListener('click', openMullvadSheet);
   $('#row-add-home').addEventListener('click', openHomeVpnSheet);
   $('#btn-blocklist-update').addEventListener('click', updateBlocklist);
+  $('#row-wifi-password').addEventListener('click', () => openWifiPasswordSheet());
   $('#row-dns').addEventListener('click', () => go('#dns'));
   $('#row-settings-dns').addEventListener('click', () => go('#dns'));
   $('#row-networks').addEventListener('click', () => go('#networks'));
@@ -2455,6 +2782,8 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 }
 
 loadWtPending();
+loadWifiPwPending();
+loadWifiRejoin();
 wire();
 route();
 render();

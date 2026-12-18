@@ -224,9 +224,17 @@
     <h2 class="group-title" id="tier-heading">Experience level</h2>
     <div class="rows choice-list" id="tier-list" role="radiogroup" aria-labelledby="tier-heading"></div>
     <p class="fineprint small" id="tier-note">Simple covers everyday use. Nothing is ever deleted when you switch.</p>
+    <p class="fineprint small" id="admin-note" role="status" hidden></p>
 
     <h2 class="group-title">Network</h2>
     <div class="rows">
+      <button class="row" id="row-wifi-password" type="button">
+        <span class="row-main">
+          <span class="row-label">Wi-Fi password</span>
+          <span class="row-sub2">Protect Mochi’s own Wi-Fi</span>
+        </span>
+        <span class="row-value" id="wifi-pw-value">Open</span><span class="chev" aria-hidden="true">›</span>
+      </button>
       <button class="row" id="row-settings-dns" type="button">
         <span class="row-main"><span class="row-label">Internet helper</span></span>
         <span class="row-value" id="row-settings-dns-value">AdGuard</span><span class="chev" aria-hidden="true">›</span>
@@ -246,6 +254,7 @@
         <span class="chev" aria-hidden="true">›</span>
       </button>
     </div>
+    <p class="inline-note warn" id="wifi-pw-note" role="status" hidden></p>
 
     <div id="settings-basic" hidden>
       <h2 class="group-title">Comfort</h2>

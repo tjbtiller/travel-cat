@@ -6,8 +6,9 @@ How the images were built and proven: `docs/IMAGE-MANIFEST.md`.
 
 > **2026-12-18 owner ruling — APs are OPEN.** Both product images rebuilt: the APs use
 > `encryption=none`, no Wi-Fi key, `ieee80211w=0`; no PSK is generated or baked. Giftees
-> set their own Wi-Fi password after Christmas (PWA path is still a gap — LuCI only;
-> see DESIGN §1/§5). The card's WIFI QR is `WIFI:T:nopass;S:<ssid>;;`.
+> set/change/clear their own WPA2 password in Settings → Wi-Fi password (both radios,
+> 8–63 chars; link-drop pending + rejoin hint; DESIGN §1/§5). The card's WIFI QR is
+> `WIFI:T:nopass;S:<ssid>;;`.
 > **Bench caveat:** before an uplink is configured an iPhone joining the open SSID will
 > probe captive.apple.com, which dnsmasq cannot resolve (no upstream) and which this
 > router does not intercept — expect an iOS "no internet" note, not a CNA sheet;
@@ -163,8 +164,9 @@ Print A6, then the `docs/gift-card.md` quality gates (scan from paper, two phone
 - **Needs the generic image** (re-identity without rebuilding, testing): flash it with its identity in one go —
   `scp` both files, then `sysupgrade -n -v -f /tmp/travelcat-identity-A.tar.gz /tmp/travelcat-25.12.6-unit-generic-sysupgrade.bin`.
   Armed on first boot, **not reset-proof**: a factory reset returns it to generic OpenWrt (no wifi, 192.168.1.1, empty password).
-- **Giftee wants the Wi-Fi password set** → no PWA control yet (DESIGN §5 gap); today via LuCI
-  Wireless (`encryption=psk2` + key on both `default_radio*`), or add the PWA row before gifting.
+- **Giftee wants the Wi-Fi password set** → Settings → Wi-Fi password: enter 8–63 chars, confirm,
+  reconnect to the SSID with the new password and reopen `travel.cat`; Remove password returns to
+  open Wi-Fi. LuCI Wireless still works for troubleshooting.
 - **Bricked** → OEM u-boot TFTP recovery restores stock (RESEARCH §4; needs Cudy's stock firmware — download it to
   `images/upstream/cudy/` before bench day). No case opening.
 - **After an OTA update** (`docs/OTA.md`): the cat is back on its previous version by itself and says so → it rolled

@@ -567,6 +567,10 @@ scenario_api() {   # the PWA's path: tc-api → the action spool → tc-state �
   guest "REQUEST_METHOD=GET QUERY_STRING=op=state /www/cgi-bin/tc-api 2>/dev/null | tail -n 1"
   ck "GET op=state carries the ota object" "$(jq -c '{a: .ota.available.build_id, s: .ota.supported, b: .ota.busy, st: .state}' <<<"$OUT")" "{\"a\":$new,\"s\":true,\"b\":null,\"st\":\"ONLINE\"}"
   cgi_post ota.install '{}'
+  ck "POST ota.install without the side switch is refused at the CGI" "$OUT" '{"error":"admin","hint":"flip the side switch (60s)"}'
+  guest "ACTION=pressed BUTTON=mode TYPE=switch /etc/rc.button/mode; echo ok"
+  cgi_post ota.install '{}'
+  ck "POST ota.install with the slider grant is queued" "$OUT" '{"ok":true,"queued":true}'
   drain 'i=0; while [ $i -lt 300 ] && ! grep -q "^sysupgrade -v" /tc-sim/mock/log 2>/dev/null; do sleep 0.2; i=$((i + 1)); done'
   ck "POST ota.install → engine → tc-ota → sysupgrade, settings kept" "$(sysupgrade_calls)$(flags)" "-T /tmp/travelcat-ota/image.bin;-v /tmp/travelcat-ota/image.bin;"
   cgi_post ota.nonsense '{}'

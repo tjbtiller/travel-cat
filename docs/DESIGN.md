@@ -105,14 +105,21 @@ portals) the normal §2.2 dance applies. Bench test: join the open SSID on an iP
 *before* configuring an uplink, watch for the iOS prompt, then scan the
 `travel.cat` QR (the bench phone / owner can try this on the device).
 
-*Gap — setting a Wi-Fi password after Christmas:* there is no PWA or walkthrough
-control to turn the AP from open to WPA today (Settings §5 has no AP-security row,
-and `tc-state` has no action for it). Only LuCI (Advanced tier) can edit
-`wireless.default_radio*`, and Advanced itself needs the side-switch admin handler
-which is not implemented yet — weak for a non-technical giftee. Smallest next
-change if the owner wants it: a Basic-tier "Wi-Fi password" row + a `tc-state`
-action that writes `encryption=psk2`, `key=<8..63>`, `ieee80211w=0` on both AP
-sections and reloads wifi. Owner decision pending.
+*Setting a Wi-Fi password after Christmas (implemented 2026-12-18):* Settings has a
+**Wi-Fi password** row (all tiers, no admin grant needed) → in-page sheet with
+show/hide + 8–63 character validation + confirmation wording that this phone will
+disconnect and how to reconnect with the new password (or no password). The engine
+ops `wifi.password.set` (`{password}`; 8–63 printable chars validated at tc-api and
+again in `tc-state`) and `wifi.password.clear` write `encryption=psk2`,
+`key=<8..63>`, `ieee80211w=0` (or `encryption=none`, no key) on every AP-mode
+`wireless` section, commit wireless, bump `travelcat.config.wifi_password_rev` and
+run `wifi reload`. `state.json` publishes `wifi_password_set` and
+`wifi_password_rev` (never the key). Because the PWA is served over the AP, the
+change is stored in `localStorage` (`tc-wifi-pw-pending`) and retried; the banner,
+settings note and wait sheet tell the user to reconnect to Mochi’s Wi-Fi with the
+new password (or none) and reopen `travel.cat`; the revision clears pending only
+after the engine truth lands. `20-travelcat-identity` preserves a valid user-set
+`psk2` + key across hotplug/reboot/OTA instead of forcing it back to open.
 
 ### 1.2 QR gift-card pipeline (summary — full spec in gift-card.md)
 
@@ -396,12 +403,19 @@ free, 580 MHz single core; measured on unit A 2026-12-18):
     100) points into wg; a provider-pushed DNS address in an imported .conf is
     ignored (router keeps its own DoH profiles/blocklist).
 - **Admin model — "physical presence":** the TR1200's side **mode slider** (EV_SW
-  `BTN_0`, see DTS in RESEARCH.md) is the admin grant: flipping it issues a 60-second
-  admin token broadcast to the LAN (PWA shows "Admin unlocked by switch — 60 s"), used
-  by destructive actions (factory reset, update install, tier unlock, network delete).
-  Rationale: non-technical giftees get zero passwords; a guest on the LAN still cannot
-  damage the router without **physical** access; sliding back cancels early. The reset
-  button keeps its 10 s factory-reset semantics (re-arming identity per §1.1).
+  `BTN_0`, see DTS in RESEARCH.md) is the admin grant: `files/etc/rc.button/mode`
+  creates/touches `/var/run/travelcat/admin.token` on `pressed` (60 s TTL by mtime)
+  and removes it on `released` (early cancel). `tc-state` and `tc-api` treat a fresh
+  token as the grant; `state.admin` publishes `{unlocked, seconds_left}` (PWA shows
+  "Admin unlocked by switch — 60 s"). Admin-gated ops are `update.install`,
+  `ota.install` (manual PWA install only; the nightly automatic updater never needs
+  a grant) and `tier.set` to `advanced`; both `tc-api` (immediate refusal) and
+  `tc-state` (defence in depth) enforce it. The Advanced sheet polls
+  `admin.request`, retries/errors plainly if the grant expires, and unlocks only
+  when `tier.set` is accepted. Rationale: non-technical giftees get zero passwords;
+  a guest on the LAN still cannot damage the router without **physical** access;
+  sliding back cancels early. The reset button keeps its 10 s factory-reset
+  semantics (re-arming identity per §1.1).
   *Emergency support path:* root login password, generated at flash time, printed on
   the **owner's private record only** (never the gift card), for Tyler-driven
   remote-assist via travel.cat → "call Tyler" flow (roadmap: Tailscale, v2).
@@ -488,24 +502,28 @@ and shows a "you can always come back" note).
   `vpn.action` busy → done/error instead of guessing from profile lists.
 - Show me around again (walkthrough replay)
 
+**Simple** also shows Settings → **Wi-Fi password** (open → WPA2-PSK on both bands,
+validate, confirm, change, or revert to open) with link-drop-safe pending + rejoin
+hint (§1; ops `wifi.password.set` / `wifi.password.clear`). This lives in Settings
+for every tier so a non-technical giftee can set their own router password.
+
 **Basic** (+):
 - Status light switch (LED night mode; `led.set`)
 - Software update: "Up to date · checked <when>" / "Update available", *Check now*, *Update now*,
-  the auto-update switch (`ota.check` / `ota.install` / `ota.auto`; no admin grant — it is the
-  same verified step the cat takes by itself). *(UI piece pending — `docs/OTA.md` §5 has the
-  contract; it belongs in Simple: a giftee never opens Basic to learn the cat is current. The
-  old package-list ops `update.check` / `update.install` are superseded and go with it.)*
+  the auto-update switch (`ota.check` / `ota.install` / `ota.auto`; manual `ota.install`
+  requires the side-switch admin grant, while the cat's automatic nightly update needs none).
+  *(UI piece pending — `docs/OTA.md` §5 has the contract; it belongs in Simple: a giftee never
+  opens Basic to learn the cat is current. The old package-list ops `update.check` /
+  `update.install` are superseded and go with it.)*
 - **Still to build from the design:** AP channel / bandwidth, band toggles, timezone
   override, hotel-network tips card, speed chip.
-- **Gap (owner decision pending):** no "Wi-Fi password" row exists yet, although the
-  2026-12-18 ruling expects giftees to set their own AP password after Christmas (§1);
-  today only LuCI can change the AP from open to WPA.
 
 **Advanced** (+):
 - LuCI link (`http://travel.cat/luci/` — `/www/luci` symlink shipped in the image, warned: "the workshop — easy to
   break things here")
-- **Needs the physical side switch** (`admin.request`); the slider token handler is not
-  implemented in `tc-state` yet, so unlocking Advanced on the device is refused today.
+- **Needs the physical side switch** (`admin.request`): flip the side mode slider, the
+  `/etc/rc.button/mode` handler writes the 60 s admin token, `state.admin.unlocked` shows
+  the countdown, and `tier.set` to `advanced` is accepted only while the grant is live.
 - **Still to build from the design:** firewall zone summary, MAC-policy override,
   identity re-arm / reset from the PWA (the PWA reset scaffold was removed in the UX
   pass rather than posted to an absent action), travelmate log download.
@@ -630,7 +648,7 @@ single amber note + one retry button; never a red wall of error text. The cat lo
   native one-tap install** needs a secure context (https or localhost) + service
   worker for `beforeinstallprompt`; over plain http the row/step detects this and
   shows the honest fallback (browser menu shortcut steps + the HTTPS caveat), never a
-  dead button. `sw.js` (`travelcat-shell-v2`) caches the static shell network-first
+  dead button. `sw.js` (`travelcat-shell-v3`) caches the static shell network-first
   for navigations, cache-first for assets, and bypasses `/cgi-bin/` (live state);
   it registers only when `isSecureContext` and is therefore inert on-device until
   fronted by TLS (the router is the server — offline shell cache is a future-TLS
@@ -647,9 +665,12 @@ single amber note + one retry button; never a red wall of error text. The cat lo
   JSON), `POST tc-api?op=<action>` (dns.set, network.join, network.forget, network.scan,
   portal.check, reboot, update.check, update.install, walkthrough.done, rename, tier.set,
   led.set, admin.request, network.trust.set, vpn.import, vpn.mullvad.setup,
-  vpn.connect, vpn.disconnect, vpn.forget, **blocklist.update**, ota.check, ota.install,
-  ota.auto). `ota.*` drive `/usr/bin/tc-ota` (`docs/OTA.md`); `GET state` carries its status as
-  the top-level `ota` object.
+  vpn.connect, vpn.disconnect, vpn.forget, **blocklist.update**, **wifi.password.set**,
+  **wifi.password.clear**, ota.check, ota.install, ota.auto). `ota.*` drive `/usr/bin/tc-ota`
+  (`docs/OTA.md`); `GET state` carries its status as the top-level `ota` object. `state.json`
+  also carries `wifi_password_set`, `wifi_password_rev` and `admin: {unlocked, seconds_left}`
+  (never the Wi-Fi key or token path); `tc-api` additionally validates `wifi.password.set`
+  (8–63 printable chars) and returns `{"error":"password","hint":"…"}` before queuing.
   The UX pass (2026-12-18) added `joining`, `tier`, `led_night`, `family_name`,
   `walkthrough_done` and `ota` to the state answer, made `GET state` a single jq over cached
   files (~0.15 s on unit A, down from ~0.33 s), and made the PWA durable across a lost or
@@ -689,9 +710,9 @@ single amber note + one retry button; never a red wall of error text. The cat lo
   renamed whole) and `tc-state` is the single consumer that validates and applies it. The
   state answer is the engine's `state.json` plus unit info, the `travelcat` settings and the
   picker's last scan (`networks[]`, `current` marking the uplink). The UX pass removed the
-  `speedtest` and `reset.armed` scaffolds from the PWA; the slider admin token handler
-  behind `admin.request` is still to build, so update install and Advanced unlock remain
-  refused until the side-switch grant exists. The scaffold ships a **mock fallback** only
+  `speedtest` and `reset.armed` scaffolds from the PWA; the slider admin token handler is
+  implemented (`/etc/rc.button/mode` + `state.admin`), so update install/OTA install and
+  Advanced unlock work after flipping the physical side switch. The scaffold ships a **mock fallback** only
   when the CGI is absent (e.g. `python3 -m http.server` on the laptop; never on
   `travel.cat`) — the app renders demo data with a subtle "demo" chip; a lost connection
   to the real router shows a reconnect banner instead of pretending to be demo.

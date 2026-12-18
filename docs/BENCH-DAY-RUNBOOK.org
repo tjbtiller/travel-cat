@@ -55,7 +55,7 @@ the simulators (FLASH-CHEAT 10, IMAGE-MANIFEST 9).
   on 25.12.6 and that mechanism is retired (DESIGN 1.1, IMAGE-MANIFEST 6.1).
 - **2026-12-18 owner ruling: APs ship OPEN** (`encryption=none`, no key,
   `ieee80211w=0`); no PSK is generated or printed. Giftees set their own password
-  after Christmas (PWA path is still a gap; DESIGN 1/5). Cards carry
+  after Christmas (Settings → Wi-Fi password; DESIGN 1/5). Cards carry
   `WIFI:T:nopass;S:<ssid>;;` and no password line. Open-SSID CNA trade-off and
   bench test: DESIGN 1, Part 3 Step 0.
 
@@ -191,10 +191,11 @@ node tools/simulate-web.mjs       # PWA onboarding/Protection/VPN, ~50 s (headle
 ```
 
 - `simulate-firstboot.sh all`: 209 pass, 0 fail (IMAGE-MANIFEST 5).
-- `simulate-tcstate.sh`: 347 checks, 17 scenarios, 0 fail (IMAGE-MANIFEST 8).
-- `simulate-ota.sh`: 123 pass, 0 fail.
-- `simulate-web.mjs`: 82/82 (onboarding bounce/lag, join retry, 1.5 s poll, Online ~2.5 s,
-  Protection/blocklist/trust, VPN sheets and import/failed states, a11y/overflow).
+- `simulate-tcstate.sh`: 387 checks, 19 scenarios, 0 fail (IMAGE-MANIFEST 8).
+- `simulate-ota.sh`: 125 pass, 0 fail.
+- `simulate-web.mjs`: 113/113 (onboarding bounce/lag, join retry, 1.5 s poll, Online ~2.5 s,
+  Protection/blocklist/trust, VPN sheets and import/failed states, Wi-Fi password
+  set/clear/link-drop pending, admin slider grant and update gating, a11y/320×300 sheet fit).
 - First-boot simulator cases (IMAGE-MANIFEST 5): unit-A first boot 52/52; unit-B
   52/52; generic first boot 43/43 (stays stock); generic plus identity-A tar 52/52;
   unit-A second boot 6/6 (durable uci flag, one engine pass publishes state.json,
@@ -280,7 +281,7 @@ Reboot (`reboot`), reconnect, and re-check. Expected (headless: unit-A second bo
 
 Test as if Tyler were the giftee, exactly as designed (BUILD-PLAN Phase 2; DESIGN 6).
 Every real-device interaction below is [UNVERIFIED-bench]; engine logic is proven
-headless (347 checks, IMAGE-MANIFEST 8). What the image can and cannot do today is
+headless (387 checks, IMAGE-MANIFEST 8). What the image can and cannot do today is
 noted per step.
 
 ** Step 0 - join SSID and open the PWA - DESIGN section 6, FLASH-CHEAT section 6
@@ -395,11 +396,13 @@ noted per step.
 - Bench test: flip slider -> PWA `admin.request` should report `granted:true`; try an
   admin-gated action (e.g. Advanced tier or update install) within 60 s; after 60 s or
   sliding back it must refuse. [UNVERIFIED-bench]
-- Current image gap: the slider admin token handler is not in the image - the PWA
-  calls `admin.request` and `reset.armed`, but `tc-state` has no handlers for either,
-  so `admin.request` never grants and `update.install` is refused for lack of admin
-  grant (IMAGE-MANIFEST 8, files/usr/bin/tc-state). Expected current result: slider
-  test cannot pass yet; the PWA shows the "Flip the switch..." alert. Open item.
+- Current image implementation: `/etc/rc.button/mode` handles hotplug `pressed`
+  (creates `/var/run/travelcat/admin.token`, 60 s TTL) and `released` (removes it);
+  `tc-state`/`tc-api` enforce it for `update.install`, `ota.install` (manual PWA install)
+  and `tier.set=advanced`, and publish `state.admin.{unlocked,seconds_left}`. Bench
+  test remains [UNVERIFIED-bench] on real slider hardware; simulator covers the
+  handler, state, expiry and refusal paths. The PWA Advanced/update sheets show plain
+  errors when the grant is absent or expires.
 
 ** Step 5 - PWA add to home screen - DESIGN section 6 Step 5, section 7
 
@@ -503,8 +506,6 @@ done
 
 ** Missing in this image - IMAGE-MANIFEST section 8
 
-- Slider admin token (`admin.request`) - so `update.install` and anything else
-  admin-gated is refused until that handler exists.
 - Speed chip (`speedtest`).
 - PWA reset (`reset.armed`) - use hardware reset until then.
 - Franchise seed list and home-mode firewall posture.
@@ -601,11 +602,11 @@ done
 |---|---|---|---|
 | 1 | Identity and names (proposal) | Unit A: cat `Mochi`, SSID `Mochi express`, hostname `mochi`; Unit B: `Biscuit`, `Biscuit express`, `biscuit`; identity in per-unit ROM via `90-travelcat-identity` + uci-defaults; generic image has none | DESIGN 1, 1.1; IMAGE-MANIFEST 4; FLASH-CHEAT 10.2 (names still proposal) |
 | 2 | Default DNS | AdGuard default; five profiles (AdGuard `dns.adguard-dns.com`, Cloudflare, Google, Quad9, Router's own); DoH one instance `127.0.0.1#5353`; portal dance uses DHCP DNS during PORTAL/ASSOCIATED and re-asserts on ONLINE; degraded fallback after 2 failures | DESIGN 3, 3.1, 3.2; IMAGE-MANIFEST 8 |
-| 3 | Admin model | Physical side mode slider (`EV_SW BTN_0`) grants a 60-second admin token; root password set by hand on bench, never baked, blanked by factory reset; reset button keeps 10 s factory reset; token handler not yet implemented in image | DESIGN 4; FLASH-CHEAT 4, 7; IMAGE-MANIFEST 5, 8 |
+| 3 | Admin model | Physical side mode slider (`EV_SW BTN_0`) grants a 60-second admin token via `/etc/rc.button/mode` (`state.admin.unlocked`, `admin.request`); `update.install`, manual `ota.install` and Advanced tier require it; root password set by hand on bench, never baked, blanked by factory reset; reset button keeps 10 s factory reset | DESIGN 4; FLASH-CHEAT 4, 7; IMAGE-MANIFEST 5, 8 |
 | 4 | Giftee-learned home networks | No owner home credentials embedded; giftee learns home network via PWA at first run (priority-1 `home` design). Image currently has no `home` action/home-mode/franchise seed list; `network.join` stores travelmate uplinks | DESIGN 0.5, 2.1, 4; IMAGE-MANIFEST 8 (contradicted by BUILD-PLAN Pre-decision 2) |
 | 5 | Regulatory country | `US` on both radios, baked by `ucidef_set_country` in `files/etc/board.d/90-travelcat-identity`; confirmed at bench | FLASH-CHEAT 10.1; IMAGE-MANIFEST 6.3, 5 |
 | 6 | Walkthrough once | Shipped default `travelcat.config.walkthrough_done=0`; overlay appears once; after completion persists across reboot in `/etc/config/travelcat`; factory reset drops it to false; PWA reset (`reset.armed`) not yet implemented | DESIGN 6; IMAGE-MANIFEST 5, 8; FLASH-CHEAT 5, 7 |
-| 7 | Wi-Fi security (2026-12-18 owner ruling) | APs open: `encryption=none`, no key, `ieee80211w=0`; no PSK generated/baked; card QR `WIFI:T:nopass;S:<ssid>;;`; giftees set own password on Christmas (PWA path still a gap; open-AP CNA trade-off documented) | DESIGN 1, 6; FLASH-CHEAT; IMAGE-MANIFEST 4, 5 |
+| 7 | Wi-Fi security (2026-12-18 owner ruling) | APs open: `encryption=none`, no key, `ieee80211w=0`; no PSK generated/baked; card QR `WIFI:T:nopass;S:<ssid>;;`; giftees set/change/clear their own WPA2 password in Settings → Wi-Fi password (`wifi.password.set`/`wifi.password.clear`, link-drop pending + rejoin hint; open-AP CNA trade-off documented) | DESIGN 1, 6; FLASH-CHEAT; IMAGE-MANIFEST 4, 5 |
 | 8 | Saved-network trust (2026-12-18 owner request) | Saved uplinks get `trusted` in `/etc/config/travelcat` `config saved`, default untrusted; `network.trust.set` toggles live; untrusted = strict (blocklist ON), trusted/home = lenient (blocklist OFF), not ONLINE = paused; firewall baseline unchanged | DESIGN 4; state.json `saved_networks`/`protection`/`uplink_trusted`; sim `trust` |
 | 9 | DNS blocklist (2026-12-18 owner request) | AdGuard Home/Pi-hole do not fit 16 MB flash (extroot only); shipped thin `tc-blocklist` downloads Hagezi Multi PRO + TIF Mini (~363k domains, dnsmasq `local=/` format, ~6 MB RSS) into /tmp daily 04:37 + on demand; 9,927-entry flash fallback; no extra package (`adblock-fast` evaluated, not installed) | DESIGN 3.3, 4; `files/usr/bin/tc-blocklist`; sim `trust`/`vpn` |
 | 10 | VPN (2026-12-18 owner request) | Tailscale 33.3 MB installed cannot fit onboard (extroot only, not faked); WireGuard via `kmod-wireguard` + `wireguard-tools` (~215 KB compressed) shipped: `vpn.import` home `.conf` + Mullvad 16-digit account flow via api.mullvad.net/wg; kill switch via `lan_wan`/`lan_vpn` forwardings (suspended in PORTAL); key only in `/etc/config/network` 0600 | DESIGN 4; `files/usr/lib/travelcat/vpn.sh`; sim `vpn` |

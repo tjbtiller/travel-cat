@@ -61,6 +61,8 @@ LED="" LED_ON=255 led_cur="" blink_pid=""
 # trust + DNS blocklist (DESIGN §4): protection = strict | lenient | paused
 uplink_trusted="" protection=paused block_source=off block_entries=0 dns_dirty=0
 block_updated=0 block_busy=0 block_error=""
+# AP security (user's own Wi-Fi password; the key never leaves /etc/config/wireless) + physical admin grant
+wifi_password_set=0 wifi_password_rev=0 admin_unlocked=0 admin_seconds_left=0
 # VPN (vpn.sh): active profile id, connection flags, bring-up throttle / connect timeout
 vpn_active_id_cur="" vpn_connected=0 vpn_up=0 vpn_bring_at=0 vpn_bring_id=""
 vpn_state=off vpn_connect_at=0 vpn_connect_id="" vpn_failed_id=""
@@ -111,8 +113,53 @@ doh_ok() {   # $1 = profile: does its DoH endpoint answer a real query? Asked at
 		--resolve "$host:443:$ip" "https://$host/dns-query?dns=$DOH_QUERY")" = 200 ]
 }
 
+admin_left() {   # seconds left on the 60 s grant (0 = locked / expired)
+	[ -f "$TOKEN" ] || { echo 0; return; }
+	local m age
+	m=$(date -r "$TOKEN" +%s 2>/dev/null || echo 0)
+	age=$(( $(date +%s) - m ))
+	[ "$age" -lt 0 ] && age=0
+	if [ "$age" -le 60 ]; then echo $((60 - age)); else echo 0; fi
+}
+
 admin_granted() {   # the side-switch handler touches $TOKEN; a grant is 60 s old at most (DESIGN §4)
-	[ -f "$TOKEN" ] && [ $(( $(date +%s) - $(date -r "$TOKEN" +%s 2>/dev/null || echo 0) )) -le 60 ]
+	[ "$(admin_left)" -gt 0 ]
+}
+
+ap_ifaces() {   # wifi-iface sections in AP mode, on both radios
+	local s
+	for s in $(uci -q show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.]*\)=wifi-iface$/\1/p'); do
+		[ "$(uci -q get "wireless.$s.mode")" = ap ] && printf '%s\n' "$s"
+	done
+}
+
+wifi_password_read() {   # publish AP security truth + admin grant without exposing any secret
+	local dump line cur="" mode="" enc="" key="" ap=0 psk=0
+	# One `uci show` per tick: per-option uci processes are too slow on the MIPS/ash target.
+	dump=$(uci -q show wireless 2>/dev/null)
+	while IFS= read -r line; do
+		case "$line" in
+		wireless.*=wifi-iface)
+			if [ -n "$cur" ] && [ "$mode" = ap ]; then
+				ap=$((ap + 1))
+				[ "$enc" = psk2 ] && [ -n "$key" ] && psk=$((psk + 1))
+			fi
+			cur=${line#wireless.}; cur=${cur%%=*}; mode="" enc="" key=""
+			;;
+		"wireless.$cur.mode="*) mode=${line#*=}; mode=${mode#\'}; mode=${mode%\'} ;;
+		"wireless.$cur.encryption="*) enc=${line#*=}; enc=${enc#\'}; enc=${enc%\'} ;;
+		"wireless.$cur.key="*) key=${line#*=}; key=${key#\'}; key=${key%\'} ;;
+		esac
+	done <<EOF
+$dump
+EOF
+	if [ -n "$cur" ] && [ "$mode" = ap ]; then
+		ap=$((ap + 1))
+		[ "$enc" = psk2 ] && [ -n "$key" ] && psk=$((psk + 1))
+	fi
+	[ "$ap" -gt 0 ] && [ "$psk" = "$ap" ] && wifi_password_set=1 || wifi_password_set=0
+	admin_seconds_left=$(admin_left)
+	[ "$admin_seconds_left" -gt 0 ] && admin_unlocked=1 || admin_unlocked=0
 }
 
 # ---- DNS enforcement ------------------------------------------------------------------------------------
@@ -390,6 +437,9 @@ read_cfg() {
 	family_name=$(uci -q get travelcat.config.family_name)
 	walkthrough_done=$(uci -q get travelcat.config.walkthrough_done)
 	[ "$walkthrough_done" = 1 ] && walkthrough_done=1 || walkthrough_done=0
+	wifi_password_rev=$(uci -q get travelcat.config.wifi_password_rev)
+	case "$wifi_password_rev" in ''|*[!0-9]*) wifi_password_rev=0 ;; esac
+	wifi_password_read
 	iface=$(uci -q get travelmate.global.trm_iface)
 	iface=${iface:-trm_wwan}
 }
@@ -446,6 +496,12 @@ publish() {   # written whole or not at all (rename): no reader ever sees half a
 	json_add_boolean led_night "$led_night"
 	if [ -n "$family_name" ]; then json_add_string family_name "$family_name"; else json_add_null family_name; fi
 	json_add_boolean walkthrough_done "$walkthrough_done"
+	json_add_boolean wifi_password_set "$wifi_password_set"
+	json_add_int wifi_password_rev "$wifi_password_rev"
+	json_add_object admin
+	json_add_boolean unlocked "$admin_unlocked"
+	json_add_int seconds_left "$admin_seconds_left"
+	json_close_object
 	if [ -n "$uplink_ssid" ]; then json_add_boolean uplink_trusted "$uplink_trusted"; else json_add_null uplink_trusted; fi
 	json_add_string protection "$protection"
 	json_add_array saved_networks
@@ -791,8 +847,56 @@ act_tier_set() {
 	simple|basic|advanced) ;;
 	*) log "action refused: tier.set with an unknown tier"; return ;;
 	esac
+	if [ "$tier" = advanced ] && ! admin_granted; then
+		log "action refused: tier.set advanced without an admin grant"
+		return
+	fi
 	uci set travelcat.config.tier="$tier"
 	cfg_commit
+}
+
+wifi_password_bump() {   # durable revision so the PWA can confirm a change after the AP drops
+	local rev
+	rev=$(uci -q get travelcat.config.wifi_password_rev)
+	case "$rev" in ''|*[!0-9]*) rev=0 ;; esac
+	uci set travelcat.config.wifi_password_rev=$((rev + 1))
+	cfg_commit
+}
+
+act_wifi_password_set() {
+	local f=$1 pw n s found=0
+	pw=$(body "$f" password)
+	n=$(printf '%s' "$pw" | wc -c | tr -d ' ')
+	if [ "$n" -lt 8 ] || [ "$n" -gt 63 ] || printf '%s' "$pw" | grep -q '[[:cntrl:]]'; then
+		log "action refused: wifi.password.set needs 8..63 printable characters"
+		return
+	fi
+	for s in $(ap_ifaces); do
+		uci set "wireless.$s.encryption=psk2"
+		uci set "wireless.$s.key=$pw"
+		uci set "wireless.$s.ieee80211w=0"
+		found=1
+	done
+	[ "$found" = 1 ] || { log "action refused: wifi.password.set found no AP interfaces"; return; }
+	uci commit wireless
+	wifi_password_bump
+	log "Wi-Fi password set on both radios"
+	( wifi reload >/dev/null 2>&1 ) &
+}
+
+act_wifi_password_clear() {
+	local s found=0
+	for s in $(ap_ifaces); do
+		uci set "wireless.$s.encryption=none"
+		uci -q delete "wireless.$s.key"
+		uci set "wireless.$s.ieee80211w=0"
+		found=1
+	done
+	[ "$found" = 1 ] || { log "action refused: wifi.password.clear found no AP interfaces"; return; }
+	uci commit wireless
+	wifi_password_bump
+	log "Wi-Fi password removed: APs are open again"
+	( wifi reload >/dev/null 2>&1 ) &
 }
 
 act_led_set() {   # night mode: the LED stays off entirely, the state stays visible in the PWA
@@ -807,6 +911,7 @@ act_ota_check() {   # ask the channel (never installs); tc-ota owns its own lock
 }
 
 act_ota_install() {   # install now: the same verified, keep-config path the nightly run takes
+	admin_granted || { log "action refused: ota.install without an admin grant"; return; }
 	( /usr/bin/tc-ota install >/dev/null 2>&1 ) &
 }
 
@@ -841,6 +946,8 @@ drain_actions() {
 		walkthrough.done) act_walkthrough_done ;;
 		rename) act_rename "$f" ;;
 		tier.set) act_tier_set "$f" ;;
+		wifi.password.set) act_wifi_password_set "$f" ;;
+		wifi.password.clear) act_wifi_password_clear ;;
 		led.set) act_led_set "$f" ;;
 		ota.check) act_ota_check ;;
 		ota.install) act_ota_install ;;
