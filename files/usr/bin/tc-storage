@@ -50,17 +50,35 @@ die() {   # die <status-file> <message>
 	exit 1
 }
 
-acquire_lock() {   # $1 = storage|extras
-	local lock="$RUN/$1.lock" pid=""
+acquire_lock() {   # $1 = storage|extras — atomic pid-visible lock, stale reclaim under guard
+	local name=$1 lock="$RUN/$1.lock" tmp="$RUN/.$1.lock.tmp.$$" guard="$RUN/.$1.lock.guard" pid=""
 	mkdir -p "$RUN"
-	if ! mkdir "$lock" 2>/dev/null; then
-		read -r pid < "$lock/pid" 2>/dev/null || pid=""
-		if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then return 1; fi
-		rm -rf "$lock"
-		mkdir "$lock" 2>/dev/null || return 1
+	rm -rf "$tmp"
+	mkdir "$tmp" 2>/dev/null || return 1
+	printf '%s\n' "$$" > "$tmp/pid" 2>/dev/null || { rm -rf "$tmp"; return 1; }
+	# Serialize the check/reclaim/mv decision (fd 9, same flock contract as tc-ota).
+	exec 9>>"$guard"
+	command -v flock >/dev/null 2>&1 && flock 9 2>/dev/null
+	local result=1
+	if [ -d "$lock" ]; then
+		if tc_lock_live "$lock"; then
+			result=1
+		else
+			read -r pid < "$lock/pid" 2>/dev/null || pid=""
+			rm -rf "$lock"
+			log "lock $name: reclaimed stale holder pid ${pid:-empty}"
+		fi
 	fi
-	echo $$ > "$lock/pid"
-	eval "LOCK_$1=\$lock"
+	if [ "$result" = 1 ] && [ ! -d "$lock" ]; then
+		if mv "$tmp" "$lock" 2>/dev/null; then
+			eval "LOCK_$name=\$lock"
+			result=0
+		fi
+	fi
+	command -v flock >/dev/null 2>&1 && flock -u 9 2>/dev/null || true
+	exec 9>&-
+	[ "$result" = 0 ] || rm -rf "$tmp"
+	return "$result"
 }
 
 release_lock() {
@@ -137,14 +155,16 @@ cmd_format() {
 		esac
 	done
 	mkdir -p "$RUN"
-	trap on_exit EXIT INT TERM HUP
+	trap on_exit EXIT
+	trap '' INT TERM HUP   # never drop the lock mid-format; let the destructive section finish
 
 	if [ "$confirm" != erase ]; then
 		die "$RUN/storage.status" "That USB stick could not be set up — confirm was missing."
 	fi
 	storage_device_ok "$dev" || die "$RUN/storage.status" "That USB stick could not be set up — check it and try again."
 	if ! acquire_lock storage; then
-		die "$RUN/storage.status" "USB storage is busy — try again in a moment."
+		log "lock storage: busy — format not started"
+		exit 75
 	fi
 
 	# Re-validate the live disk at the point of no return.
@@ -287,9 +307,11 @@ cmd_install_extra() {
 	local name=${1:-}
 	[ "$name" = tailscale ] || { log "action refused: unknown extra '$name'"; exit 1; }
 	mkdir -p "$RUN"
-	trap on_exit EXIT INT TERM HUP
+	trap on_exit EXIT
+	trap 'exit 1' INT TERM HUP
 	if ! acquire_lock extras; then
-		die "$RUN/extras.status" "Tailscale is busy — try again in a moment."
+		log "lock extras: busy — install not started"
+		exit 75
 	fi
 	if ! active_overlay; then
 		die "$RUN/extras.status" "Set up the USB stick first to install Tailscale."
@@ -324,8 +346,12 @@ cmd_remove_extra() {
 	local name=${1:-}
 	[ "$name" = tailscale ] || { log "action refused: unknown extra '$name'"; exit 1; }
 	mkdir -p "$RUN"
-	trap on_exit EXIT INT TERM HUP
-	acquire_lock extras || { die "$RUN/extras.status" "Tailscale is busy — try again in a moment."; }
+	trap on_exit EXIT
+	trap 'exit 1' INT TERM HUP
+	if ! acquire_lock extras; then
+		log "lock extras: busy — remove not started"
+		exit 75
+	fi
 	ts_status_write "" installed 0 "" ""
 	if [ -x /etc/init.d/tailscale ]; then
 		/etc/init.d/tailscale stop >/dev/null 2>&1 || true
@@ -348,8 +374,12 @@ cmd_connect_extra() {
 	[ "$name" = tailscale ] || { log "action refused: unknown extra '$name'"; exit 1; }
 	case "$timeout" in ''|*[!0-9]*) timeout=180 ;; esac
 	mkdir -p "$RUN"
-	trap on_exit EXIT INT TERM HUP
-	acquire_lock extras || { die "$RUN/extras.status" "Tailscale is busy — try again in a moment."; }
+	trap on_exit EXIT
+	trap 'exit 1' INT TERM HUP
+	if ! acquire_lock extras; then
+		log "lock extras: busy — connect not started"
+		exit 75
+	fi
 	storage_probe
 	if [ "${st_ts_installed:-0}" != 1 ]; then
 		die "$RUN/extras.status" "Tailscale is not installed yet."
@@ -422,8 +452,12 @@ cmd_disconnect_extra() {
 	local name=${1:-}
 	[ "$name" = tailscale ] || { log "action refused: unknown extra '$name'"; exit 1; }
 	mkdir -p "$RUN"
-	trap on_exit EXIT INT TERM HUP
-	acquire_lock extras || { die "$RUN/extras.status" "Tailscale is busy — try again in a moment."; }
+	trap on_exit EXIT
+	trap 'exit 1' INT TERM HUP
+	if ! acquire_lock extras; then
+		log "lock extras: busy — disconnect not started"
+		exit 75
+	fi
 	if command -v tailscale >/dev/null 2>&1; then
 		tailscale down >/dev/null 2>&1 || true
 	fi

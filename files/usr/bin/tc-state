@@ -67,7 +67,7 @@ wifi_password_set=0 wifi_password_rev=0 admin_unlocked=0 admin_seconds_left=0
 vpn_active_id_cur="" vpn_connected=0 vpn_up=0 vpn_bring_at=0 vpn_bring_id=""
 vpn_state=off vpn_connect_at=0 vpn_connect_id="" vpn_failed_id=""
 # Storage / extras (storage.sh): uci flags cached in read_cfg; probe refreshes st_* every tick
-storage_enabled=0 tailscale_enabled=0 tailscale_boot_reconnect=0
+storage_enabled=0 tailscale_enabled=0 tailscale_boot_reconnect=0 storage_spawned=0
 
 # shellcheck source=/dev/null
 . /usr/share/libubox/jshn.sh
@@ -832,7 +832,7 @@ act_update_install() {   # packages only. The firmware itself is never flashed f
 
 act_reboot() {   # nothing of ours runs long enough to be worth protecting — except a package update
 	if job_busy "$RUN/update.running" 1800; then log "action refused: reboot during a package update"; return; fi
-	if [ -d "$RUN/storage.lock" ] || [ -d "$RUN/extras.lock" ]; then
+	if tc_lock_live "$RUN/storage.lock" || tc_lock_live "$RUN/extras.lock"; then
 		log "action refused: reboot while USB storage/extras is busy"
 		return
 	fi
@@ -869,7 +869,12 @@ act_storage_enable() {   # destructive: admin grant + full revalidation (defence
 	extras=$(jq -r '(.body.extras // []) | if type == "array" and (map(select(. != "tailscale")) | length == 0)
 		then (unique | join(" ")) else "!" end' "$f" 2>/dev/null || echo '!')
 	[ "$extras" != '!' ] || { log "action refused: storage.enable unknown extra"; return; }
-	[ ! -d "$RUN/storage.lock" ] || { log "action refused: storage.enable already running"; return; }
+	# Wait for a live worker (or a second enable drained in this same pass) instead of
+	# dropping or racing it; drain_actions keeps the spool file on return 75.
+	if [ "$storage_spawned" = 1 ] || tc_lock_live "$RUN/storage.lock"; then
+		log "action requeued: storage.enable waiting for storage lock"
+		return 75
+	fi
 	storage_probe
 	[ "${st_present:-0}" = 1 ] && [ "${st_device:-}" = "$dev" ] || { log "action refused: storage.enable device is not the detected USB stick"; return; }
 	case "${st_state:-}" in
@@ -882,6 +887,7 @@ act_storage_enable() {   # destructive: admin grant + full revalidation (defence
 		log "action refused: storage.enable size does not match the detected stick"
 		return
 	fi
+	storage_spawned=1
 	log "storage enable requested for /dev/$dev${extras:+ (extras: $extras)}"
 	if [ -n "$extras" ]; then
 		( /usr/bin/tc-storage format "$dev" --confirm erase --size "$st_size" --extras "$extras" ) >/dev/null 2>&1 &
@@ -891,7 +897,7 @@ act_storage_enable() {   # destructive: admin grant + full revalidation (defence
 }
 
 act_storage_disable() {   # non-destructive: no admin grant; no erase
-	[ -d "$RUN/storage.lock" ] && { log "action refused: storage.disable while formatting"; return; }
+	tc_lock_live "$RUN/storage.lock" && { log "action refused: storage.disable while formatting"; return; }
 	storage_probe
 	local was_active=${st_overlay_active:-0}
 	storage_fstab_write_disable
@@ -913,7 +919,7 @@ act_extras_install() {
 	local f=$1 name
 	name=$(body "$f" name)
 	extras_whitelist_ok "$name" || { log "action refused: extras.install unknown extra"; return; }
-	[ ! -d "$RUN/extras.lock" ] || { log "action refused: extras.install already running"; return; }
+	if tc_lock_live "$RUN/extras.lock"; then log "action refused: extras.install already running"; return; fi
 	storage_probe
 	if [ "${st_ts_installed:-0}" = 1 ]; then log "action refused: extras.install already installed"; return; fi
 	if [ "${st_overlay_active:-0}" != 1 ]; then
@@ -939,7 +945,7 @@ act_extras_remove() {
 	local f=$1 name
 	name=$(body "$f" name)
 	extras_whitelist_ok "$name" || { log "action refused: extras.remove unknown extra"; return; }
-	[ ! -d "$RUN/extras.lock" ] || { log "action refused: extras.remove already running"; return; }
+	if tc_lock_live "$RUN/extras.lock"; then log "action refused: extras.remove already running"; return; fi
 	( /usr/bin/tc-storage remove-extra "$name" ) >/dev/null 2>&1 &
 	log "extras remove requested: $name"
 }
@@ -948,7 +954,7 @@ act_extras_connect() {
 	local f=$1 name
 	name=$(body "$f" name)
 	extras_whitelist_ok "$name" || { log "action refused: extras.connect unknown extra"; return; }
-	[ ! -d "$RUN/extras.lock" ] || { log "action refused: extras.connect already running"; return; }
+	if tc_lock_live "$RUN/extras.lock"; then log "action refused: extras.connect already running"; return; fi
 	storage_probe
 	if [ "${st_ts_installed:-0}" != 1 ]; then
 		extras_status_fail "Tailscale is not installed yet."
@@ -978,7 +984,7 @@ act_extras_disconnect() {
 	local f=$1 name
 	name=$(body "$f" name)
 	extras_whitelist_ok "$name" || { log "action refused: extras.disconnect unknown extra"; return; }
-	if [ -d "$RUN/extras.lock" ]; then
+	if tc_lock_live "$RUN/extras.lock"; then
 		if grep -q '^busy=connect$' "$RUN/extras.status" 2>/dev/null; then
 			: > "$RUN/extras.cancel"
 			log "extras: disconnect requested during Tailscale sign-in"
@@ -994,7 +1000,7 @@ act_extras_disconnect() {
 extras_enforce() {   # pending extras after storage.enable, and reconnect after a clean boot
 	local pending
 	[ "${st_overlay_active:-0}" = 1 ] || return 0
-	[ -d "$RUN/extras.lock" ] && return 0
+	tc_lock_live "$RUN/extras.lock" && return 0
 	if [ "${st_ts_installed:-0}" = 0 ]; then
 		pending=$(uci -q get travelcat.config.storage_extras 2>/dev/null || true)
 		case " $pending " in
@@ -1116,7 +1122,8 @@ act_ota_auto() {   # the auto-update switch (PWA): persists in uci
 }
 
 drain_actions() {
-	local f op
+	local f op rc
+	storage_spawned=0
 	# Conflict-clearing ops first: the PWA posts vpn.disconnect before extras.install
 	# when turning off a VPN to add Tailscale. Spool names are second-granular, so a
 	# same-second pair could otherwise be consumed in either order and the extras
@@ -1135,6 +1142,7 @@ drain_actions() {
 		case $op in
 		*[!a-z.]*) op="?" ;;
 		esac
+		rc=0
 		case $op in
 		dns.set) act_dns_set "$f" ;;
 		network.join) act_network_join "$f" ;;
@@ -1155,7 +1163,7 @@ drain_actions() {
 		ota.install) act_ota_install ;;
 		ota.auto) act_ota_auto "$f" ;;
 		blocklist.update) act_blocklist_update ;;
-		storage.enable) act_storage_enable "$f" ;;
+		storage.enable) act_storage_enable "$f" || rc=$? ;;
 		storage.disable) act_storage_disable "$f" ;;
 		extras.install) act_extras_install "$f" ;;
 		extras.remove) act_extras_remove "$f" ;;
@@ -1168,7 +1176,9 @@ drain_actions() {
 		vpn.forget) act_vpn_forget "$f" ;;
 		*) log "action refused: unknown op '$op'" ;;
 		esac
-		rm -f "$f"
+		# rc=75 means "temporarily unable to start" (live lock): leave the action in the
+		# spool so the next pass retries it instead of silently dropping it.
+		[ "$rc" = 75 ] || rm -f "$f"
 	done
 }
 

@@ -29,6 +29,25 @@ storage_clean_model() {
 		tr -cd 'A-Za-z0-9 ._+():/-' | cut -c1-64
 }
 
+# ---- worker lock liveness (shared by tc-storage acquire_lock and tc-state gates) ----------
+# A lock is live only if its pid is alive AND /proc/<pid>/cmdline is actually a Travel Cat
+# storage/state worker (guards pid reuse). Empty/unreadable pid = stale.
+tc_lock_cmdline_ok() {
+	local pid=$1
+	case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+	[ -r "/proc/$pid/cmdline" ] || return 1
+	grep -q -E 'tc-storage|tc-state' "/proc/$pid/cmdline" 2>/dev/null
+}
+
+tc_lock_live() {   # $1 = lock directory path
+	local lock=$1 pid=""
+	[ -d "$lock" ] || return 1
+	read -r pid < "$lock/pid" 2>/dev/null || return 1
+	case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+	kill -0 "$pid" 2>/dev/null || return 1
+	tc_lock_cmdline_ok "$pid"
+}
+
 # storage_validate_device <dev> — validate the live sysfs record for a whole disk.
 # Sets SV_SECTORS, SV_SIZE (bytes), SV_MODEL on success. Returns:
 #   0 ok, 1 bad name, 2 missing, 3 not removable, 4 not USB, 5 bad size, 6 too small
