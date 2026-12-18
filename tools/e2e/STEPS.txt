@@ -39,9 +39,11 @@ How the cat is protected (three layers, each usable alone)
 Reading `install`
 
   First a no-risk check: `sysupgrade -b -` on the cat (the settings backup a real flash writes
-  first; sysupgrade -T never does that step). Then, per try, the POST and one clock watching the
-  ssh port. A real flash + reboot keeps the cat away for minutes; a Wi-Fi link flap only for
-  seconds. Away ≥ 45 s and back = the flash happened (run `after`). Back sooner = it asks the
+  first; sysupgrade -T never does that step). Then, per try: the admin grant — "Update now" needs
+  the physical one (the side switch, a 60 s token) and the bench, being root on the cat, touches
+  that token itself — the POST, and one clock watching the ssh port. A real flash + reboot keeps
+  the cat away for minutes; a Wi-Fi link flap only for seconds. Away ≥ 45 s and back = the flash
+  happened (run `after`). Back sooner = it asks the
   cat: still working → watches on; "the update file did not match" (download not whole — a flap
   mid-download) → nothing was flashed, it tries again, up to TC_E2E_INSTALL_TRIES (6) times; any
   other refusal → FAIL. If the cat stays away > 12 min: recovery is docs/OTA.md §10, then
