@@ -26,14 +26,14 @@
       "sizes": "780x1688",
       "type": "image/png",
       "form_factor": "narrow",
-      "label": "Mochi online at home"
+      "label": "Travel Cat online at home"
     },
     {
       "src": "screenshots/walkthrough-phone.png",
       "sizes": "780x1688",
       "type": "image/png",
       "form_factor": "narrow",
-      "label": "Meet Mochi — two-minute setup"
+      "label": "Meet Travel Cat — two-minute setup"
     },
     {
       "src": "screenshots/home-wide.png",

@@ -319,7 +319,7 @@ wifi() {   # wifi none | nosig | assoc [ssid] — what network.wireless status a
     sta='{"section":"trm_uplink1","ifname":"phy1-sta0","config":{"mode":"sta","ssid":"'"$ssid"'","network":["trm_wwan"]}}'
     if [[ $1 == assoc ]]; then echo '{"phyname":"phy1","signal":-52}' > "$MOCK/ubus/info.json"; else echo '{"phyname":"phy1","signal":-256}' > "$MOCK/ubus/info.json"; fi
   fi
-  printf '{"radio0":{"up":true,"pending":false,"interfaces":[{"section":"default_radio0","ifname":"phy0-ap0","config":{"mode":"ap","ssid":"Mochi express"}}]},"radio1":{"up":true,"pending":false,"interfaces":[%s]}}\n' "$sta" > "$MOCK/ubus/wireless.json"
+  printf '{"radio0":{"up":true,"pending":false,"interfaces":[{"section":"default_radio0","ifname":"phy0-ap0","config":{"mode":"ap","ssid":"Unit A express"}}]},"radio1":{"up":true,"pending":false,"interfaces":[%s]}}\n' "$sta" > "$MOCK/ubus/wireless.json"
 }
 scan_results() {   # two radios' iwinfo scan: same SSID on both bands, one hidden, one open network
   cat > "$MOCK/ubus/scan-radio0.json" <<'EOF'
@@ -397,10 +397,11 @@ scenario_walk() {
   boot_engine
   at_state "no station → OFFLINE" 12 '.state == "OFFLINE"'
   ck "state.json is a single line without newline breaks (tc-api embeds it whole)" "$(tr -cd '\n' < "$STATE" | wc -l | tr -d ' ')" 0
-  ck "state.json carries exactly the law's keys + onboarding/net-protect/update" "$(sval 'keys | sort | join(",")')" "blocklist,cat,dns_degraded,dns_profile,family_name,joining,led_night,portal_url,protection,saved_networks,state,tier,update,uplink_ssid,uplink_trusted,uptime,vpn,walkthrough_done"
+  ck "state.json carries exactly the law's keys + onboarding/net-protect/update/admin/AP security" "$(sval 'keys | sort | join(",")')" "admin,blocklist,cat,dns_degraded,dns_profile,family_name,joining,led_night,portal_url,protection,saved_networks,state,tier,update,uplink_ssid,uplink_trusted,uptime,vpn,walkthrough_done,wifi_password_rev,wifi_password_set"
   ck "state.json carries the join/settings truth for the PWA" "$(sval '[.joining, .tier, .led_night, .family_name, .walkthrough_done] | map(tostring) | join(" ")')" "null simple false null false"
   ck "state.json carries the net-protect idle shape" "$(sval '[.uplink_trusted, .protection, .saved_networks, .blocklist.active, .blocklist.source, .blocklist.entries, .vpn.connected, .vpn.busy, .vpn.active, (.vpn.profiles|length)] | map(tostring) | join(" ")')" "null paused [] false off 0 false false null 0"
-  ck "OFFLINE shape" "$(sval '[.uplink_ssid, .portal_url, .dns_profile, .dns_degraded, .update.available, .update.running, .cat] | map(tostring) | join(" ")')" "null null adguard false false false Mochi"
+  ck "state.json carries the idle AP security + admin grant shape" "$(sval '[.wifi_password_set, .wifi_password_rev, .admin.unlocked, (.admin.seconds_left == 0)] | map(tostring) | join(" ")')" "false 0 false true"
+  ck "OFFLINE shape" "$(sval '[.uplink_ssid, .portal_url, .dns_profile, .dns_degraded, .update.available, .update.running, .cat] | map(tostring) | join(" ")')" "null null adguard false false false Unit A"
   ck "uptime is seconds since boot" "$(sval '(.uptime | type) + " " + (.uptime > 10 | tostring)')" "number true"
   has "engine start logged" 5 grep -q 'log: -t tc-state engine started' "$LOG"
 
@@ -545,7 +546,7 @@ scenario_degraded() {   # DESIGN §3.2: two failures → the network's DNS + the
   ck "dnsmasq fell back to DHCP-learned DNS" "$(log_count 'dnsmasq-conf noresolv= server=')" 1
   ck "proxy stopped" "$(log_count '^https-dns-proxy stop$')" 2
   has "logged for the owner" 2 grep -q 'private DNS unreachable' "$LOG"
-  still "still ONLINE (the giftee keeps browsing)" 2 '.state == "ONLINE" and .dns_degraded == true'
+  still "still ONLINE (the user keeps browsing)" 2 '.state == "ONLINE" and .dns_degraded == true'
   doh ok
   at_state "endpoint back → profile re-asserted" 12 '.dns_degraded == false'
   has "proxy started again" 6 bash -c "test \$(grep -c '^https-dns-proxy start$' '$LOG') -ge 2"
@@ -581,9 +582,9 @@ scenario_actions() {
   ck "update.install without the slider: refused, nothing queued" "$OUT" '{"error":"admin","hint":"flip the side switch (60s)"}'
   cgi a10 speedtest '{}'; ck "an op no engine implements is not queued" "$OUT" '{"error":"unknown op"}'
   cgi a12 state '{}' GET
-  ck "GET state before any engine ran still answers a complete shape" "$(echo "$OUT" | jq -c '[.state, .walkthrough_done, .dns_profile, .cat, (.networks | length)]')" '["OFFLINE",false,"adguard","Mochi",2]'
+  ck "GET state before any engine ran still answers a complete shape" "$(echo "$OUT" | jq -c '[.state, .walkthrough_done, .dns_profile, .cat, (.networks | length)]')" '["OFFLINE",false,"adguard","Unit A",2]'
   ck "ten actions wait in the spool" "$(spool_count)" 10
-  ck "spool files are owner-only (a join carries a PSK)" "$(find "$SPOOL" -name '*.json' -perm /044 | wc -l)" 0
+  ck "spool files are private (a join carries a PSK)" "$(find "$SPOOL" -name '*.json' -perm /044 | wc -l)" 0
   ck "spool file is the JSON tc-state parses" "$(cat "$SPOOL"/*-walkthrough.done.json | jq -c '[.op, .body, (.ts | type)]')" '["walkthrough.done",{},"number"]'
   ck "and each is complete: written under a hidden name, renamed whole" "$(find "$SPOOL" -name '.*' | wc -l)" 0
   stop_engine
@@ -748,7 +749,7 @@ scenario_api() {   # web/js/app.js is the contract: every field it reads and op 
   ck "…with the shapes it assumes: update flags, network rows, booleans" "$(echo "$body" | jq -c '[(.update | has("available") and has("running")), (.networks | map(has("ssid") and has("bars") and has("locked") and has("current")) | all), (.dns_degraded | type), (.walkthrough_done | type), (.led_night | type)]')" '[true,true,"boolean","boolean","boolean"]'
   ck "the engine's own values came through untouched" "$(echo "$body" | jq -c '{state, uplink_ssid, dns_profile, dns_degraded, cat}')" "$(jq -c '{state, uplink_ssid, dns_profile, dns_degraded, cat}' "$STATE")"
   ck "the uci the engine wrote came through" "$(echo "$body" | jq -c '{tier, family_name, walkthrough_done, led_night}')" '{"tier":"basic","family_name":"Miller","walkthrough_done":true,"led_night":false}'
-  ck "unit info came through" "$(echo "$body" | jq -c '{cat, display_name, hostname}')" '{"cat":"Mochi","display_name":"Mochi","hostname":"mochi"}'
+  ck "unit info came through" "$(echo "$body" | jq -c '{cat, display_name, hostname}')" '{"cat":"Unit A","display_name":"Unit A","hostname":"unit-a"}'
   ck "the connected network is marked" "$(echo "$body" | jq -c '.networks | map({ssid, current})')" '[{"ssid":"Hilton Honors","current":true},{"ssid":"Cafe Free","current":false}]'
   local op bad=''
   while IFS= read -r op; do
@@ -757,6 +758,8 @@ scenario_api() {   # web/js/app.js is the contract: every field it reads and op 
       dns.set) cgi "op_$op" "$op" '{"profile":"quad9"}' ;;
       rename) cgi "op_$op" "$op" '{"family_name":"Miller"}' ;;
       tier.set) cgi "op_$op" "$op" '{"tier":"basic"}' ;;
+      wifi.password.set) cgi "op_$op" "$op" '{"password":"api-test-pass"}' ;;
+      wifi.password.clear) cgi "op_$op" "$op" '{}' ;;
       network.forget) cgi "op_$op" "$op" '{"ssid":"Nobody Knows"}' ;;
       *) cgi "op_$op" "$op" '{}' ;;
     esac
@@ -1078,8 +1081,91 @@ AllowedIPs = 0.0.0.0/0
   ck "no late timeout error after manual disconnect" "$(sval '"\(.vpn.state) \(.vpn.error) \(.vpn.failed_id)"')" "off null null"
 }
 
+scenario_wifi_password() {   # owner sets/changes/clears the AP passphrase; WPA2-PSK on both radios (DESIGN §1/§5)
+  local pass=UnitA-Wifi-2026 rev
+  boot_engine
+  at_state "fresh AP is open and unversioned" 10 '.wifi_password_set == false and .wifi_password_rev == 0'
+  cgi w1 wifi.password.set '{"password":"short"}'
+  ck "tc-api rejects a short Wi-Fi password without queuing" "$(echo "$OUT" | jq -r '.error + " " + .hint') $(spool_count)" "password Wi-Fi passwords must be 8–63 printable characters. 0"
+  cgi w2 wifi.password.set "{\"password\":\"$(printf 'x%.0s' {1..64})\"}"
+  ck "tc-api rejects a 64-character Wi-Fi password" "$(echo "$OUT" | jq -r '.error + " " + .hint') $(spool_count)" "password Wi-Fi passwords must be 8–63 printable characters. 0"
+  cgi w3 wifi.password.set '{"password":"has\tcontrol"}'
+  ck "tc-api rejects control characters in a Wi-Fi password" "$(echo "$OUT" | jq -r '.error + " " + .hint') $(spool_count)" "password Wi-Fi passwords must be 8–63 printable characters. 0"
+  cgi w4 wifi.password.set "{\"password\":\"$pass\"}"
+  ck "valid Wi-Fi password is queued" "$OUT" '{"ok":true,"queued":true}'
+  at_state "both AP radios become WPA2-PSK and state bumps the revision" 8 '.wifi_password_set == true and .wifi_password_rev == 1'
+  console u1 'for s in $(uci show wireless | sed -n "s/^wireless\.\([^.]*\)=wifi-iface$/\1/p"); do [ "$(uci -q get wireless.$s.mode)" = ap ] && echo "$s $(uci -q get wireless.$s.encryption) match=$([ "$(uci -q get wireless.$s.key)" = "'"$pass"'" ] && echo yes || echo no) pmf=$(uci -q get wireless.$s.ieee80211w)"; done'
+  ck "both radios are psk2 with the chosen key and PMF off" "$(echo "$OUT" | sort)" "$(printf 'default_radio0 psk2 match=yes pmf=0\ndefault_radio1 psk2 match=yes pmf=0')"
+  ck "the Wi-Fi password never reaches the log" "$(grep -c "$pass" "$LOG" || true)" 0
+  has "engine reloads wifi after setting the password" 4 grep -q '^wifi reload$' "$LOG"
+  console h1 'ACTION=add DEVPATH=/devices/virtual/ieee80211/phy0 HOTPLUG_TYPE=ieee80211 /sbin/hotplug-call ieee80211 2>/dev/null; for s in default_radio0 default_radio1; do echo "$s $(uci -q get wireless.$s.encryption) match=$([ "$(uci -q get wireless.$s.key)" = "'"$pass"'" ] && echo yes || echo no)"; done'
+  ck "a user-set WPA2 password survives ieee80211 add (reboot/OTA identity)" "$(echo "$OUT" | sort)" "$(printf 'default_radio0 psk2 match=yes\ndefault_radio1 psk2 match=yes')"
+  rev=$(sval .wifi_password_rev)
+  drop_action wifi.password.set '{"password":"bad"}'
+  has "engine refuses an invalid direct password" 4 grep -q 'action refused: wifi.password.set needs 8..63 printable characters' "$LOG"
+  ck "refused password leaves uci and revision unchanged" "$(sval .wifi_password_set) $(sval .wifi_password_rev)" "true $rev"
+  cgi w5 wifi.password.clear '{}'
+  ck "revert-to-open is queued" "$OUT" '{"ok":true,"queued":true}'
+  at_state "engine clears the password on both radios and bumps revision" 8 '.wifi_password_set == false and .wifi_password_rev == 2'
+  console u2 'for s in $(uci show wireless | sed -n "s/^wireless\.\([^.]*\)=wifi-iface$/\1/p"); do [ "$(uci -q get wireless.$s.mode)" = ap ] && echo "$s $(uci -q get wireless.$s.encryption) key=$(uci -q show wireless.$s | grep -c "\.key=") pmf=$(uci -q get wireless.$s.ieee80211w)"; done'
+  ck "both radios are open again with no key option" "$(echo "$OUT" | sort)" "$(printf 'default_radio0 none key=0 pmf=0\ndefault_radio1 none key=0 pmf=0')"
+  has "engine reloads wifi after clearing the password" 4 bash -c "test \$(grep -c '^wifi reload$' '$LOG') -ge 2"
+}
+
+scenario_admin() {   # physical side slider -> 60 s admin.token -> state.admin + gated ops (DESIGN §4)
+  reset_world; boot_bench
+  cgi a1 admin.request '{}'
+  ck "admin.request is false without a slider grant" "$OUT" '{"granted":false,"hint":"flip the side switch (60s)"}'
+  cgi a2 update.install '{}'
+  ck "update.install is refused by tc-api without a grant" "$OUT" '{"error":"admin","hint":"flip the side switch (60s)"}'
+  cgi a3 ota.install '{}'
+  ck "ota.install is refused by tc-api without a grant" "$OUT" '{"error":"admin","hint":"flip the side switch (60s)"}'
+  cgi a4 tier.set '{"tier":"advanced"}'
+  ck "Advanced is refused by tc-api without a grant" "$OUT" '{"error":"admin","hint":"flip the side switch (60s)"}'
+  cgi a5 tier.set '{"tier":"basic"}'
+  ck "non-admin tier changes keep working without the slider" "$OUT" '{"ok":true,"queued":true}'
+  console b1 'ACTION=pressed BUTTON=mode TYPE=switch SEEN=0 /etc/rc.button/mode; [ -f /var/run/travelcat/admin.token ] && echo token=yes || echo token=no'
+  ck "slider pressed creates admin.token" "$OUT" token=yes
+  cgi a6 admin.request '{}'
+  ck "admin.request grants while the slider token is fresh" "$OUT" '{"granted":true}'
+  cgi a7 ota.install '{}'
+  ck "ota.install is queued with a fresh grant" "$OUT" '{"ok":true,"queued":true}'
+  cgi a8 tier.set '{"tier":"advanced"}'
+  ck "Advanced is queued with a fresh grant" "$OUT" '{"ok":true,"queued":true}'
+  console b2 'ACTION=released BUTTON=mode TYPE=switch SEEN=1 /etc/rc.button/mode; [ -f /var/run/travelcat/admin.token ] && echo token=yes || echo token=no'
+  ck "slider released cancels the grant early" "$OUT" token=no
+  cgi a9 admin.request '{}'
+  ck "admin.request is false again after release" "$OUT" '{"granted":false,"hint":"flip the side switch (60s)"}'
+  stop_engine
+
+  reset_world; boot_engine
+  at_state "engine publishes the locked admin shape" 10 '.admin.unlocked == false and .admin.seconds_left == 0'
+  drop_action tier.set '{"tier":"advanced"}'
+  has "engine refuses Advanced without a grant" 5 grep -q 'action refused: tier.set advanced without an admin grant' "$LOG"
+  drop_action ota.install '{}'
+  has "engine refuses ota.install without a grant" 5 grep -q 'action refused: ota.install without an admin grant' "$LOG"
+  ck "refused admin actions leave tier at simple" "$(sed -n "s/^	option tier '\(.*\)'$/\1/p" "$B/root/etc/config/travelcat")" simple
+  console p1 'ACTION=pressed BUTTON=mode TYPE=switch SEEN=0 /etc/rc.button/mode; echo ok'
+  at_state "slider pressed publishes state.admin.unlocked with a countdown" 6 '.admin.unlocked == true and .admin.seconds_left > 0 and .admin.seconds_left <= 60'
+  cgi s1 state '{}' GET
+  ck "GET state carries admin.unlocked for the PWA" "$(echo "$OUT" | jq -c '.admin | {unlocked: .unlocked, positive: (.seconds_left > 0)}')" '{"unlocked":true,"positive":true}'
+  drop_action tier.set '{"tier":"advanced"}'
+  at_state "engine accepts Advanced while the slider grant is live" 6 '.tier == "advanced" and .admin.unlocked == true'
+  console r1 'ACTION=released BUTTON=mode TYPE=switch SEEN=1 /etc/rc.button/mode; echo ok'
+  at_state "slider released clears admin.unlocked and seconds_left" 6 '.admin.unlocked == false and .admin.seconds_left == 0'
+  cgi s2 admin.request '{}'
+  ck "admin.request is false after release in the running engine" "$OUT" '{"granted":false,"hint":"flip the side switch (60s)"}'
+  console p2 'ACTION=pressed BUTTON=mode TYPE=switch SEEN=0 /etc/rc.button/mode; echo ok'
+  touch -d '2 minutes ago' "$B/tmp/run/travelcat/admin.token"
+  at_state "an expired token (older than 60 s) relocks state" 6 '.admin.unlocked == false and .admin.seconds_left == 0'
+  cgi s3 admin.request '{}'
+  ck "admin.request refuses an expired token" "$OUT" '{"granted":false,"hint":"flip the side switch (60s)"}'
+  cgi s4 ota.install '{}'
+  ck "ota.install is refused again after expiry" "$OUT" '{"error":"admin","hint":"flip the side switch (60s)"}'
+}
+
 # ---- main -------------------------------------------------------------------------------------------------
-SCENARIOS=(walk adopt dns portal_dance degraded actions led update init api generic restart drain connect trust vpn vpn_timeout)
+SCENARIOS=(walk adopt dns portal_dance degraded actions led update init api generic restart drain connect trust vpn vpn_timeout wifi_password admin)
 if [[ ${1:-} == list ]]; then printf '%s\n' "${SCENARIOS[@]}"; exit 0; fi
 if [[ ${1:-} == bench ]]; then   # bench '<command>' — one command on a fresh device (engine off), for writing scenarios
   [[ $# -eq 2 ]] || { echo "usage: $0 bench '<command>'" >&2; exit 2; }

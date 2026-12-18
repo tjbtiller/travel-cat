@@ -18,7 +18,7 @@ config travelcat 'config'
 	option ota_url 'https://github.com/tjbtiller/travel-cat/releases/download'
 	# configuration schema stamp, moved one up by /etc/uci-defaults/70-travelcat-migrate
 	option schema '1'
-	# home uplink is seeded by the OWNER at bench time (BUILD-PLAN §3) as:
+	# home uplink can be seeded at bench time (BUILD-PLAN §3) as:
 	# config uplink 'home'
 	# 	option ssid ''       # filled on the bench, kept across re-arm
 	# 	option encryption ''

@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# gen-identity.sh — generate per-unit identity files (Run AFTER owner blesses names).
+# gen-identity.sh — generate per-unit identity files (run after choosing names).
 # Output: identities/unit-{A,B}.json + the KEY=VALUE twin unit-{A,B}.conf that the
 # router-side scripts source. NEVER committed (.gitignore covers it).
-# APs ship OPEN by owner ruling (2026-12-18): no Wi-Fi PSK is generated or
-# shipped. Only SSID/hostname (+ a root_password SUGGESTION, never baked) are
-# written. Repo carries placeholders only (see *.json.example).
+# APs ship OPEN by default: no Wi-Fi PSK is generated or shipped. Only
+# SSID/hostname (+ a root_password SUGGESTION, never baked) are written. Repo
+# carries placeholders only (see *.json.example).
 #
-# Usage: tools/gen-identity.sh [--force] [--ssid-a "Mochi express" --ssid-b "Biscuit express"]
+# Usage: tools/gen-identity.sh [--force] [--ssid-a "Unit A express" --ssid-b "Unit B express"]
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-FORCE=0; SSID_A="Mochi express"; SSID_B="Biscuit express"
+FORCE=0; SSID_A="Unit A express"; SSID_B="Unit B express"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --force) FORCE=1 ;;
@@ -91,10 +91,10 @@ write_unit() {
 }
 
 umask 077
-write_unit A "Mochi"   "$SSID_A" "mochi"   marmalade
-write_unit B "Biscuit" "$SSID_B" "biscuit" honey
+write_unit A "Unit A" "$SSID_A" "unit-a" marmalade
+write_unit B "Unit B" "$SSID_B" "unit-b" honey
 echo
-echo "NEXT: bless the SSIDs above. The APs ship OPEN (no Wi-Fi password);"
+echo "NEXT: review the SSIDs above. The APs ship OPEN (no Wi-Fi password);"
 echo "cards get the SSID and an open-network QR only."
 echo "Root password is NOT baked into the image: set it per unit on the bench"
 echo "(docs/FLASH-CHEAT.md). The root_password field above is a suggestion only."

@@ -33,7 +33,7 @@
 
 <main id="app" tabindex="-1">
 
-  <div class="conn-banner" id="conn-banner" role="status" hidden>Mochi went quiet — trying again…</div>
+  <div class="conn-banner" id="conn-banner" role="status" hidden>Travel Cat went quiet — trying again…</div>
 
   <!-- ============ HOME / status ============ -->
   <section class="screen" id="screen-home" aria-labelledby="status-title">
@@ -96,7 +96,7 @@
   <section class="screen" id="screen-networks" hidden aria-labelledby="net-title">
     <button class="back" type="button" data-go="#home"><span aria-hidden="true">‹</span> Home</button>
     <h1 class="screen-title" id="net-title">Wi-Fi networks</h1>
-    <p class="screen-sub">Pick the one you want Mochi to share.</p>
+    <p class="screen-sub">Pick the one you want Travel Cat to share.</p>
     <h2 class="group-title" id="saved-heading" hidden>Saved networks</h2>
     <div class="rows" id="saved-list" role="group" aria-label="Saved networks"></div>
     <h2 class="group-title" id="nearby-heading">Nearby</h2>
@@ -109,7 +109,7 @@
     <button class="btn" id="btn-rescan" type="button">Scan again</button>
     <details class="help">
       <summary>Why do some networks ask me to sign in?</summary>
-      <p>Hotels often show their own sign-in page after you connect. When that happens, Mochi shows a
+      <p>Hotels often show their own sign-in page after you connect. When that happens, Travel Cat shows a
         <b>Finish sign-in</b> button on the home screen — one tap, sign in, and come back.</p>
     </details>
   </section>
@@ -118,12 +118,12 @@
   <section class="screen" id="screen-protection" hidden aria-labelledby="prot-title">
     <button class="back" type="button" data-go="#home"><span aria-hidden="true">‹</span> Home</button>
     <h1 class="screen-title" id="prot-title">Protection</h1>
-    <p class="screen-sub">Mochi filters known bad sites before they reach your devices.</p>
+    <p class="screen-sub">Travel Cat filters known bad sites before they reach your devices.</p>
 
     <div class="info-card" id="prot-card" data-tone="paused">
       <div class="info-card-top"><span class="badge" id="prot-badge">Paused</span></div>
       <h2 class="info-title" id="prot-headline">Protection is paused</h2>
-      <p class="info-sub" id="prot-summary">Mochi isn’t connected yet. Protection turns on automatically on untrusted Wi-Fi.</p>
+      <p class="info-sub" id="prot-summary">Travel Cat isn’t connected yet. Protection turns on automatically on untrusted Wi-Fi.</p>
       <p class="info-line" id="prot-detail">Captive sign-in pages and offline networks are never filtered, so you can always sign in.</p>
     </div>
 
@@ -149,7 +149,7 @@
         <li><b>Phishing &amp; scams</b> — fake login and payment pages.</li>
         <li><b>Ads &amp; trackers</b> — known advertising and tracking domains.</li>
       </ul>
-      <p class="fineprint small">Mochi uses a large known-bad-sites list that updates itself daily in the background. A small built-in backup list protects you while the full list downloads.</p>
+      <p class="fineprint small">Travel Cat uses a large known-bad-sites list that updates itself daily in the background. A small built-in backup list protects you while the full list downloads.</p>
     </div>
 
     <details class="help">
@@ -168,7 +168,7 @@
       <div class="info-card-top"><span class="badge" id="vpn-badge">Off</span></div>
       <h2 class="info-title" id="vpn-headline">VPN is off</h2>
       <p class="info-sub" id="vpn-summary">No VPN is protecting your connection right now.</p>
-      <p class="info-line" id="vpn-kill">Kill switch: when a VPN is on, Mochi blocks the internet if it drops — nothing leaks.</p>
+      <p class="info-line" id="vpn-kill">Kill switch: when a VPN is on, Travel Cat blocks the internet if it drops — nothing leaks.</p>
     </div>
 
     <p class="inline-note warn" id="vpn-error" role="alert" hidden></p>
@@ -197,11 +197,11 @@
 
     <details class="help" id="vpn-tailscale">
       <summary>Tailscale — needs a USB stick</summary>
-      <p>Tailscale is a separate add-on that <b>needs a USB stick</b> plugged into Mochi — it’s too big for the built-in 16 MB storage and isn’t included. To reach your home network, use <b>Home VPN</b> above; it does the same job with no extra hardware.</p>
+      <p>Tailscale is a separate add-on that <b>needs a USB stick</b> plugged into Travel Cat — it’s too big for the built-in 16 MB storage and isn’t included. To reach your home network, use <b>Home VPN</b> above; it does the same job with no extra hardware.</p>
     </details>
     <details class="help">
       <summary>Is a VPN safe to use?</summary>
-      <p>Mochi’s <b>kill switch</b> stays on while a VPN is active: if the tunnel drops, internet to your devices is blocked until it recovers, so nothing slips out unprotected. During hotel sign-in pages the switch pauses so you can sign in, then turns back on.</p>
+      <p>Travel Cat’s <b>kill switch</b> stays on while a VPN is active: if the tunnel drops, internet to your devices is blocked until it recovers, so nothing slips out unprotected. During hotel sign-in pages the switch pauses so you can sign in, then turns back on.</p>
     </details>
   </section>
 
@@ -209,7 +209,7 @@
   <section class="screen" id="screen-dns" hidden aria-labelledby="dns-title">
     <button class="back" type="button" data-go="#home"><span aria-hidden="true">‹</span> Home</button>
     <h1 class="screen-title" id="dns-title">Internet helper</h1>
-    <p class="screen-sub">How should Mochi filter the internet for everyone here?</p>
+    <p class="screen-sub">How should Travel Cat filter the internet for everyone here?</p>
     <div class="rows choice-list" id="dns-list" role="radiogroup" aria-labelledby="dns-title"></div>
     <p class="inline-note warn" id="dns-degraded" hidden>
       <b>Private DNS unreachable.</b> Using the network’s own DNS until it recovers.
@@ -224,9 +224,17 @@
     <h2 class="group-title" id="tier-heading">Experience level</h2>
     <div class="rows choice-list" id="tier-list" role="radiogroup" aria-labelledby="tier-heading"></div>
     <p class="fineprint small" id="tier-note">Simple covers everyday use. Nothing is ever deleted when you switch.</p>
+    <p class="fineprint small" id="admin-note" role="status" hidden></p>
 
     <h2 class="group-title">Network</h2>
     <div class="rows">
+      <button class="row" id="row-wifi-password" type="button">
+        <span class="row-main">
+          <span class="row-label">Wi-Fi password</span>
+          <span class="row-sub2">Protect Travel Cat’s own Wi-Fi</span>
+        </span>
+        <span class="row-value" id="wifi-pw-value">Open</span><span class="chev" aria-hidden="true">›</span>
+      </button>
       <button class="row" id="row-settings-dns" type="button">
         <span class="row-main"><span class="row-label">Internet helper</span></span>
         <span class="row-value" id="row-settings-dns-value">AdGuard</span><span class="chev" aria-hidden="true">›</span>
@@ -240,12 +248,13 @@
       </button>
       <button class="row" id="row-reboot" type="button">
         <span class="row-main">
-          <span class="row-label">Restart Mochi</span>
+          <span class="row-label">Restart Travel Cat</span>
           <span class="row-sub2">Back in about 30 seconds</span>
         </span>
         <span class="chev" aria-hidden="true">›</span>
       </button>
     </div>
+    <p class="inline-note warn" id="wifi-pw-note" role="status" hidden></p>
 
     <div id="settings-basic" hidden>
       <h2 class="group-title">Comfort</h2>
@@ -291,7 +300,7 @@
         <svg class="mascot mascot-lg" viewBox="0 0 96 96" aria-hidden="true"><use href="#cat-happy"></use></svg>
       </div>
       <p class="eyebrow">Travel Cat</p>
-      <h1 id="wt-title-0">Hi! I'm <span id="wt-name">Mochi</span>.</h1>
+      <h1 id="wt-title-0">Hi! I'm <span id="wt-name">Travel Cat</span>.</h1>
       <p class="wt-sub">Your travel cat. Wi-Fi everywhere you go — two minutes to set up?</p>
       <button class="btn btn-primary" id="wt-begin" type="button">Let's go</button>
       <button class="btn btn-ghost" id="wt-skip" type="button">Skip for now</button>
@@ -332,7 +341,7 @@
         <svg class="mascot mascot-lg" viewBox="0 0 96 96" aria-hidden="true"><use href="#cat-happy"></use></svg>
       </div>
       <h1 id="wt-title-4">You're set!</h1>
-      <p class="wt-sub" id="wt-done-copy">One last thing — put Mochi on your home screen.</p>
+      <p class="wt-sub" id="wt-done-copy">One last thing — put Travel Cat on your home screen.</p>
       <div id="wt-install-how"></div>
       <button class="btn btn-primary" id="wt-install" type="button" hidden>Install app</button>
       <button class="btn btn-primary" id="wt-done" type="button">Done</button>

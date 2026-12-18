@@ -12,6 +12,8 @@ const API = '/cgi-bin/tc-api';
 const POLL_MS = 1500;        // foreground status poll (cheap single-jq state endpoint)
 const JOIN_POLL_MS = 1000;   // while joining / saving walkthrough: react as soon as reality changes
 const WT_PENDING_MS = 90000; // how long a just-finished walkthrough is protected from stale state
+const WIFI_PW_PENDING_MS = 10 * 60 * 1000; // the phone may take minutes to rejoin after the AP drops
+const WIFI_REJOIN_MS = 2 * 60 * 1000;
 const REAL_HOST = location.hostname === 'travel.cat';
 
 const DNS_PROFILES = [
@@ -43,6 +45,8 @@ function freshState() {
     dns_profile: 'adguard', dns_degraded: false, uptime: 0, cat: null,
     display_name: null, hostname: null, tier: 'simple', led_night: false,
     family_name: null, walkthrough_done: false, networks: [],
+    wifi_password_set: false, wifi_password_rev: 0,
+    admin: { unlocked: false, seconds_left: 0 },
     uplink_trusted: null, protection: 'paused', saved_networks: [],
     blocklist: { active: false, source: 'off', entries: 0, updated: 0, busy: false, error: null },
     vpn: { connected: false, busy: false, error: null, active: null, state: 'off', failed_id: null,
@@ -75,6 +79,7 @@ const U = {
   sawUpdateRunning: false, checkTimer: 0,
   savedSig: '', protUpdating: false, protMsg: '', protErr: '', protMsgTimer: 0,
   vpnSig: '', vpnActionBusy: null, vpnErr: '', vpnErrTimer: 0,
+  wifiPwPending: null, wifiPwPosting: false, wifiPwPostAt: 0, wifiPwInitiated: false, wifiRejoin: null,
   sheetSeq: 0,
 };
 
@@ -82,8 +87,9 @@ const U = {
 const MOCK = {
   state: 'ONLINE', uplink_ssid: 'HomeNet', portal_url: 'https://portal.example.com/login', joining: null,
   dns_profile: 'adguard', dns_degraded: false, uptime: 14400,
-  cat: 'Mochi', display_name: 'Mochi', hostname: 'mochi',
+  cat: 'Travel Cat', display_name: 'Travel Cat', hostname: 'travelcat',
   tier: 'simple', led_night: false, family_name: null, walkthrough_done: false,
+  wifi_password_set: false, wifi_password_rev: 0, admin: { unlocked: false, seconds_left: 0 },
   uplink_trusted: false, protection: 'strict', saved_networks: [],
   blocklist: { active: true, source: 'live', entries: 363000, updated: Math.floor(Date.now() / 1000) - 7200, busy: false, error: null },
   vpn: { connected: false, busy: false, error: null, active: null, state: 'off', failed_id: null,
@@ -217,12 +223,18 @@ function mockApi(op, body) {
     if (m.vpn.active === b.id) { m.vpn.active = null; m.vpn.connected = false; }
     if (m.vpn.failed_id === b.id) { m.vpn.failed_id = null; m.vpn.error = null; }
     syncMockVpn(m.vpn);
-  } else if (op === 'walkthrough.done') m.walkthrough_done = true;
+  }   else if (op === 'walkthrough.done') m.walkthrough_done = true;
   else if (op === 'rename') m.family_name = b.family_name || null;
   else if (op === 'tier.set') m.tier = b.tier;
   else if (op === 'led.set') m.led_night = !!b.night;
-  else if (op === 'admin.request') return { granted: true };
-  else if (op === 'update.check') return { ok: true, queued: true };
+  else if (op === 'admin.request') { m.admin = { unlocked: true, seconds_left: 60 }; return { granted: true }; }
+  else if (op === 'wifi.password.set') {
+    const pw = String(b.password || '');
+    if (pw.length < 8 || pw.length > 63 || /[\x00-\x1f\x7f]/.test(pw)) return { error: 'password', hint: 'Wi-Fi passwords must be 8–63 printable characters.' };
+    m.wifi_password_set = true; m.wifi_password_rev = (Number(m.wifi_password_rev) || 0) + 1;
+  } else if (op === 'wifi.password.clear') {
+    m.wifi_password_set = false; m.wifi_password_rev = (Number(m.wifi_password_rev) || 0) + 1;
+  } else if (op === 'update.check') return { ok: true, queued: true };
   else if (op === 'update.install') {
     m.update.running = true; m.update.available = false;
     setTimeout(() => { m.update.running = false; }, 2500);
@@ -405,6 +417,74 @@ async function sendWalkthroughDone() {
   }
 }
 
+/* ---------- Wi-Fi password change across the AP link drop ---------- */
+function wifiPendingHint(p) {
+  if (!p) return '';
+  return p.expect
+    ? 'Travel Cat is changing its Wi-Fi password. This phone will disconnect — reconnect to Travel Cat’s Wi-Fi with the new password, then open travel.cat again.'
+    : 'Travel Cat is turning off its Wi-Fi password. This phone will disconnect — reconnect to Travel Cat’s Wi-Fi with no password, then open travel.cat again.';
+}
+function wifiRejoinHint(expect) {
+  return expect
+    ? 'Wi-Fi password is on. Reconnect to Travel Cat’s Wi-Fi with the new password, then open travel.cat again.'
+    : 'Wi-Fi is open again. Reconnect to Travel Cat’s Wi-Fi with no password, then open travel.cat again.';
+}
+function saveWifiPwPending(p) {
+  U.wifiPwPending = p;
+  try { localStorage.setItem('tc-wifi-pw-pending', JSON.stringify(p)); } catch (err) { /* private mode */ }
+}
+function clearWifiPwPending() {
+  U.wifiPwPending = null;
+  try { localStorage.removeItem('tc-wifi-pw-pending'); } catch (err) { /* private mode */ }
+}
+function wifiPwPendingActive() {
+  const p = U.wifiPwPending;
+  if (!p) return null;
+  if (Date.now() - (Number(p.ts) || 0) > WIFI_PW_PENDING_MS) { clearWifiPwPending(); return null; }
+  return p;
+}
+function loadWifiPwPending() {
+  try {
+    const raw = localStorage.getItem('tc-wifi-pw-pending');
+    if (!raw) return;
+    const p = JSON.parse(raw);
+    if (!p || (p.op !== 'wifi.password.set' && p.op !== 'wifi.password.clear')
+        || typeof p.expect !== 'boolean' || typeof p.rev !== 'number' || typeof p.ts !== 'number'
+        || Date.now() - p.ts > WIFI_PW_PENDING_MS) {
+      localStorage.removeItem('tc-wifi-pw-pending');
+      return;
+    }
+    U.wifiPwPending = p;
+  } catch (err) { /* private mode / bad JSON */ }
+}
+function setWifiRejoin(expect) {
+  const r = { expect: !!expect, ts: Date.now() };
+  U.wifiRejoin = r;
+  try { localStorage.setItem('tc-wifi-pw-rejoin', JSON.stringify(r)); } catch (err) { /* private mode */ }
+}
+function clearWifiRejoin() {
+  U.wifiRejoin = null;
+  try { localStorage.removeItem('tc-wifi-pw-rejoin'); } catch (err) { /* private mode */ }
+}
+function wifiRejoinActive() {
+  const r = U.wifiRejoin;
+  if (!r) return null;
+  if (Date.now() - (Number(r.ts) || 0) > WIFI_REJOIN_MS) { clearWifiRejoin(); return null; }
+  return r;
+}
+function loadWifiRejoin() {
+  try {
+    const raw = localStorage.getItem('tc-wifi-pw-rejoin');
+    if (!raw) return;
+    const r = JSON.parse(raw);
+    if (!r || typeof r.expect !== 'boolean' || typeof r.ts !== 'number' || Date.now() - r.ts > WIFI_REJOIN_MS) {
+      localStorage.removeItem('tc-wifi-pw-rejoin');
+      return;
+    }
+    U.wifiRejoin = r;
+  } catch (err) { /* private mode / bad JSON */ }
+}
+
 async function flushJoinRetry() {
   if (!U.joinRetry || U.joinPosting) return;
   U.joinPosting = true;
@@ -475,6 +555,17 @@ function applyState(st) {
   S.state = { ...S.state, ...incoming };
   if (typeof S.state.protection !== 'string') S.state.protection = 'paused';
   if (!Array.isArray(S.state.saved_networks)) S.state.saved_networks = [];
+  const adminIn = incoming && incoming.admin && typeof incoming.admin === 'object' ? incoming.admin : null;
+  if (adminIn) {
+    S.state.admin = {
+      unlocked: !!adminIn.unlocked,
+      seconds_left: Math.max(0, Math.round(Number(adminIn.seconds_left) || 0)),
+    };
+  } else if (!S.state.admin || typeof S.state.admin !== 'object') {
+    S.state.admin = { unlocked: false, seconds_left: 0 };
+  }
+  S.state.wifi_password_set = !!S.state.wifi_password_set;
+  S.state.wifi_password_rev = Math.max(0, Math.round(Number(S.state.wifi_password_rev) || 0));
   const blIn = (incoming && incoming.blocklist && typeof incoming.blocklist === 'object')
     ? incoming.blocklist : (S.state.blocklist || {});
   S.state.blocklist = { active: false, source: 'off', entries: 0, updated: 0, busy: false, error: null, ...blIn };
@@ -506,12 +597,47 @@ function applyState(st) {
     }
   }
 
+  const wpPend = wifiPwPendingActive();
+  if (wpPend && (Number(S.state.wifi_password_rev) || 0) > (Number(wpPend.rev) || 0)) {
+    const live = !!U.wifiPwInitiated;
+    const expect = !!wpPend.expect;
+    clearWifiPwPending();
+    if (live) {
+      setWifiRejoin(expect);
+      if (U.sheet && U.sheet.type === 'wifi-password-wait') {
+        setText($('#sheet-title'), expect ? 'Wi-Fi password is on' : 'Wi-Fi is open again');
+        const sb = $('#sheet-body');
+        if (sb) sb.replaceChildren(
+          el('p', { class: 'sheet-text' }, wifiRejoinHint(expect)),
+          el('p', { class: 'sheet-text' }, 'The Wi-Fi name stays the same.'));
+        const sa = $('#sheet-actions');
+        if (sa) {
+          sa.replaceChildren();
+          const done = el('button', { type: 'button', class: 'btn btn-primary' }, 'Done');
+          done.addEventListener('click', closeSheet);
+          sa.append(done);
+        }
+      } else {
+        toast(wifiRejoinHint(expect), 5000);
+      }
+    } else {
+      toast(expect ? 'Wi-Fi password is updated.' : 'Wi-Fi is open again.', 3200);
+    }
+  }
+  if (!U.wifiPwInitiated) {
+    const rj = wifiRejoinActive();
+    if (rj) {
+      clearWifiRejoin();
+      toast(rj.expect ? 'Back on the new Wi-Fi password.' : 'Back on open Wi-Fi.', 2600);
+    }
+  }
+
   if (U.rebooting) {
     const elapsed = Date.now() - U.rebootAt;
     const reset = typeof incoming.uptime === 'number' && incoming.uptime < (U.uptimeBefore || 0);
     if ((U.sawOffline && elapsed > 2500) || (reset && elapsed > 1500) || elapsed > 45000) {
       U.rebooting = false;
-      toast('Mochi is back.', 2200);
+      toast('Travel Cat is back.', 2200);
     }
   }
   if (U.scanningUntil && Date.now() > U.scanningUntil) U.scanningUntil = 0;
@@ -522,7 +648,7 @@ let pollTimer = 0;
 let ticking = false;
 function pollDelay() {
   const vpn = S.state.vpn || {};
-  return (U.pendingJoin || U.joinRetry || U.wtDoneAt || S.state.joining
+  return (U.pendingJoin || U.joinRetry || U.wtDoneAt || U.wifiPwPending || S.state.joining
     || U.protUpdating || U.protMsg || U.vpnActionBusy
     || (S.state.blocklist && S.state.blocklist.busy)
     || (vpn.action && vpn.action.status === 'busy')
@@ -541,11 +667,14 @@ async function tick() {
     const st = await api('state');
     const wasLost = S.connLost;
     applyState(st);
-    if (wasLost && !U.rebooting) toast('Back in touch with Mochi.', 1800);
+    if (wasLost && !U.rebooting) toast('Back in touch with Travel Cat.', 1800);
     // retry a lost/queued completion write until the engine confirms it
     if (!serverWtDone && wtPending() && !U.wtPosting && Date.now() - U.wtPostAt > 1200) sendWalkthroughDone();
     // retry a join POST lost to the AP drop (idempotent on the engine)
     if (U.joinRetry && !U.joinPosting && Date.now() - U.joinPostAt > 1200) flushJoinRetry();
+    // retry a Wi-Fi password POST lost to the AP reload (deterministic + revision-checked)
+    const wp = wifiPwPendingActive();
+    if (wp && !wp.posted && !U.wifiPwPosting && Date.now() - U.wifiPwPostAt > 1200) flushWifiPwRetry();
     if (S.state.state === 'ONLINE' && !U.autoChecked) {
       // DESIGN §4.1: release check on PWA open, cached; never auto-installs.
       U.autoChecked = true;
@@ -613,10 +742,10 @@ function renderStatus(st) {
     // loading defaults
   } else if (U.rebooting) {
     tone = 'assoc'; cls = 'pill pill-assoc'; pillText = 'Restarting…'; mascot = 'cat-associated';
-    title = 'Back in a moment'; sub = 'Mochi is restarting — this usually takes about 30 seconds.';
+    title = 'Back in a moment'; sub = 'Travel Cat is restarting — this usually takes about 30 seconds.';
   } else if (S.connLost) {
     tone = 'offline'; cls = 'pill pill-offline'; pillText = 'Reconnecting…'; mascot = 'cat-offline';
-    title = "Can't reach Mochi"; sub = 'Checking again automatically — hang tight.';
+    title = "Can't reach Travel Cat"; sub = 'Checking again automatically — hang tight.';
   } else {
     const joinTarget = st.joining || U.pendingJoin || null;
     const joinedNow = joinTarget && (st.state === 'ONLINE' || st.state === 'PORTAL') && st.uplink_ssid === joinTarget;
@@ -638,7 +767,7 @@ function renderStatus(st) {
       title = 'Couldn’t connect yet'; sub = `Check the password for “${U.joinFailed}” and try again.`;
     } else {
       tone = 'offline'; cls = 'pill pill-offline'; pillText = 'No network'; mascot = 'cat-offline';
-      title = 'Not connected'; sub = 'Pick a network to get Mochi online.';
+      title = 'Not connected'; sub = 'Pick a network to get Travel Cat online.';
     }
   }
 
@@ -739,8 +868,8 @@ function protectionInfo(st) {
     tone: 'paused', badge: 'Paused', rowValue: 'Paused',
     headline: 'Protection is paused',
     summary: st.state === 'PORTAL' ? 'Paused while you finish signing in to this network.'
-      : st.state === 'ONLINE' ? 'Mochi is online, but protection is waiting for the next connection.'
-      : 'Mochi isn’t connected yet. Protection turns on automatically on public or untrusted Wi-Fi.',
+      : st.state === 'ONLINE' ? 'Travel Cat is online, but protection is waiting for the next connection.'
+      : 'Travel Cat isn’t connected yet. Protection turns on automatically on public or untrusted Wi-Fi.',
     detail: 'Captive sign-in pages and offline networks are never filtered, so you can always sign in.',
     listValue: source === 'off' ? 'Off until online' : listLabel,
     listSub: source === 'off' ? 'Turns on automatically when online on an untrusted network' : listSub,
@@ -762,7 +891,7 @@ function renderProtection(st) {
   const updEl = $('#prot-updated');
   if (updEl) {
     let when = updated > 0 ? `Last updated ${formatWhen(updated)}.` : 'Last updated never.';
-    if (bl.source === 'live') when += ' Mochi checks for a newer list every day.';
+    if (bl.source === 'live') when += ' Travel Cat checks for a newer list every day.';
     else if (bl.source === 'fallback') when += ' Using the built-in backup list until the full list downloads.';
     setText(updEl, when);
     setHidden(updEl, false);
@@ -803,7 +932,7 @@ async function updateBlocklist() {
     schedulePoll(400);
   } catch (err) {
     U.protErr = err && (err.offline || err.code === 'offline')
-      ? 'Can’t reach Mochi right now — try again in a moment.'
+      ? 'Can’t reach Travel Cat right now — try again in a moment.'
       : 'Couldn’t start the blocklist update — try again.';
   } finally {
     U.protUpdating = false;
@@ -850,13 +979,13 @@ function vpnErrorText(raw) {
     return 'That account number doesn’t look right. Enter the 16 digits from your Mullvad account page.';
   }
   if (/Could not fetch Mullvad|relay|No Mullvad server/i.test(s)) {
-    return 'Couldn’t reach Mullvad to pick a server. Check Mochi’s internet connection, then try again.';
+    return 'Couldn’t reach Mullvad to pick a server. Check Travel Cat’s internet connection, then try again.';
   }
   if (/did not connect in time|check the VPN details/i.test(s)) {
     return 'The VPN didn’t connect in time. Check the VPN details or try another server, then try again.';
   }
   if (/profile is missing/i.test(s)) {
-    return 'Mochi couldn’t find that VPN profile — it may have been removed. Forget it and add it again.';
+    return 'Travel Cat couldn’t find that VPN profile — it may have been removed. Forget it and add it again.';
   }
   if (/name is not valid|keep it short/i.test(s)) {
     return 'That VPN name is too long or has characters that aren’t allowed. Keep it short and try again.';
@@ -869,9 +998,9 @@ function vpnErrorText(raw) {
     return 'That VPN file doesn’t look complete. Paste the whole WireGuard .conf file from your home router and try again.';
   }
   if (/too (large|big)/i.test(s)) return 'That file is too big to be a WireGuard config.';
-  if (/tools missing/i.test(s)) return 'This Mochi firmware doesn’t include the VPN tools yet — reflash the latest image.';
+  if (/tools missing/i.test(s)) return 'This Travel Cat firmware doesn’t include the VPN tools yet — reflash the latest image.';
   if (/incomplete (Mullvad|configuration)/i.test(s)) return 'Mullvad sent an incomplete setup. Please try again.';
-  if (/Could not generate VPN key/i.test(s)) return 'Mochi couldn’t create a VPN key — try again.';
+  if (/Could not generate VPN key/i.test(s)) return 'Travel Cat couldn’t create a VPN key — try again.';
   return 'Couldn’t finish that VPN step — check the details and try again.';
 }
 
@@ -895,7 +1024,7 @@ function renderVpn(st) {
   if (card && card.dataset.tone !== tone) card.dataset.tone = tone;
   let badge = 'Off', headline = 'VPN is off';
   let summary = 'No VPN is protecting your connection right now.';
-  let kill = 'Kill switch: when a VPN is on, Mochi blocks the internet if it drops — nothing leaks.';
+  let kill = 'Kill switch: when a VPN is on, Travel Cat blocks the internet if it drops — nothing leaks.';
   if (vpn.busy) {
     badge = 'Working…'; headline = 'Talking to Mullvad…';
     summary = 'Setting up your Mullvad VPN — this takes a few seconds.';
@@ -903,11 +1032,11 @@ function renderVpn(st) {
     badge = 'Connected'; headline = 'VPN is on';
     const c = countryName(activeProf.country);
     summary = `Connected via ${activeProf.name}${c ? ' · ' + c : ''}${activeProf.endpoint ? ' — ' + activeProf.endpoint : ''}.`;
-    kill = 'Kill switch is on: if the VPN drops, Mochi blocks the internet so nothing leaks.';
+    kill = 'Kill switch is on: if the VPN drops, Travel Cat blocks the internet so nothing leaks.';
   } else if (state === 'connecting' && activeProf) {
     badge = 'Connecting…'; headline = 'Connecting VPN…';
     summary = `Bringing up “${activeProf.name}”${activeProf.endpoint ? ' via ' + activeProf.endpoint : ''}.`;
-    kill = 'Kill switch is on while this VPN connects — if it drops, Mochi blocks the internet.';
+    kill = 'Kill switch is on while this VPN connects — if it drops, Travel Cat blocks the internet.';
   } else if (isErr) {
     kill = 'Kill switch is off while no VPN is connected — your internet is working normally.';
     if (failedId) {
@@ -988,7 +1117,7 @@ function renderUpdateBanner(st) {
   setHidden(b, !show);
   if (!show) return;
   if (upd.running) {
-    setText($('#update-banner-title'), 'Updating Mochi…');
+    setText($('#update-banner-title'), 'Updating Travel Cat…');
     setText($('#update-banner-sub'), 'Tap to watch — keep it plugged in');
   } else {
     const n = Number(upd.count) || 0;
@@ -999,13 +1128,20 @@ function renderUpdateBanner(st) {
 
 function renderConn() {
   const b = $('#conn-banner');
-  const show = S.connLost || U.rebooting;
+  const wp = wifiPwPendingActive();
+  const rj = wifiRejoinActive();
+  let show = false;
+  let text = '';
+  if (wp) { show = true; text = wifiPendingHint(wp); }
+  else if (S.connLost && rj) { show = true; text = wifiRejoinHint(rj.expect); }
+  else if (S.connLost || U.rebooting) {
+    show = true;
+    text = U.rebooting
+      ? (S.connLost ? 'Travel Cat is restarting — back in about 30 seconds…' : 'Restarting Travel Cat — back in about 30 seconds…')
+      : 'Travel Cat went quiet — trying again…';
+  } else if (rj && !S.loaded) { show = true; text = wifiRejoinHint(rj.expect); }
   setHidden(b, !show);
-  if (show) {
-    setText(b, U.rebooting
-      ? (S.connLost ? 'Mochi is restarting — back in about 30 seconds…' : 'Restarting Mochi — back in about 30 seconds…')
-      : 'Mochi went quiet — trying again…');
-  }
+  if (show) setText(b, text);
 }
 
 /* ---------- networks ---------- */
@@ -1100,7 +1236,7 @@ async function rescan() {
   } catch (err) {
     U.scanningUntil = 0;
     renderNetworks(S.state);
-    toast(err.code === 'offline' ? 'Can’t reach Mochi right now.' : 'Couldn’t scan — try again in a moment.');
+    toast(err.code === 'offline' ? 'Can’t reach Travel Cat right now.' : 'Couldn’t scan — try again in a moment.');
     return;
   }
   setTimeout(() => {
@@ -1147,7 +1283,7 @@ async function startJoin(ssid, psk) {
       U.joinRetry = { body: payload };
       U.joinPostAt = 0;
       closeSheet();
-      toast('Mochi is changing channels — holding your place…', 2600);
+      toast('Travel Cat is changing channels — holding your place…', 2600);
       go('#home');
       tick();
       schedulePoll(250);
@@ -1192,7 +1328,7 @@ function openPskSheet(n) {
     type: 'psk',
     title: `Join “${n.ssid}”`,
     body: [
-      el('p', { class: 'sheet-text' }, 'This network needs a password. Mochi keeps it on the router only — never online.'),
+      el('p', { class: 'sheet-text' }, 'This network needs a password. Travel Cat keeps it on the router only — never online.'),
       form,
     ],
     actions: [
@@ -1252,7 +1388,7 @@ async function pickDns(profile) {
   } catch (err) {
     S.state.dns_profile = prev;
     renderDns(S.state);
-    toast(err.code === 'offline' ? 'Can’t reach Mochi right now.' : 'Couldn’t save that — try again.');
+    toast(err.code === 'offline' ? 'Can’t reach Travel Cat right now.' : 'Couldn’t save that — try again.');
   }
 }
 
@@ -1294,11 +1430,32 @@ function renderSettings(st) {
   const ssid = st.uplink_ssid;
   setHidden($('#row-forget'), !ssid);
   if (ssid) setText($('#forget-ssid'), `“${ssid}”`);
+
+  setText($('#wifi-pw-value'), st.wifi_password_set ? 'Password on' : 'Open');
+  const adminNote = $('#admin-note');
+  const adm = st.admin || {};
+  if (adm.unlocked) {
+    setText(adminNote, `Admin unlocked by switch — ${Math.max(0, Math.round(Number(adm.seconds_left) || 0))} s`);
+    setHidden(adminNote, false);
+  } else {
+    setHidden(adminNote, true);
+  }
+  const wpNote = $('#wifi-pw-note');
+  const wpPend = wifiPwPendingActive();
+  const rj = !wpPend ? wifiRejoinActive() : null;
+  let wpNoteText = '';
+  if (wpPend) wpNoteText = wifiPendingHint(wpPend);
+  else if (rj) wpNoteText = wifiRejoinHint(rj.expect);
+  setText(wpNote, wpNoteText);
+  setHidden(wpNote, !wpNoteText);
 }
 
 async function setTier(tier) {
   if (tier === S.state.tier) return;
-  if (tier === 'advanced' && !S.demo) { openAdminTierSheet(tier); return; }
+  if (tier === 'advanced' && !S.demo && !(S.state.admin && S.state.admin.unlocked)) {
+    openAdminTierSheet(tier);
+    return;
+  }
   const prev = S.state.tier;
   S.state.tier = tier;
   renderSettings(S.state);
@@ -1308,7 +1465,11 @@ async function setTier(tier) {
   } catch (err) {
     S.state.tier = prev;
     renderSettings(S.state);
-    toast(err.code === 'offline' ? 'Can’t reach Mochi right now.' : 'Couldn’t change that — try again.');
+    if (err.code === 'admin' && !S.demo) {
+      openAdminTierSheet(tier, 'The unlock expired — flip the side switch again.');
+      return;
+    }
+    toast(err.code === 'offline' ? 'Can’t reach Travel Cat right now.' : 'Couldn’t change that — try again.');
   }
 }
 
@@ -1327,34 +1488,56 @@ function startAdminWait(onGranted, onTimeout) {
   })();
 }
 
-function openAdminTierSheet(tier) {
+function adminSheetErrorText(err) {
+  if (!err) return '';
+  if (err.code === 'admin') return 'The unlock expired before the switch took effect — flip the side switch again and try again.';
+  if (err.offline || err.code === 'offline') return 'Can’t reach Travel Cat right now — flip the switch again in a moment.';
+  return 'Couldn’t switch to Advanced — try again.';
+}
+
+function openAdminTierSheet(tier, initialError) {
   renderSettings(S.state); // radio snaps back until the switch unlocks
   openSheet({
     type: 'admin',
     title: 'Unlock Advanced',
     body: [
-      el('p', { class: 'sheet-text' }, 'Flip the switch on the side of Mochi. It unlocks Advanced for 60 seconds — you can always switch back.'),
+      el('p', { class: 'sheet-text' }, 'Flip the switch on the side of Travel Cat. It unlocks Advanced for 60 seconds — you can always switch back.'),
       el('p', { class: 'sheet-status', id: 'admin-wait' }, 'Waiting for the switch…'),
     ],
     actions: [{ label: 'Cancel', kind: 'ghost', onClick: closeSheet }],
   });
-  startAdminWait(async () => {
-    if (!U.sheet || U.sheet.type !== 'admin') return;
-    closeSheet();
-    const prev = S.state.tier;
-    S.state.tier = tier;
-    renderSettings(S.state);
-    try {
-      await api('tier.set', { tier });
-      toast('Advanced unlocked.', 2200);
-    } catch (err) {
-      S.state.tier = prev;
+  if (initialError) setSheetError(initialError);
+  const seq = U.sheet && U.sheet.seq;
+  const attempt = () => {
+    startAdminWait(async () => {
+      if (!U.sheet || U.sheet.type !== 'admin' || U.sheet.seq !== seq) return;
+      setSheetError('');
+      const wait = $('#admin-wait');
+      if (wait) setText(wait, 'Unlocked — switching to Advanced…');
+      const prev = S.state.tier;
+      S.state.tier = tier;
       renderSettings(S.state);
-      toast(err.code === 'offline' ? 'Can’t reach Mochi right now.' : 'Couldn’t switch — try again.');
-    }
-  }, () => {
-    if (U.sheet && U.sheet.type === 'admin') setText($('#admin-wait'), 'Didn’t feel the switch. Close this and try again when you’re ready.');
-  });
+      try {
+        await api('tier.set', { tier });
+        if (!U.sheet || U.sheet.seq !== seq) return;
+        closeSheet();
+        toast('Advanced unlocked.', 2200);
+      } catch (err) {
+        S.state.tier = prev;
+        renderSettings(S.state);
+        if (!U.sheet || U.sheet.seq !== seq) return;
+        setSheetError(adminSheetErrorText(err));
+        if (wait) setText(wait, 'Flip the side switch again to retry.');
+        attempt();
+      }
+    }, () => {
+      if (U.sheet && U.sheet.type === 'admin' && U.sheet.seq === seq) {
+        setText($('#admin-wait'), 'Didn’t feel the switch. Close this and try again when you’re ready.');
+        setSheetError('The side switch didn’t unlock Advanced — flip it and try again.');
+      }
+    });
+  };
+  attempt();
 }
 
 async function toggleLed() {
@@ -1369,6 +1552,149 @@ async function toggleLed() {
     renderSettings(S.state);
     toast('Couldn’t change the light — try again.');
   }
+}
+
+/* ---------- router Wi-Fi password (link drop expected) ---------- */
+function openWifiPasswordSheet(errorMsg) {
+  const isSet = !!S.state.wifi_password_set;
+  const input = el('input', {
+    class: 'input', id: 'ap-pw-input', type: 'password', maxlength: '63',
+    autocomplete: 'new-password', autocapitalize: 'none', autocorrect: 'off', spellcheck: 'false',
+    enterkeyhint: 'next', placeholder: isSet ? 'New Wi-Fi password' : 'Wi-Fi password',
+    'aria-describedby': 'ap-pw-error ap-pw-hint',
+  });
+  const showBtn = el('button', { class: 'link-btn', type: 'button', 'aria-label': 'Show password' }, 'Show');
+  showBtn.addEventListener('click', () => {
+    const show = input.type === 'password';
+    input.type = show ? 'text' : 'password';
+    showBtn.textContent = show ? 'Hide' : 'Show';
+    showBtn.setAttribute('aria-label', show ? 'Hide password' : 'Show password');
+    input.focus();
+  });
+  const err = el('p', { class: 'field-error', id: 'ap-pw-error', role: 'alert', hidden: !errorMsg }, errorMsg || '');
+  const form = el('form', { class: 'sheet-form', novalidate: true },
+    el('label', { class: 'field-label', for: 'ap-pw-input' }, 'New Wi-Fi password'),
+    el('div', { class: 'field-row' }, input, showBtn),
+    el('p', { class: 'sheet-text', id: 'ap-pw-hint' }, 'Use 8–63 characters. Spaces and symbols are fine.'),
+    err);
+  const submit = () => {
+    const msg = validatePsk(input.value);
+    if (msg) { setText(err, msg); setHidden(err, false); input.focus(); return; }
+    setText(err, '');
+    setHidden(err, true);
+    openWifiPasswordConfirm('set', input.value);
+  };
+  form.addEventListener('submit', (e) => { e.preventDefault(); submit(); });
+  const actions = [{ label: isSet ? 'Continue' : 'Set password', kind: 'primary', id: 'ap-pw-submit', onClick: submit }];
+  if (isSet) actions.push({ label: 'Remove password (open Wi-Fi)', kind: 'danger', id: 'ap-pw-remove', onClick: () => openWifiPasswordConfirm('clear') });
+  actions.push({ label: 'Cancel', kind: 'ghost', onClick: closeSheet });
+  openSheet({
+    type: 'wifi-password',
+    title: isSet ? 'Change Wi-Fi password' : 'Set Wi-Fi password',
+    body: [
+      el('p', { class: 'sheet-text' }, isSet
+        ? 'Travel Cat’s Wi-Fi currently has a password. Set a new one for both bands; the Wi-Fi name stays the same.'
+        : 'Travel Cat’s Wi-Fi is open right now. Add a password so only people you share it with can join.'),
+      form,
+    ],
+    actions,
+    focus: input,
+  });
+}
+
+function openWifiPasswordConfirm(mode, pw) {
+  const isClear = mode === 'clear';
+  const wasSet = !!S.state.wifi_password_set;
+  const expect = !isClear;
+  const title = isClear ? 'Remove Wi-Fi password?' : (wasSet ? 'Change Wi-Fi password?' : 'Turn on Wi-Fi password?');
+  const warning = isClear
+    ? 'This turns off the Wi-Fi password, so anyone nearby can join Travel Cat’s Wi-Fi again. This phone will disconnect — reconnect to Travel Cat’s Wi-Fi with no password, then open travel.cat again.'
+    : (wasSet
+      ? 'This changes Travel Cat’s Wi-Fi password on both bands. This phone will disconnect — reconnect to Travel Cat’s Wi-Fi with the new password, then open travel.cat again.'
+      : 'This turns on a Wi-Fi password for Travel Cat on both bands. This phone will disconnect — reconnect to Travel Cat’s Wi-Fi with the new password, then open travel.cat again.');
+  const label = isClear ? 'Remove password' : (wasSet ? 'Change password' : 'Turn on password');
+  openSheet({
+    type: 'wifi-password-confirm',
+    title,
+    body: [
+      el('p', { class: 'sheet-text' }, warning),
+      el('p', { class: 'sheet-text' }, 'The Wi-Fi name stays the same.'),
+    ],
+    actions: [
+      { label, kind: 'primary', id: 'ap-pw-confirm', onClick: () => {
+        submitWifiPassword(isClear ? 'wifi.password.clear' : 'wifi.password.set', isClear ? {} : { password: pw }, expect);
+      } },
+      { label: 'Cancel', kind: 'ghost', onClick: closeSheet },
+    ],
+  });
+}
+
+function openWifiWaitSheet(p) {
+  openSheet({
+    type: 'wifi-password-wait',
+    title: p.expect ? 'Changing Wi-Fi password…' : 'Turning off Wi-Fi password…',
+    body: [
+      el('p', { class: 'sheet-text' }, wifiPendingHint(p)),
+      el('p', { class: 'sheet-text' }, 'This takes a few seconds. The Wi-Fi name stays the same.'),
+    ],
+    actions: [{ label: 'Close', kind: 'ghost', onClick: closeSheet }],
+  });
+}
+
+async function submitWifiPassword(op, body, expect) {
+  const p = {
+    op, body, expect: !!expect,
+    rev: Number(S.state.wifi_password_rev) || 0,
+    posted: false, ts: Date.now(),
+  };
+  U.wifiPwInitiated = true;
+  saveWifiPwPending(p);
+  openWifiWaitSheet(p);
+  U.wifiPwPosting = true;
+  U.wifiPwPostAt = Date.now();
+  try {
+    await api(op, body);
+    if (U.wifiPwPending === p) { p.posted = true; saveWifiPwPending(p); }
+  } catch (err) {
+    if (U.wifiPwPending !== p) return;
+    if (err && (err.offline || err.code === 'offline')) {
+      // The AP can drop before or while tc-api answers: keep the pending change for retry.
+    } else {
+      clearWifiPwPending();
+      const msg = err && err.code === 'password'
+        ? ((err.data && err.data.hint) || 'Wi-Fi passwords must be 8–63 printable characters.')
+        : 'Couldn’t change the Wi-Fi password — try again.';
+      openWifiPasswordSheet(msg);
+      return;
+    }
+  } finally {
+    U.wifiPwPosting = false;
+  }
+  if (U.wifiPwPending === p) {
+    render();
+    tick().catch(() => {});
+  }
+}
+
+async function flushWifiPwRetry() {
+  const p = wifiPwPendingActive();
+  if (!p || p.posted || U.wifiPwPosting) return;
+  U.wifiPwPosting = true;
+  U.wifiPwPostAt = Date.now();
+  try {
+    await api(p.op, p.body);
+    if (U.wifiPwPending === p) { p.posted = true; saveWifiPwPending(p); }
+  } catch (err) {
+    if (U.wifiPwPending !== p) return;
+    if (err && (err.offline || err.code === 'offline')) return;
+    if (err && err.code === 'password') {
+      clearWifiPwPending();
+      toast((err.data && err.data.hint) || 'Wi-Fi passwords must be 8–63 printable characters.', 3600);
+    }
+  } finally {
+    U.wifiPwPosting = false;
+  }
+  render();
 }
 
 /* ---------- update flow ---------- */
@@ -1396,7 +1722,7 @@ async function checkUpdates() {
   } catch (err) {
     if (token !== U.updateCheckToken) return;
     U.updateChecking = false;
-    U.updateErr = err.code === 'offline' ? 'Can’t reach Mochi right now.' : 'Couldn’t ask for updates — try again.';
+    U.updateErr = err.code === 'offline' ? 'Can’t reach Travel Cat right now.' : 'Couldn’t ask for updates — try again.';
     U.updateSig = '';
     renderUpdateSheet();
     return;
@@ -1436,7 +1762,7 @@ async function startInstallUpdate() {
     } catch (err) {
       if (token !== U.adminToken) return;
       U.adminWaiting = false;
-      U.sheetError = err.code === 'offline' ? 'Can’t reach Mochi right now.' : 'Couldn’t unlock the update.';
+      U.sheetError = err.code === 'offline' ? 'Can’t reach Travel Cat right now.' : 'Couldn’t unlock the update.';
       U.updateSig = '';
       renderUpdateSheet();
       return;
@@ -1460,7 +1786,7 @@ async function startInstallUpdate() {
       } catch (err) {
         U.updateStarting = false;
         U.sheetError = err.code === 'admin' ? 'The unlock timed out — tap Update now again.'
-          : err.code === 'offline' ? 'Can’t reach Mochi right now.' : 'Couldn’t start the update — try again.';
+          : err.code === 'offline' ? 'Can’t reach Travel Cat right now.' : 'Couldn’t start the update — try again.';
         U.updateSig = '';
         renderUpdateSheet();
       }
@@ -1500,20 +1826,20 @@ function renderUpdateSheet() {
   const spinner = () => el('div', { class: 'spinner', 'aria-hidden': 'true' });
 
   if (upd.running) {
-    setTitle('Updating Mochi…');
-    body.append(spinner(), el('p', { class: 'sheet-text' }, 'Keep Mochi plugged in. It restarts itself when it’s done — about a minute. Your networks and settings stay.'));
+    setTitle('Updating Travel Cat…');
+    body.append(spinner(), el('p', { class: 'sheet-text' }, 'Keep Travel Cat plugged in. It restarts itself when it’s done — about a minute. Your networks and settings stay.'));
     act('Close', 'ghost', closeSheet);
   } else if (U.sawUpdateRunning && !upd.running && !S.connLost) {
-    setTitle(upd.available ? 'Mochi is back' : 'All done!');
+    setTitle(upd.available ? 'Travel Cat is back' : 'All done!');
     body.append(el('p', { class: 'sheet-text' }, upd.available
-      ? 'Mochi restarted. It still offers an update — tap Check again to refresh.'
-      : 'Mochi is updated and back online.'));
+      ? 'Travel Cat restarted. It still offers an update — tap Check again to refresh.'
+      : 'Travel Cat is updated and back online.'));
     if (upd.available) act('Check again', 'plain', () => { checkUpdates(); });
     act(upd.available ? 'Close' : 'Done', upd.available ? 'ghost' : 'primary', closeSheet);
   } else if (U.adminWaiting) {
     setTitle('One quick switch');
     body.append(
-      el('p', { class: 'sheet-text' }, 'Flip the switch on the side of Mochi to allow the update. This unlocks it for 60 seconds.'),
+      el('p', { class: 'sheet-text' }, 'Flip the switch on the side of Travel Cat to allow the update. This unlocks it for 60 seconds.'),
       el('p', { class: 'sheet-status' }, 'Waiting for the side switch…'));
     act('Cancel', 'ghost', () => {
       U.adminWaiting = false;
@@ -1523,14 +1849,14 @@ function renderUpdateSheet() {
     });
   } else if (U.updateStarting) {
     setTitle('Starting the update…');
-    body.append(spinner(), el('p', { class: 'sheet-text' }, 'Mochi is getting ready to install the updates. Keep it plugged in.'));
+    body.append(spinner(), el('p', { class: 'sheet-text' }, 'Travel Cat is getting ready to install the updates. Keep it plugged in.'));
     act('Close', 'ghost', closeSheet);
   } else if (upd.available) {
     const n = Number(upd.count) || 0;
     setTitle('Update ready');
     body.append(
       el('p', { class: 'sheet-text' }, n ? `${n} package update${n === 1 ? '' : 's'} ${n === 1 ? 'is' : 'are'} ready.` : 'A package update is ready.'),
-      el('p', { class: 'sheet-text' }, 'It takes about a minute and Mochi restarts itself when it’s done. Your Wi-Fi networks and settings stay put. Nothing ever installs on its own — only when you tap.'));
+      el('p', { class: 'sheet-text' }, 'It takes about a minute and Travel Cat restarts itself when it’s done. Your Wi-Fi networks and settings stay put. Nothing ever installs on its own — only when you tap.'));
     act('Update now', 'primary', startInstallUpdate);
     act('Not now', 'ghost', closeSheet);
   } else if (U.updateChecking) {
@@ -1549,7 +1875,7 @@ function renderUpdateSheet() {
     act('Close', 'ghost', closeSheet);
   } else {
     setTitle('Software update');
-    body.append(el('p', { class: 'sheet-text' }, 'Check whether OpenWrt has new packages for Mochi. Nothing installs until you tap.'));
+    body.append(el('p', { class: 'sheet-text' }, 'Check whether OpenWrt has new packages for Travel Cat. Nothing installs until you tap.'));
     act('Check now', 'primary', () => { U.sheetError = ''; checkUpdates(); });
     act('Close', 'ghost', closeSheet);
   }
@@ -1559,8 +1885,8 @@ function renderUpdateSheet() {
 function openRebootSheet() {
   openSheet({
     type: 'reboot',
-    title: 'Restart Mochi?',
-    body: [el('p', { class: 'sheet-text' }, 'Everything pauses for about 30 seconds, then Mochi comes back on its own. Your networks and settings stay put.')],
+    title: 'Restart Travel Cat?',
+    body: [el('p', { class: 'sheet-text' }, 'Everything pauses for about 30 seconds, then Travel Cat comes back on its own. Your networks and settings stay put.')],
     actions: [
       { label: 'Restart now', kind: 'primary', onClick: async () => {
         closeSheet();
@@ -1575,7 +1901,7 @@ function openRebootSheet() {
         } catch (err) {
           U.rebooting = false;
           render();
-          toast('Couldn’t restart Mochi — try again.');
+          toast('Couldn’t restart Travel Cat — try again.');
         }
       } },
       { label: 'Cancel', kind: 'ghost', onClick: closeSheet },
@@ -1587,7 +1913,7 @@ function openForgetSheet(ssid) {
   openSheet({
     type: 'forget',
     title: `Forget “${ssid}”?`,
-    body: [el('p', { class: 'sheet-text' }, 'Mochi will stop joining this network automatically. You can pick it again any time — you’ll just need the password.')],
+    body: [el('p', { class: 'sheet-text' }, 'Travel Cat will stop joining this network automatically. You can pick it again any time — you’ll just need the password.')],
     actions: [
       { label: 'Forget network', kind: 'danger', onClick: async () => {
         try {
@@ -1596,7 +1922,7 @@ function openForgetSheet(ssid) {
           toast(`Forgot “${ssid}”.`, 2200);
           tick();
         } catch (err) {
-          setSheetError(err.code === 'offline' ? 'Can’t reach Mochi right now.' : 'Couldn’t forget that network — try again.');
+          setSheetError(err.code === 'offline' ? 'Can’t reach Travel Cat right now.' : 'Couldn’t forget that network — try again.');
         }
       } },
       { label: 'Cancel', kind: 'ghost', onClick: closeSheet },
@@ -1643,7 +1969,7 @@ function openTrustSheet(ssid, trusted) {
       el('div', { class: 'rows choice-list' },
         option(true, 'Home network — trusted', 'Lighter protection: the blocklist is off for faster browsing. The DNS lock stays on.'),
         option(false, 'Public or hotel — untrusted', 'Strict protection: blocks spyware, malware, ads, trackers and phishing.')),
-      el('p', { class: 'field-hint' }, 'This applies whenever Mochi connects to this network. You can change it any time.'),
+      el('p', { class: 'field-hint' }, 'This applies whenever Travel Cat connects to this network. You can change it any time.'),
       err,
     ],
     actions: [
@@ -1665,7 +1991,7 @@ function openTrustSheet(ssid, trusted) {
       schedulePoll(300);
     } catch (e) {
       setText(err, e && (e.offline || e.code === 'offline')
-        ? 'Can’t reach Mochi right now — try again in a moment.'
+        ? 'Can’t reach Travel Cat right now — try again in a moment.'
         : 'Couldn’t save that choice — try again.');
       setHidden(err, false);
       btn.disabled = false;
@@ -1680,7 +2006,7 @@ function openForgetVpnSheet(p) {
     type: 'vpn-forget',
     title: `Forget “${p.name || p.id}”?`,
     body: [
-      el('p', { class: 'sheet-text' }, 'Mochi will remove this VPN and its keys from the router. If it’s connected, it will disconnect first.'),
+      el('p', { class: 'sheet-text' }, 'Travel Cat will remove this VPN and its keys from the router. If it’s connected, it will disconnect first.'),
       err,
     ],
     actions: [
@@ -1702,7 +2028,7 @@ function openForgetVpnSheet(p) {
       schedulePoll(300);
     } catch (e) {
       setText(err, e && (e.offline || e.code === 'offline')
-        ? 'Can’t reach Mochi right now — try again in a moment.'
+        ? 'Can’t reach Travel Cat right now — try again in a moment.'
         : 'Couldn’t forget that VPN — try again.');
       setHidden(err, false);
       btn.disabled = false;
@@ -1726,7 +2052,7 @@ async function toggleVpnProfile(p, wasActive) {
     schedulePoll(350);
   } catch (err) {
     U.vpnErr = err && (err.offline || err.code === 'offline')
-      ? 'Can’t reach Mochi right now — try again in a moment.'
+      ? 'Can’t reach Travel Cat right now — try again in a moment.'
       : 'Couldn’t change the VPN — try again.';
     U.vpnErrTimer = setTimeout(() => { U.vpnErr = ''; renderVpn(S.state); }, 6000);
   } finally {
@@ -1751,7 +2077,7 @@ function openMullvadSheet() {
     title: 'Set up Mullvad VPN',
     body: [
       el('div', { class: 'sheet-form' },
-        el('p', { class: 'sheet-text' }, 'Mullvad is a pay-as-you-go privacy VPN. Mochi creates the key on the router — you only need your account number.'),
+        el('p', { class: 'sheet-text' }, 'Mullvad is a pay-as-you-go privacy VPN. Travel Cat creates the key on the router — you only need your account number.'),
         el('label', { class: 'field-label', for: 'mv-account' }, 'Mullvad account number'),
         account,
         el('p', { class: 'field-hint' }, '16 digits — spaces and dashes are fine.'),
@@ -1794,7 +2120,7 @@ function openMullvadSheet() {
       spinner.hide();
       btn.disabled = false;
       setText(btn, 'Set up Mullvad');
-      setText(err, e && (e.offline || e.code === 'offline') ? 'Can’t reach Mochi right now — try again.' : 'Couldn’t start Mullvad setup — try again.');
+      setText(err, e && (e.offline || e.code === 'offline') ? 'Can’t reach Travel Cat right now — try again.' : 'Couldn’t start Mullvad setup — try again.');
       setHidden(err, false);
       return;
     }
@@ -1822,7 +2148,7 @@ function openMullvadSheet() {
       spinner.hide();
       btn.disabled = false;
       setText(btn, 'Set up Mullvad');
-      setText(err, failure ? vpnErrorText(failure) : 'Mullvad didn’t answer in time. Check Mochi’s internet connection and try again.');
+      setText(err, failure ? vpnErrorText(failure) : 'Mullvad didn’t answer in time. Check Travel Cat’s internet connection and try again.');
       setHidden(err, false);
       return;
     }
@@ -1834,7 +2160,7 @@ function openMullvadSheet() {
       btn.disabled = false;
       setText(btn, 'Set up Mullvad');
       setText(err, e && (e.offline || e.code === 'offline')
-        ? 'Mullvad is set up, but Mochi is offline right now. Connect from the VPN screen when you’re back.'
+        ? 'Mullvad is set up, but Travel Cat is offline right now. Connect from the VPN screen when you’re back.'
         : 'Mullvad is set up, but couldn’t connect. Try Connect on the VPN screen.');
       setHidden(err, false);
       return;
@@ -1895,7 +2221,7 @@ function openHomeVpnSheet() {
         el('label', { class: 'field-label', for: 'hv-config' }, 'WireGuard config'),
         fileLabel, fileInput, fileName,
         ta,
-        el('p', { class: 'field-hint' }, 'Paste the whole file, including [Interface] and [Peer]. Keys stay on Mochi and are never logged.'),
+        el('p', { class: 'field-hint' }, 'Paste the whole file, including [Interface] and [Peer]. Keys stay on Travel Cat and are never logged.'),
         err, spinner.row),
     ],
     actions: [
@@ -1940,7 +2266,7 @@ function openHomeVpnSheet() {
       spinner.hide();
       btn.disabled = false;
       setText(btn, 'Save & connect');
-      setText(err, e && (e.offline || e.code === 'offline') ? 'Can’t reach Mochi right now — try again.' : 'Couldn’t send that VPN file — try again.');
+      setText(err, e && (e.offline || e.code === 'offline') ? 'Can’t reach Travel Cat right now — try again.' : 'Couldn’t send that VPN file — try again.');
       setHidden(err, false);
       return;
     }
@@ -1949,7 +2275,7 @@ function openHomeVpnSheet() {
       spinner.hide();
       btn.disabled = false;
       setText(btn, 'Save & connect');
-      setText(err, 'Mochi didn’t confirm adding that VPN — try again.');
+      setText(err, 'Travel Cat didn’t confirm adding that VPN — try again.');
       setHidden(err, false);
       return;
     }
@@ -1966,7 +2292,7 @@ function openHomeVpnSheet() {
       if (action.id !== rid) continue;
       if (action.status === 'done') {
         profile = (v.profiles || []).find((p) => p.id === action.profile_id) || null;
-        if (!profile) failure = 'Mochi saved the VPN but couldn’t find it — try again.';
+        if (!profile) failure = 'Travel Cat saved the VPN but couldn’t find it — try again.';
         break;
       }
       if (action.status === 'error') {
@@ -1980,7 +2306,7 @@ function openHomeVpnSheet() {
       spinner.hide();
       btn.disabled = false;
       setText(btn, 'Save & connect');
-      setText(err, failure ? vpnErrorText(failure) : 'Mochi didn’t finish adding that VPN. Check the file and try again.');
+      setText(err, failure ? vpnErrorText(failure) : 'Travel Cat didn’t finish adding that VPN. Check the file and try again.');
       setHidden(err, false);
       return;
     }
@@ -1992,7 +2318,7 @@ function openHomeVpnSheet() {
       btn.disabled = false;
       setText(btn, 'Save & connect');
       setText(err, e && (e.offline || e.code === 'offline')
-        ? 'Home VPN is saved, but Mochi is offline right now. Connect from the VPN screen when you’re back.'
+        ? 'Home VPN is saved, but Travel Cat is offline right now. Connect from the VPN screen when you’re back.'
         : 'Home VPN is saved, but couldn’t connect. Try Connect on the VPN screen.');
       setHidden(err, false);
       return;
@@ -2010,14 +2336,14 @@ let deferredPrompt = null;
 function installHow(compact) {
   const wrap = el('div', { class: 'install-how' });
   if (isStandalone()) {
-    wrap.append(el('p', { class: 'install-note' }, 'Mochi is already on your home screen.'));
+    wrap.append(el('p', { class: 'install-note' }, 'Travel Cat is already on your home screen.'));
     return wrap;
   }
   if (isIOS()) {
     wrap.append(el('ol', { class: 'steps' },
       el('li', null, 'Tap the ', el('b', null, 'Share'), ' button ', icon('ic-share', 'icon inline-icon'), ' in your browser toolbar.'),
       el('li', null, 'Scroll down and tap ', el('b', null, 'Add to Home Screen'), '.'),
-      el('li', null, 'Tap ', el('b', null, 'Add'), ' — Mochi’s face appears on your home screen.')));
+      el('li', null, 'Tap ', el('b', null, 'Add'), ' — Travel Cat’s face appears on your home screen.')));
     if (!compact) wrap.append(el('p', { class: 'install-note' }, 'Works right now over your own Wi-Fi — no app store needed.'));
     return wrap;
   }
@@ -2025,7 +2351,7 @@ function installHow(compact) {
     wrap.append(el('ol', { class: 'steps' },
       el('li', null, 'Open your browser menu ', el('b', null, '⋮'), '.'),
       el('li', null, 'Tap ', el('b', null, 'Add to Home screen'), '.'),
-      el('li', null, 'Confirm ', el('b', null, 'Add'), ' — Mochi’s face appears on your home screen.')));
+      el('li', null, 'Confirm ', el('b', null, 'Add'), ' — Travel Cat’s face appears on your home screen.')));
     if (!compact) {
       wrap.append(el('p', { class: 'install-note' }, window.isSecureContext
         ? 'For one-tap install from the browser, open this page on a secure (https) address.'
@@ -2035,7 +2361,7 @@ function installHow(compact) {
   }
   wrap.append(el('p', { class: 'install-note' }, window.isSecureContext
     ? 'Use the install icon in your browser’s address bar, or the browser menu → Install.'
-    : 'Browsers only offer one-tap app install on secure (https) addresses. Today: browser menu → Cast, save and share → Create shortcut… to pin Mochi on your desktop.'));
+    : 'Browsers only offer one-tap app install on secure (https) addresses. Today: browser menu → Cast, save and share → Create shortcut… to pin Travel Cat on your desktop.'));
   if (!compact) {
     wrap.append(el('p', { class: 'install-note muted' }, 'On iPhone, open this page in Safari and tap Share → Add to Home Screen — that works right now.'));
   }
@@ -2057,8 +2383,8 @@ function renderWtDone() {
   const standalone = isStandalone() || U.installed;
   const fam = S.state.family_name ? `, ${S.state.family_name}` : '';
   setText(copy, standalone
-    ? `You’re all set${fam}. Mochi is ready whenever you are.`
-    : `One last thing${fam} — put Mochi on your home screen so it opens like an app.`);
+    ? `You’re all set${fam}. Travel Cat is ready whenever you are.`
+    : `One last thing${fam} — put Travel Cat on your home screen so it opens like an app.`);
   const how = $('#wt-install-how');
   how.replaceChildren();
   if (!standalone) how.append(installHow(true));
@@ -2072,11 +2398,11 @@ function renderWtDone() {
 function openInstallSheet() {
   openSheet({
     type: 'install',
-    title: isIOS() ? 'Add Mochi to your home screen' : 'Install Travel Cat',
+    title: isIOS() ? 'Add Travel Cat to your home screen' : 'Install Travel Cat',
     body: [
       el('p', { class: 'sheet-text' }, isIOS()
         ? 'Travel Cat lives on your home screen like a real app — full screen, its own icon, no app store.'
-        : 'Put Mochi on your home screen so it opens like an app.'),
+        : 'Put Travel Cat on your home screen so it opens like an app.'),
       installHow(false),
     ],
     actions: [{ label: 'Got it', kind: 'primary', onClick: closeSheet }],
@@ -2116,7 +2442,7 @@ function openWalkthrough(step) {
   w.hidden = false;
   w.scrollTop = 0;
   document.body.classList.add('modal-open');
-  setText($('#wt-name'), S.state.display_name || 'Mochi');
+  setText($('#wt-name'), S.state.display_name || 'Travel Cat');
   const fam = $('#wt-family');
   if (fam) fam.value = S.state.family_name || '';
   showWtStep(step);
@@ -2316,6 +2642,7 @@ function wire() {
   $('#row-add-mullvad').addEventListener('click', openMullvadSheet);
   $('#row-add-home').addEventListener('click', openHomeVpnSheet);
   $('#btn-blocklist-update').addEventListener('click', updateBlocklist);
+  $('#row-wifi-password').addEventListener('click', () => openWifiPasswordSheet());
   $('#row-dns').addEventListener('click', () => go('#dns'));
   $('#row-settings-dns').addEventListener('click', () => go('#dns'));
   $('#row-networks').addEventListener('click', () => go('#networks'));
@@ -2455,6 +2782,8 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 }
 
 loadWtPending();
+loadWifiPwPending();
+loadWifiRejoin();
 wire();
 route();
 render();

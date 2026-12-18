@@ -34,7 +34,7 @@ if [ "$op" = "state" ]; then
   touch "$RUN/ui/active" 2>/dev/null || :
   # One jq reads everything: tc-state's single truth (all settings included), unit identity,
   # and the picker list. Defaults keep the answer complete before tc-state has written a file.
-  defaults='{"state":"OFFLINE","uplink_ssid":null,"portal_url":null,"dns_profile":"adguard","dns_degraded":false,"uptime":0,"cat":null,"joining":null,"tier":"simple","led_night":false,"family_name":null,"walkthrough_done":false,"uplink_trusted":null,"protection":"paused","saved_networks":[],"blocklist":{"active":false,"source":"off","entries":0,"updated":0,"busy":false,"error":null},"vpn":{"connected":false,"busy":false,"error":null,"active":null,"state":"off","failed_id":null,"action":{"id":null,"type":null,"status":"idle","profile_id":null,"error":null},"profiles":[]},"update":{"available":false,"count":0,"running":false}}'
+  defaults='{"state":"OFFLINE","uplink_ssid":null,"portal_url":null,"dns_profile":"adguard","dns_degraded":false,"uptime":0,"cat":null,"joining":null,"tier":"simple","led_night":false,"family_name":null,"walkthrough_done":false,"wifi_password_set":false,"wifi_password_rev":0,"admin":{"unlocked":false,"seconds_left":0},"uplink_trusted":null,"protection":"paused","saved_networks":[],"blocklist":{"active":false,"source":"off","entries":0,"updated":0,"busy":false,"error":null},"vpn":{"connected":false,"busy":false,"error":null,"active":null,"state":"off","failed_id":null,"action":{"id":null,"type":null,"status":"idle","profile_id":null,"error":null},"profiles":[]},"update":{"available":false,"count":0,"running":false}}'
   # Cold boot: /var/run is tmpfs, so state.json does not exist until tc-state's first pass.
   # The durable walkthrough flag is in /etc/config/travelcat; read it without spawning uci.
   if [ ! -s "$STATE" ] && [ -r /etc/config/travelcat ]; then
@@ -81,12 +81,16 @@ fi
 umask 077   # a join carries a PSK: the spool file stays unreadable until tc-state consumes it
 mkdir -p "$SPOOL"
 
-enqueue() {   # $1 = op, the body is on stdin. Written under a hidden name and renamed whole, so
-  local name  # the engine only ever sees complete files. RID is the request id (also returned
+enqueue_body() {   # $1 = op, $2 = JSON body already read. Written under a hidden name and renamed whole, so
+  local name     # the engine only ever sees complete files. RID is the request id (also returned
   name="$(date +%s)-$$-$1"   # for vpn.import so the UI can correlate state.vpn.action.id).
   RID="${name%-"$1"}"
-  printf '{"op":"%s","id":"%s","body":%s,"ts":%s}\n' "$1" "$RID" "$(cat)" "$(date +%s)" > "$SPOOL/.$name.tmp" &&
+  printf '{"op":"%s","id":"%s","body":%s,"ts":%s}\n' "$1" "$RID" "$2" "$(date +%s)" > "$SPOOL/.$name.tmp" &&
     mv -f "$SPOOL/.$name.tmp" "$SPOOL/$name.json"
+}
+
+enqueue() {   # $1 = op, the body is on stdin
+  enqueue_body "$1" "$(cat)"
 }
 
 admin_granted() {   # the token's age is its mtime (BusyBox here has no stat)
@@ -100,9 +104,31 @@ case "$op" in
   update.install)
     if admin_granted; then enqueue "$op" && emit '{"ok":true,"queued":true}'
     else emit '{"error":"admin","hint":"flip the side switch (60s)"}'; fi ;;
+  ota.install)
+    if admin_granted; then enqueue "$op" && emit '{"ok":true,"queued":true}'
+    else emit '{"error":"admin","hint":"flip the side switch (60s)"}'; fi ;;
+  tier.set)
+    raw=$(cat)
+    tier=$(printf '%s' "$raw" | jq -r '.tier // empty' 2>/dev/null || true)
+    if [ "$tier" = advanced ] && ! admin_granted; then
+      emit '{"error":"admin","hint":"flip the side switch (60s)"}'
+    else
+      enqueue_body "$op" "$raw" && emit '{"ok":true,"queued":true}'
+    fi ;;
+  wifi.password.set)
+    raw=$(cat)
+    pw=$(printf '%s' "$raw" | jq -r '.password // empty' 2>/dev/null || true)
+    n=$(printf '%s' "$pw" | wc -c | tr -d ' ')
+    if [ "$n" -lt 8 ] || [ "$n" -gt 63 ] || printf '%s' "$pw" | grep -q '[[:cntrl:]]'; then
+      emit '{"error":"password","hint":"Wi-Fi passwords must be 8–63 printable characters."}'
+    else
+      enqueue_body "$op" "$raw" && emit '{"ok":true,"queued":true}'
+    fi ;;
+  wifi.password.clear)
+    enqueue "$op" && emit '{"ok":true,"queued":true}' ;;
   vpn.import)
     enqueue "$op" && emit "{\"ok\":true,\"queued\":true,\"request_id\":\"$RID\"}" ;;
-  dns.set|network.join|network.forget|network.trust.set|network.scan|portal.check|update.check|walkthrough.done|rename|tier.set|led.set|reboot|ota.check|ota.install|ota.auto|blocklist.update|vpn.mullvad.setup|vpn.connect|vpn.disconnect|vpn.forget)
+  dns.set|network.join|network.forget|network.trust.set|network.scan|portal.check|update.check|walkthrough.done|rename|led.set|reboot|ota.check|ota.auto|blocklist.update|vpn.mullvad.setup|vpn.connect|vpn.disconnect|vpn.forget)
     enqueue "$op" && emit '{"ok":true,"queued":true}' ;;
   *)
     emit '{"error":"unknown op"}' ;;

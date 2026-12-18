@@ -1,0 +1,19 @@
+#!/bin/sh
+# mode slider (GPIO38, EV_SW BTN_0) — the physical admin grant (DESIGN §4).
+# procd's button hotplug rule runs this with ACTION=pressed|released and TYPE=switch.
+# A fresh token lasts 60 s (its mtime is the grant); sliding back cancels it early.
+RUN=/var/run/travelcat
+TOKEN=$RUN/admin.token
+case "$ACTION" in
+pressed)
+	mkdir -p "$RUN"
+	: > "$TOKEN"
+	chmod 0644 "$TOKEN" 2>/dev/null || :
+	logger -t travelcat-admin "side switch on: admin grant for 60 s" 2>/dev/null || :
+	;;
+released)
+	rm -f "$TOKEN"
+	logger -t travelcat-admin "side switch off: admin grant cancelled" 2>/dev/null || :
+	;;
+esac
+exit 0

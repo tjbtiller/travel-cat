@@ -272,11 +272,13 @@ stamp, and no image carries a password any more.
 | Op | Body | Does |
 |---|---|---|
 | `POST ?op=ota.check` | — | queue a channel check (never installs); poll `state` — `busy` clears, `last_check` moves |
-| `POST ?op=ota.install` | — | install what the channel offers now, through the same five gates; the cat reboots within about a minute — show "Updating…", then the reconnect banner |
+| `POST ?op=ota.install` | — | install what the channel offers now, through the same five gates; needs the physical side-switch admin grant (`ERROR admin` otherwise); the cat reboots within about a minute — show "Updating…", then the reconnect banner |
 | `POST ?op=ota.auto` | `{"auto": false}` | the switch; persists in uci |
 
-No admin grant: a manual install is the same verified, keep-config step the cat does by itself.
-(The `ota` object is `null` until `tc-ota` has written a status — early in boot.)
+A manual install from the PWA requires the physical side-switch admin grant (a fresh
+`/var/run/travelcat/admin.token` from `/etc/rc.button/mode`, 60 s). The cat's own nightly
+automatic update never needs a grant — it is the same verified, keep-config step it takes by
+itself. (The `ota` object is `null` until `tc-ota` has written a status — early in boot.)
 
 **Settings row (Simple tier):** status line from `available`/`outcome`/`last_check` — "Up to
 date · checked yesterday 03:14", "Update available", "Updated to 1.0.1", or the `problem`

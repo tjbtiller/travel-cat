@@ -25,7 +25,7 @@
 #        tc-ota cron       (re)install the nightly crontab line
 #        tc-ota status     the status JSON, as tc-api serves it
 #        tc-ota health     what postboot checks, for the bench
-#        tc-ota unblock <build_id>   owner: offer a rolled-back build to this cat again
+#        tc-ota unblock <build_id>   operator: offer a rolled-back build to this cat again
 #
 # State: /var/run/travelcat/ota.json (tmpfs; merged into state.json for the PWA) and
 # /etc/travelcat/ota-state.json (flash; the only file of ours an upgrade keeps). Written whole
@@ -168,14 +168,14 @@ problem_for() {   # one calm sentence per outcome; the PWA shows it as it is
 	case $1 in
 	unsigned|insecure) echo "The update channel did not pass its security check. Nothing was changed." ;;
 	malformed|board) echo "The update channel answered with something this cat cannot use. Nothing was changed." ;;
-	too-old) echo "This cat is too far behind to update itself. Tyler will update it by cable." ;;
+	too-old) echo "This cat is too far behind to update itself. An admin will update it by cable." ;;
 	blocked) echo "That update was withdrawn. This cat stays on the previous version until a newer one arrives." ;;
 	image) echo "The update file did not match what was signed. Nothing was changed." ;;
 	validator) echo "This cat cannot take that update. Nothing was changed." ;;
 	space) echo "Not enough free memory to update right now. Nothing was changed." ;;
 	unsupported) echo "This cat has no identity, so it cannot update itself." ;;
 	nostart) echo "The update could not start. Nothing was changed." ;;
-	unfinished) echo "The update did not finish. This cat needs Tyler." ;;
+	unfinished) echo "The update did not finish. This cat needs an admin." ;;
 	rolledback) echo "The new version did not settle, so this cat went back to the previous one." ;;
 	*) echo "" ;;
 	esac

@@ -1,17 +1,23 @@
 #!/bin/sh
 # 20-travelcat-identity — finishes the AP sections that 10-wifi-detect has just
 # generated from board.json: OPEN network (encryption=none, no key) with
-# management-frame protection off (DESIGN §1; owner ruling 2026-12-18). Runs
+# management-frame protection off (DESIGN §1; design default). Runs
 # right after them, inside the same ieee80211 hotplug event, so nothing brings a
-# radio up in between. No-op once the options are in place; nothing to do on a
-# unit without identity (generic image).
+# radio up in between. A password the user later sets from the PWA (WPA2-PSK,
+# 8–63 chars) is left alone so it survives reloads, reboots and OTA keep-config.
+# No-op once the options are in place; nothing to do on a unit without identity.
 [ "${ACTION}" = "add" ] || exit 0
 [ -s /etc/travelcat/unit.conf ] || exit 0
 
 changed=0
 for ifc in $(uci show wireless 2>/dev/null | sed -n "s/^wireless\.\([^.=]*\)=wifi-iface.*/\1/p"); do
 	[ "$(uci -q get "wireless.${ifc}.mode")" = ap ] || continue
-	if [ "$(uci -q get "wireless.${ifc}.encryption")" != none ]; then
+	enc=$(uci -q get "wireless.${ifc}.encryption")
+	if [ "$enc" = psk2 ] && [ -n "$(uci -q get "wireless.${ifc}.key")" ]; then
+		[ "$(uci -q get "wireless.${ifc}.ieee80211w")" = 0 ] || { uci set "wireless.${ifc}.ieee80211w=0"; changed=1; }
+		continue
+	fi
+	if [ "$enc" != none ]; then
 		uci set "wireless.${ifc}.encryption=none"
 		changed=1
 	fi

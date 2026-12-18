@@ -5,8 +5,9 @@ Substitute `B` for `A` on the second unit. **Nothing here prints a password into
 How the images were built and proven: `docs/IMAGE-MANIFEST.md`.
 
 > **APs are OPEN.** Both product images are built with `encryption=none`, no Wi-Fi key,
-> `ieee80211w=0`; no PSK is generated or baked. Users can set their own Wi-Fi password later
-> (PWA path is still a gap — LuCI only; see DESIGN §1/§5). The card's WIFI QR is
+> `ieee80211w=0`; no PSK is generated or baked. Users can set/change/clear their own WPA2
+> password in Settings → Wi-Fi password (both radios, 8–63 chars; link-drop pending +
+> rejoin hint; DESIGN §1/§5). The card's WIFI QR is
 > `WIFI:T:nopass;S:<ssid>;;`.
 > **Bench caveat:** before an uplink is configured an iPhone joining the open SSID will
 > probe captive.apple.com, which dnsmasq cannot resolve (no upstream) and which this
@@ -163,8 +164,9 @@ Print A6, then run the `docs/setup-card.md` quality gates (scan from paper, two 
 - **Needs the generic image** (re-identity without rebuilding, testing): flash it with its identity in one go —
   `scp` both files, then `sysupgrade -n -v -f /tmp/travelcat-identity-A.tar.gz /tmp/travelcat-25.12.6-unit-generic-sysupgrade.bin`.
   Armed on first boot, **not reset-proof**: a factory reset returns it to generic OpenWrt (no wifi, 192.168.1.1, empty password).
-- **User wants the Wi-Fi password set** → no PWA control yet (DESIGN §5 gap); today via LuCI
-  Wireless (`encryption=psk2` + key on both `default_radio*`).
+- **User wants the Wi-Fi password set** → Settings → Wi-Fi password: enter 8–63 chars, confirm,
+  reconnect to the SSID with the new password and reopen `travel.cat`; Remove password returns to
+  open Wi-Fi. LuCI Wireless still works for troubleshooting.
 - **Bricked** → OEM u-boot TFTP recovery restores stock (RESEARCH §4; needs Cudy's stock firmware — download it to
   `images/upstream/cudy/` before the bench). No case opening.
 - **After an OTA update** (`docs/OTA.md`): the cat is back on its previous version by itself and says so → it rolled

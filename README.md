@@ -35,6 +35,10 @@ mascot, and microcopy; everything else stays quiet.
 - **Network trust profiles** — every saved uplink is marked trusted or untrusted: strict
   filtering on untrusted networks, lenient on trusted home networks, paused while offline or
   during portal sign-in.
+- **Wi-Fi password control** — users can set, change, or remove the router's own Wi-Fi
+  password (WPA2-PSK on both bands) from Settings, with reconnect guidance after the link drops.
+- **Physical admin gate** — the side mode switch grants a 60-second admin token for updates
+  and Advanced tier; the PWA surfaces the countdown and expiry plainly.
 - **WireGuard VPN** — import a standard `.conf` (Home VPN) or set up Mullvad with only a
   16-digit account number; keys stay on the router and a kill switch prevents leaks when the
   tunnel drops.
@@ -151,15 +155,15 @@ tarballs are also built as a fallback path.
   sysupgrade artifacts per build (one per identity plus generic fallback), ~7.8 MB each; checksums
   and package list are recorded in [`docs/IMAGE-MANIFEST.md`](docs/IMAGE-MANIFEST.md).
 - **Headless proofs green:** `simulate-firstboot.sh all` 209 pass / 0 fail,
-  `simulate-tcstate.sh` 347 checks across 17 scenarios / 0 fail, `simulate-ota.sh` 123 pass /
-  0 fail, `simulate-web.mjs` 82 checks / 0 fail.
+  `simulate-tcstate.sh` 387 checks across 19 scenarios / 0 fail, `simulate-ota.sh` 125 pass /
+  0 fail, `simulate-web.mjs` 113 checks / 0 fail.
 - **Bench-verified on TR1200 v1 hardware:** flashing and first-boot flow, factory-reset
   identity re-arm, first-boot `travel.cat` DNS behaviour (fixed by restarting dnsmasq), open-AP
   behaviour, firewall/flow-offload configuration, and blocklist memory usage measurements.
 - **Bench-only / remaining:** live GitHub OTA channel end-to-end install and rollback run,
-  real radio/uplink soak tests, iPhone captive-portal behaviour on real hotel portals, and the
-  physical admin-slider token handler. These are tracked in the docs and simulators rather than
-  assumed.
+  real radio/uplink soak tests, iPhone captive-portal and Wi-Fi-password reconnect behaviour on
+  real hardware, and the physical admin-slider hardware check. These are tracked in the docs
+  and simulators rather than assumed.
 
 ## License
 

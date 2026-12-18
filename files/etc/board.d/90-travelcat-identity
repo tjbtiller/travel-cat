@@ -24,10 +24,10 @@ ucidef_set_interface lan ipaddr '192.168.77.1'
 # Stock 25.12 brings each radio up DISABLED and open unless board.json carries
 # wlan.defaults; they are written the moment the radio sections are born, which
 # is the only race-free point to put the SSID on them.
-# APs ship OPEN by owner ruling (2026-12-18): encryption=none, no key. Giftees
-# set their own Wi-Fi password after Christmas (docs/DESIGN.md §1).
+# APs ship OPEN by default: encryption=none, no key. Users
+# can set their own Wi-Fi password in Settings (docs/DESIGN.md §1).
 # country is mandatory: without it the defaults apply to 2.4 GHz only.
-ucidef_set_country 'US'   # TODO(bench): confirm country code with owner
+ucidef_set_country 'US'   # TODO(bench): confirm country code
 ucidef_set_wireless all "$TC_SSID" none
 
 board_config_flush

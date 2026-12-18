@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# make-cards.sh — emit per-unit gift-card SVG (A6) with WIFI + PWA QR codes.
-# The APs are OPEN (owner ruling 2026-12-18): the WIFI QR is the no-password
+# make-cards.sh — emit per-unit setup-card SVG (A6) with WIFI + PWA QR codes.
+# The APs are OPEN by default: the WIFI QR is the no-password
 # ZXing/iOS form (WIFI:T:nopass;S:<ssid>;;) and the card carries no password.
-# Needs: qrencode, rsvg-convert, jq; layout contract in docs/gift-card.md.
+# Needs: qrencode, rsvg-convert, jq; layout contract in docs/setup-card.md.
 #
 # Usage: tools/make-cards.sh [unit-A|unit-B|all]
 set -euo pipefail
@@ -20,7 +20,7 @@ card() {
   mkdir -p "$OUT/$id"
   qrencode -t svg -m 2 -o "$OUT/$id/wifi.svg" "$wifi_qr"
   qrencode -t svg -m 2 -o "$OUT/$id/url.svg"  "http://travel.cat"
-  # Full layout assembled here (front + back plates); refined on Dec 21 print pass.
+  # Full layout assembled here (front + back plates); refined on the print pass.
   cat > "$svg" <<EOF
 <svg xmlns="http://www.w3.org/2000/svg" width="105mm" height="148mm" viewBox="0 0 105 148">
   <rect width="105" height="148" fill="#FAF6EF"/>

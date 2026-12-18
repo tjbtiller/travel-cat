@@ -147,7 +147,7 @@ reboot() {   # a reboot: tmpfs is gone, the flash (root) is not. $1 = the build 
 }
 logged() { grep -q -F -- "$1" "$B/mock/log"; }
 ap_up() {   # netifd's answer: one radio, its AP interface up
-  echo '{"radio0":{"up":true,"pending":false,"interfaces":[{"section":"default_radio0","ifname":"phy0-ap0","up":true,"config":{"mode":"ap","ssid":"Mochi express"}}]}}' > "$B/mock/ubus/wireless.json"
+  echo '{"radio0":{"up":true,"pending":false,"interfaces":[{"section":"default_radio0","ifname":"phy0-ap0","up":true,"config":{"mode":"ap","ssid":"Unit A express"}}]}}' > "$B/mock/ubus/wireless.json"
 }
 ap_down() { echo '{"radio0":{"up":false,"interfaces":[]}}' > "$B/mock/ubus/wireless.json"; }
 guestscript() {   # guestscript <tag> <script-text|@file>: what procd hands a booting box, then the script
@@ -239,7 +239,7 @@ scenario_check() {   # asking the channel: signature, board, order, reachability
   jq '.min_build = 999999999999' "$rel/manifest.json" > "$B/channel/stable/latest.json"
   ota_usign -S -s "$TC_OTA_KEY" -m "$B/channel/stable/latest.json" -x "$B/channel/stable/latest.json.sig" >/dev/null
   ota check
-  ck "too far behind for this update: says so, offers nothing" "$(status '.outcome, .problem' | tr '\n' ' ')" "failed This cat is too far behind to update itself. Tyler will update it by cable."
+  ck "too far behind for this update: says so, offers nothing" "$(status '.outcome, .problem' | tr '\n' ' ')" "failed This cat is too far behind to update itself. An admin will update it by cable."
 
   fresh; device_url "http://127.0.0.1:$(( $(port) + 1 ))"; point "$rel" stable
   ota check
@@ -410,8 +410,8 @@ scenario_postboot() {   # the box came back with an update in flight: judge, con
 
   inflight "$new" "$new" $(( mine - 999 )); echo down > "$B/mock/app"; : > "$B/mock/log"   # unhealthy, and from a build the channel never had
   ota postboot
-  ck "no way back: stops, and says the cat needs Tyler" "$(fstate '.pending, .outcome' | tr '\n' ' ')$(sysupgrade_calls)" "null failed"
-  ck "…in one calm sentence" "$(status .problem)" "The update did not finish. This cat needs Tyler."
+  ck "no way back: stops, and says the cat needs an admin" "$(fstate '.pending, .outcome' | tr '\n' ' ')$(sysupgrade_calls)" "null failed"
+  ck "…in one calm sentence" "$(status .problem)" "The update did not finish. This cat needs an admin."
   ck "…the bad build is still withdrawn" "$(fstate '.blocked | join(",")')" "$new"
 
   inflight "$new" "$new" "$mine" 2   # third boot on an image that has not settled
@@ -424,7 +424,7 @@ scenario_postboot() {   # the box came back with an update in flight: judge, con
   ck "still the old image once: might be a power cut before the write — wait" "$(fstate '.pending.boots')" 1
   reboot "$mine"; ota postboot
   ck "still the old image twice: it never started — give up, say so" "$(fstate '.pending, .outcome' | tr '\n' ' ')" "null failed"
-  ck "…in one calm sentence" "$(status .problem)" "The update did not finish. This cat needs Tyler."
+  ck "…in one calm sentence" "$(status .problem)" "The update did not finish. This cat needs an admin."
   ck "…and nothing was flashed" "$(sysupgrade_calls)" ""
 
   inflight $(( new + 50 )) "$new" "$mine"
@@ -459,7 +459,7 @@ KEPT='etc/config/travelcat etc/config/travelmate etc/config/wireless etc/shadow 
 scenario_keep() {   # the image's own `sysupgrade -b` on a configured cat, unpacked on a new ROM, booted
   local mine; mine=$(my_build)
   cat > "$B/configure.sh" <<'EOF'
-# the giftee's cat after a month: settings, a joined network, a root password, a switched-off service
+# the user's cat after a month: settings, a joined network, a root password, a switched-off service
 uci set travelcat.config.dns_profile=quad9
 uci set travelcat.config.tier=basic
 uci set travelcat.config.family_name='The Smiths'
@@ -521,8 +521,8 @@ EOF
   newrom $(( mine + 100 )) NEW-ROM-KEY
   tar -xzf "$B/mock/sysupgrade.tgz" -C "$B/rom"   # what preinit does with sysupgrade.tgz after the flash
   run_script "$B/rom" "$B/reboot.sh" --ro-bind "$WORK/radios.json" /inputs-radios.json
-  ck "identity" "$(ev host)/$(ev ssid)/$(ev enc)" "mochi/Mochi express/Mochi express/none"
-  ck "the giftee's settings" "$(ev profile)" "quad9 basic The Smiths 1 0 1"
+  ck "identity" "$(ev host)/$(ev ssid)/$(ev enc)" "unit-a/Unit A express/Unit A express/none"
+  ck "the user's settings" "$(ev profile)" "quad9 basic The Smiths 1 0 1"
   ck "the joined network, key included" "$(ev sta)/$(ev uplink)" "Hilton Honors/hotel-psk-123/Hilton Honors/1"
   ck "the root password" "$(ev shadow)" 1
   ck "travel.cat exactly once, although the uci-defaults ran again" "$(ev travelcat_dns)" 1
@@ -567,6 +567,10 @@ scenario_api() {   # the PWA's path: tc-api → the action spool → tc-state �
   guest "REQUEST_METHOD=GET QUERY_STRING=op=state /www/cgi-bin/tc-api 2>/dev/null | tail -n 1"
   ck "GET op=state carries the ota object" "$(jq -c '{a: .ota.available.build_id, s: .ota.supported, b: .ota.busy, st: .state}' <<<"$OUT")" "{\"a\":$new,\"s\":true,\"b\":null,\"st\":\"ONLINE\"}"
   cgi_post ota.install '{}'
+  ck "POST ota.install without the side switch is refused at the CGI" "$OUT" '{"error":"admin","hint":"flip the side switch (60s)"}'
+  guest "ACTION=pressed BUTTON=mode TYPE=switch /etc/rc.button/mode; echo ok"
+  cgi_post ota.install '{}'
+  ck "POST ota.install with the slider grant is queued" "$OUT" '{"ok":true,"queued":true}'
   drain 'i=0; while [ $i -lt 300 ] && ! grep -q "^sysupgrade -v" /tc-sim/mock/log 2>/dev/null; do sleep 0.2; i=$((i + 1)); done'
   ck "POST ota.install → engine → tc-ota → sysupgrade, settings kept" "$(sysupgrade_calls)$(flags)" "-T /tmp/travelcat-ota/image.bin;-v /tmp/travelcat-ota/image.bin;"
   cgi_post ota.nonsense '{}'

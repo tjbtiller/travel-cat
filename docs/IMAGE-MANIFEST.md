@@ -198,16 +198,17 @@ Also proven by the same run:
   on unit A). Walkthrough persistence stays durable in uci (`walkthrough_done=1`) while the PWA keeps
   a `tc-wt-pending` localStorage marker and retries until the state confirms; the first-boot simulator's
   reboot case now runs one engine pass before reading `tc-api` because the API serves cached
-  `state.json` only. `node tools/simulate-web.mjs`: **82/82** (onboarding bounce/lag, join retry,
+  `state.json` only. `node tools/simulate-web.mjs`: **113/113** (onboarding bounce/lag, join retry,
   1.5 s foreground poll, Online ~2.5 s, Protection/blocklist trust, VPN import/failed_id/mullvad
-  sheets, a11y/overflow/320x300). 
+  sheets, Wi-Fi password set/clear/link-drop pending, admin grant/Advanced/update gating,
+  a11y/overflow/320x300).
 - **Feature integration (final 2026-12-18 build, tree `4cb5656`):** net-protect (`tc-blocklist`,
   `/usr/lib/travelcat/vpn.sh`, `61-travelcat-net` hardening, Hagezi fallback 81,533 B, saved-network
   trust, Mullvad/WireGuard profiles + kill switch), net-contract status fields (`blocklist
   updated/busy/error`, VPN `failed_id`/404 error, `vpn.import` request_id/action), Protection/VPN/
   trust UI, and autonomous signed OTA (`/usr/bin/tc-ota`, `/etc/init.d/tc-ota` at `S11tc-ota`, NTP
   hotplug, crontab line, `keys/ota.pubkey` fingerprint `80c43204c820806d`, schema-1 migrator,
-  `ota_url` = `tjbtiller/travel-cat` releases). `simulate-ota.sh` **123 pass, 0 fail** on a local
+  `ota_url` = `tjbtiller/travel-cat` releases). `simulate-ota.sh` **125 pass, 0 fail** on a local
   mock channel; the live GitHub channel must be public for devices (docs/OTA.md §6–8).
 
 ## 6. Findings that changed the design
@@ -266,26 +267,29 @@ white status LED, the five DNS profiles with the portal dance and the degraded f
 hardening with the Hagezi DNS blocklist/saved-network trust, the WireGuard/Mullvad VPN state machine
 and kill switch, and the action spool behind every PWA button — dns.set, network.join / forget / scan,
 network.trust.set, blocklist.update, vpn.import / mullvad.setup / connect / disconnect / forget,
-portal.check, update.check / update.install, ota.check / ota.install / ota.auto, reboot, the walkthrough
-flag, rename, tier, night mode. On first boot it retires the stock `https-dns-proxy` instances and
+portal.check, update.check / update.install, ota.check / ota.install / ota.auto, wifi.password.set /
+wifi.password.clear, reboot, the walkthrough flag, rename, tier, night mode. `/etc/rc.button/mode`
+turns the physical side slider into the 60 s `admin.token` grant (`state.admin`); `update.install`,
+manual `ota.install` and Advanced tier require it. On first boot it retires the stock `https-dns-proxy` instances and
 disables that service; `travelmate` is still set up by the first `network.join`. Proven headless by
-`tools/simulate-tcstate.sh` (**347 checks, 17 scenarios, 0 fail**) on this very image; §7 lists what
+`tools/simulate-tcstate.sh` (**387 checks, 19 scenarios, 0 fail**) on this very image; §7 lists what
 only the bench can show. The merged **UX pass / net-contract PWA** ships in this image: `Install app`
 row + iOS A2HS over plain http, manifest `start_url`/`scope` `/travelcat/` with maskable icons +
 screenshots, bottom-sheet password prompt with validation, Protection/VPN/trust screens with blocklist
 updated/busy/error, VPN `failed_id`/404 error text and import request-id correlation, honest HTTPS
-fallback for native Chrome install (§7/DESIGN §7). `node tools/simulate-web.mjs`: **82/82** (onboarding
-reliability, Protection/VPN sheets, trust, a11y/overflow/320x300 fits, CSP/no-JS-errors). The OTA
+fallback for native Chrome install (§7/DESIGN §7). `node tools/simulate-web.mjs`: **113/113** (onboarding
+reliability, Protection/VPN sheets, trust, Wi-Fi password set/clear/link-drop pending, admin
+slider grant/Advanced/update gating, a11y/overflow/320x300 fits, CSP/no-JS-errors). The OTA
 updater `/usr/bin/tc-ota` + `/etc/init.d/tc-ota` (`S11tc-ota`), `tc-blocklist`, `vpn.sh`, and the
-`61-travelcat-net` hardening uci-defaults all ship; `tools/simulate-ota.sh`: **123 pass, 0 fail**
+`61-travelcat-net` hardening uci-defaults all ship; `tools/simulate-ota.sh`: **125 pass, 0 fail**
 (local mock channel; signed manifests, keep-config sysupgrade, healthy/rollback paths, API ops).
 
-Still not in it: the slider admin token (so `update.install`/`ota.install` and anything else
-admin-gated — including the Advanced tier unlock — may be refused until that handler exists), the
-speed chip, a PWA reset from the UI (the `reset.armed` scaffold was removed; hardware reset still
-re-arms), no PWA control to set the AP's own Wi-Fi password (open AP by default; LuCI only today
-— DESIGN §1/§5 gap), the franchise seed list and home-mode, and a wired uplink (the stock `wan`
-interface works, but the PWA reports OFFLINE because the engine only watches travelmate's interface).
+Still not in it: the speed chip, a PWA reset from the UI (the `reset.armed` scaffold was removed;
+hardware reset still re-arms), the franchise seed list and home-mode, and a wired uplink (the stock
+`wan` interface works, but the PWA reports OFFLINE because the engine only watches travelmate's
+interface). Settings → Wi-Fi password sets/clears the AP's own WPA2 password on both radios
+(link-drop-safe pending + rejoin hint), and `/etc/rc.button/mode` + `state.admin` implement the
+physical side-switch grant that gates `update.install`, manual `ota.install`, and Advanced tier.
 Bench-only for OTA: the live GitHub channel (`tjbtiller/travel-cat` must be public) and a real signed
 release/rollback run (`docs/OTA.md` §7–8; `FLASH-CHEAT.md`).
 
@@ -295,7 +299,7 @@ release/rollback run (`docs/OTA.md` §7–8; `FLASH-CHEAT.md`).
 tools/gen-identity.sh            # once; SSIDs/hostnames only (no PSK; gitignored)
 tools/build-image.sh all         # ImageBuilder (downloaded + sha256-checked on first run), three images
 tools/simulate-firstboot.sh all  # the proof in §5: 209 pass
-tools/simulate-tcstate.sh        # the engine, on the image's own userland: 347 checks
-tools/simulate-ota.sh            # updater on the image's own userland against a mock channel: 123 pass
-node tools/simulate-web.mjs      # PWA onboarding/protection/VPN (headless Chrome + CDP): 82 checks
+tools/simulate-tcstate.sh        # the engine, on the image's own userland: 387 checks
+tools/simulate-ota.sh            # updater on the image's own userland against a mock channel: 125 pass
+node tools/simulate-web.mjs      # PWA onboarding/protection/VPN/admin/AP password (headless Chrome + CDP): 113 checks
 ```
