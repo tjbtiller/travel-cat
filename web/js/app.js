@@ -145,6 +145,10 @@ function icon(id, cls) {
 
 const isIOS = () => /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 const isAndroid = () => /Android/i.test(navigator.userAgent);
+const isTouch = () => {
+  if (isIOS()) return true;
+  try { return window.matchMedia('(pointer: coarse)').matches; } catch (err) { return false; }
+};
 const isStandalone = () => {
   try {
     if (window.matchMedia('(display-mode: standalone)').matches) return true;
@@ -152,6 +156,80 @@ const isStandalone = () => {
   } catch (err) { /* older browsers */ }
   return navigator.standalone === true;
 };
+
+/* ---------- visual viewport (iOS keyboard + Safari bars) ----------
+ * Fixed overlays otherwise follow the *layout* viewport (100vh / inset:0), which stays
+ * full-height when the keyboard opens or Safari's bars show, leaving the top of a
+ * centered dialog off-screen with no way to scroll to it. Keep overlays pinned to the
+ * real visible rectangle and pull the focused field into view when it resizes. */
+let vpRule = null;
+function viewportRule() {   // a live CSSOM rule in app.css: no inline style attrs, CSP-clean
+  if (vpRule) return vpRule;
+  try {
+    const sheets = Array.from(document.styleSheets);
+    const sheet = sheets.find((s) => {
+      try { return Array.from(s.cssRules).some((r) => r.selectorText === ':root'); } catch (err) { return false; }
+    }) || sheets.find((s) => (s.href || '').includes('app.css')) || sheets[0];
+    if (!sheet) return null;
+    const idx = sheet.insertRule(':root { --tc-vvh: 100vh; --tc-vvo: 0px; }', sheet.cssRules.length);
+    vpRule = sheet.cssRules[idx];
+  } catch (err) { vpRule = null; }
+  return vpRule;
+}
+function syncViewport() {
+  const vv = window.visualViewport;
+  const h = Math.round(vv && vv.height ? vv.height : window.innerHeight);
+  const o = Math.round(vv ? vv.offsetTop : 0);
+  const rule = viewportRule();
+  if (!rule || !rule.style) return;
+  rule.style.setProperty('--tc-vvh', `${Math.max(120, h)}px`);
+  rule.style.setProperty('--tc-vvo', `${Math.max(0, o)}px`);
+}
+
+function ensureActiveVisible() {
+  if (!(U.wtOpen || U.sheet)) return;
+  const a = document.activeElement;
+  if (!a || a === document.body) return;
+  if (!a.closest('#walkthrough, #sheet')) return;
+  const scroller = a.closest('#sheet') || (a.closest('#walkthrough') ? $('#walkthrough') : null);
+  if (!scroller) return;
+  const sr = scroller.getBoundingClientRect();
+  const ar = a.getBoundingClientRect();
+  const pad = 16;
+  if (ar.top < sr.top + pad) scroller.scrollTop -= (sr.top + pad - ar.top);
+  else if (ar.bottom > sr.bottom - pad) scroller.scrollTop += (ar.bottom - (sr.bottom - pad));
+}
+
+/* Soft keyboard: centre a focused field inside its overlay (iOS pans the visual
+ * viewport, never the layout viewport, so the field can land under the keyboard). */
+function bringActiveIntoView() {
+  if (!(U.wtOpen || U.sheet)) return;
+  const a = document.activeElement;
+  if (!a || !/^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)) return;
+  if (!a.closest('#walkthrough, #sheet')) return;
+  let smooth = true;
+  try { smooth = !window.matchMedia('(prefers-reduced-motion: reduce)').matches; } catch (err) { /* keep smooth */ }
+  try {
+    a.scrollIntoView({ block: 'center', inline: 'nearest', behavior: smooth ? 'smooth' : 'auto' });
+  } catch (err) {
+    try { a.scrollIntoView(); } catch (err2) { /* older engines */ }
+  }
+}
+
+function followActive() {
+  ensureActiveVisible();
+  bringActiveIntoView();
+}
+
+let vvRaf = 0;
+let vvSettle = 0;
+function onViewportChange() {
+  syncViewport();
+  cancelAnimationFrame(vvRaf);
+  vvRaf = requestAnimationFrame(followActive);
+  clearTimeout(vvSettle);
+  vvSettle = setTimeout(followActive, 360); // after the iOS keyboard animation settles
+}
 
 /* ---------- API bridge ---------- */
 function enterDemo() {
@@ -1009,10 +1087,12 @@ async function installClick() {
 
 /* ---------- walkthrough ---------- */
 function openWalkthrough(step) {
+  syncViewport();
   U.wtOpen = true;
   U.lastWtFocus = document.activeElement;
   const w = $('#walkthrough');
   w.hidden = false;
+  w.scrollTop = 0;
   document.body.classList.add('modal-open');
   setText($('#wt-name'), S.state.display_name || 'Mochi');
   const fam = $('#wt-family');
@@ -1024,15 +1104,29 @@ function showWtStep(n) {
   U.wtStep = n;
   for (const s of $$('.wt-step')) s.hidden = Number(s.dataset.step) !== n;
   $$('#wt-dots span').forEach((d, i) => d.classList.toggle('on', i === n));
+  const w = $('#walkthrough');
+  w.scrollTop = 0;
   const active = $(`.wt-step[data-step="${n}"]`);
   if (!active) return;
   const h = active.querySelector('h1');
-  if (h) $('#walkthrough').setAttribute('aria-labelledby', h.id);
+  if (h) w.setAttribute('aria-labelledby', h.id);
   if (n === 4) renderWtDone();
-  const focusable = active.querySelector('input:not([type="radio"])')
-    || active.querySelector('button.btn-primary')
-    || active.querySelector('button');
-  if (focusable) focusable.focus({ preventScroll: true });
+  let target;
+  if (isTouch()) {
+    // Do NOT focus the text input: on iOS that opens the keyboard mid-transition and
+    // pans the visual viewport, hiding the heading. Focus the step container instead.
+    active.setAttribute('tabindex', '-1');
+    target = active;
+  } else {
+    target = active.querySelector('input:not([type="radio"])')
+      || active.querySelector('button.btn-primary')
+      || active.querySelector('button');
+  }
+  if (target) {
+    try { target.focus({ preventScroll: true }); } catch (err) { target.focus(); }
+  }
+  w.scrollTop = 0;
+  syncViewport();
 }
 
 function closeWalkthrough() {
@@ -1116,6 +1210,7 @@ async function checkPortal() {
 
 /* ---------- sheet engine ---------- */
 function openSheet({ type, title, body, actions, focus }) {
+  syncViewport();
   U.lastFocus = document.activeElement;
   U.sheet = { type: type || 'generic' };
   U.adminToken = (U.adminToken || 0) + 1;
@@ -1137,10 +1232,16 @@ function openSheet({ type, title, body, actions, focus }) {
   }
   setHidden($('#sheet-error'), true);
   setText($('#sheet-error'), '');
+  const sheet = $('#sheet');
+  sheet.scrollTop = 0;
   $('#sheet-backdrop').hidden = false;
   document.body.classList.add('modal-open');
-  const target = focus || bodyEl.querySelector('input:not([type="radio"]), textarea, select') || $('#sheet');
-  requestAnimationFrame(() => { target.focus({ preventScroll: true }); });
+  let target = focus || bodyEl.querySelector('input:not([type="radio"]), textarea, select') || sheet;
+  if (isTouch() && target && target.matches('input, textarea, select')) target = sheet;
+  requestAnimationFrame(() => {
+    try { target.focus({ preventScroll: true }); } catch (err) { target.focus(); }
+    ensureActiveVisible();
+  });
 }
 
 function closeSheet() {
@@ -1243,6 +1344,23 @@ function wire() {
 
   $('#sheet-backdrop').addEventListener('click', (e) => {
     if (e.target === e.currentTarget) closeSheet();
+  });
+
+  // Keep overlays and the focused field inside the real visible viewport (keyboard / Safari bars).
+  syncViewport();
+  window.addEventListener('resize', onViewportChange, { passive: true });
+  window.addEventListener('orientationchange', onViewportChange, { passive: true });
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', onViewportChange, { passive: true });
+    window.visualViewport.addEventListener('scroll', onViewportChange, { passive: true });
+  }
+  document.addEventListener('focusin', (e) => {
+    const a = e.target;
+    if (!a || !(U.wtOpen || U.sheet) || !a.closest) return;
+    if (!a.closest('#walkthrough, #sheet')) return;
+    setTimeout(followActive, 60);
+    setTimeout(followActive, 360); // after the soft keyboard is up
+    setTimeout(followActive, 620);
   });
 
   document.addEventListener('keydown', (e) => {
