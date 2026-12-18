@@ -28,7 +28,7 @@ JOIN_TIMEOUT=${TC_JOIN_TIMEOUT:-40} # seconds a user-requested join may take bef
 DNS_TICK=${TC_DNS_TICK:-1}          # DNS worker loop (its own process: proxy/dnsmasq restarts take ~15 s)
 PROBE_EVERY=${TC_PROBE_EVERY:-60}   # captive probe while ASSOCIATED/ONLINE; every pass while PORTAL
 DOH_EVERY=${TC_DOH_EVERY:-60}       # DoH watchdog while ONLINE
-SCAN_EVERY=${TC_SCAN_EVERY:-30}     # wifi scan while OFFLINE, for the PWA's picker
+SCAN_CACHE=${TC_SCAN_CACHE:-60}     # picker scans run ONLY on request (network.scan); results this fresh are reused
 
 CAPTIVE_URL='http://captive.apple.com/hotspot-detect.html'   # the endpoint iOS itself uses
 DOH_PORT=5353
@@ -468,8 +468,13 @@ observe() {   # -> obs_assoc (associated at L2?), obs_ipv4 (a lease?), obs_ssid
 }
 
 scan_now() {   # refresh the picker's list from the radios, in the background: a scan takes seconds
+	# ON DEMAND ONLY: on this mt76 radio a scan kicks associated clients off BOTH APs, so a blind
+	# periodic loop offline disconnects users every cycle. Only an explicit network.scan request
+	# reaches here, and results younger than SCAN_CACHE are reused.
 	[ -f "$RUN/scan.running" ] && return 0
-	now; scan_at=$UP
+	now
+	[ $((UP - scan_at)) -ge "$SCAN_CACHE" ] || return 0
+	scan_at=$UP
 	touch "$RUN/scan.running"
 	( d=$RUN/scan.$$
 	rm -rf "$d"; mkdir -p "$d"
@@ -1193,7 +1198,6 @@ enter_state() {   # $1 = the new state
 	else
 		portal_url=""
 	fi
-	[ "$state" = OFFLINE ] && [ "$old" != OFFLINE ] && [ -z "$joining" ] && scan_now
 	log "$old -> $state"
 }
 
@@ -1269,7 +1273,6 @@ tick() {   # one pass: consume actions, look at the world, decide, publish (DNS 
 	storage_probe
 	command -v vpn_enforce >/dev/null 2>&1 && vpn_enforce
 	extras_enforce
-	[ -z "$joining" ] && [ "$state" = OFFLINE ] && [ $((UP - scan_at)) -ge "$SCAN_EVERY" ] && scan_now
 	read -r upd_count _ 2>/dev/null < "$RUN/update.count" || upd_count=0
 	case "$upd_count" in ''|*[!0-9]*) upd_count=0 ;; esac
 	upd_running=0
@@ -1343,7 +1346,7 @@ adopt() {   # once per start: make this engine the only writer there is
 			tailscale_boot_reconnect=1
 		fi
 	fi
-	now; scan_at=$((UP - SCAN_EVERY))
+	now; scan_at=0   # the first explicit scan request must not be served from a cache
 	led_find
 	[ -z "$LED" ] || echo none > "$LED/trigger"   # detach whatever the stock led service attached
 	# https-dns-proxy's own init script rewrites dnsmasq's forwarders on start/stop (dhcp_backup,

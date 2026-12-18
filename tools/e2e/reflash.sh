@@ -29,7 +29,8 @@ fi
 up0=$(cat_uptime)
 say "the validator accepted it ($(tail -n 1 "$LOGDIR/reflash-validator-$TS.log"))"
 ( dssh 'logread -f' > "$LOGDIR/reflash-$TS.log" 2>&1 & ) &   # what the cat says until it goes down
-say "sysupgrade -v, settings kept — the connection will drop when procd takes over (normal)"
+keepmsg="settings kept"; [[ ${TC_E2E_REFLASH_FLAGS:-} == *-n* ]] && keepmsg="SETTINGS WIPED (-n)"
+say "sysupgrade -v, $keepmsg — the connection will drop when procd takes over (normal)"
 dssh "sysupgrade ${TC_E2E_REFLASH_FLAGS:--v} /tmp/tc-reflash.bin </dev/null" || say "the ssh call ended with rc=$? at the hand-off (expected)"
 say "waiting for unit A to go away and come back (a flash and a reboot take minutes)"
 away=0; i=0
