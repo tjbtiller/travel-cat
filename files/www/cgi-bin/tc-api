@@ -30,7 +30,13 @@ fi
 if [ "$op" = "state" ]; then
   # One jq reads everything: tc-state's single truth (all settings included), unit identity,
   # and the picker list. Defaults keep the answer complete before tc-state has written a file.
-  defaults='{"state":"OFFLINE","uplink_ssid":null,"portal_url":null,"dns_profile":"adguard","dns_degraded":false,"uptime":0,"cat":null,"joining":null,"tier":"simple","led_night":false,"family_name":null,"walkthrough_done":false,"update":{"available":false,"count":0,"running":false}}'
+  defaults='{"state":"OFFLINE","uplink_ssid":null,"portal_url":null,"dns_profile":"adguard","dns_degraded":false,"uptime":0,"cat":null,"joining":null,"tier":"simple","led_night":false,"family_name":null,"walkthrough_done":false,"uplink_trusted":null,"protection":"paused","saved_networks":[],"blocklist":{"active":false,"source":"off","entries":0},"vpn":{"connected":false,"busy":false,"error":null,"active":null,"profiles":[]},"update":{"available":false,"count":0,"running":false}}'
+  # Cold boot: /var/run is tmpfs, so state.json does not exist until tc-state's first pass.
+  # The durable walkthrough flag is in /etc/config/travelcat; read it without spawning uci.
+  if [ ! -s "$STATE" ] && [ -r /etc/config/travelcat ]; then
+    wt_boot=$(sed -n "s/^[ 	]*option[ 	]*walkthrough_done[ 	]*'\\([^']*\\)'.*/\\1/p" /etc/config/travelcat 2>/dev/null | head -n 1)
+    case "$wt_boot" in 1|true|yes) defaults=${defaults/\"walkthrough_done\":false/\"walkthrough_done\":true} ;; esac
+  fi
   set -- --argjson d "$defaults"
   if [ -s "$STATE" ]; then set -- "$@" --slurpfile s "$STATE"; body='($d + $s[0])'; else body='$d'; fi
   if [ -f /etc/travelcat/unit.json ]; then set -- "$@" --slurpfile u /etc/travelcat/unit.json; unit='$u[0]'; else set -- "$@" --argjson u '{}'; unit='$u'; fi
@@ -44,7 +50,11 @@ if [ "$op" = "state" ]; then
       display_name: ('"$unit"'.cat_name // null),
       hostname: ('"$unit"'.hostname // null)
     } + {
-      networks: ('"$nets"' // [] | map(. + {current:(.ssid == ('"$body"'.uplink_ssid // ""))}))
+      networks: ('"$nets"' // [] | map(. as $x | $x + {
+        current: ($x.ssid == ('"$body"'.uplink_ssid // "")),
+        saved: (('"$body"'.saved_networks // []) | any(.ssid == $x.ssid)),
+        trusted: (('"$body"'.saved_networks // []) | any(.ssid == $x.ssid and .trusted))
+      }))
     } + {ota: $o}')"
   exit 0
 fi
@@ -71,7 +81,7 @@ case "$op" in
   update.install)
     if admin_granted; then enqueue "$op" && emit '{"ok":true,"queued":true}'
     else emit '{"error":"admin","hint":"flip the side switch (60s)"}'; fi ;;
-  dns.set|network.join|network.forget|network.scan|portal.check|update.check|walkthrough.done|rename|tier.set|led.set|reboot|ota.check|ota.install|ota.auto)
+  dns.set|network.join|network.forget|network.trust.set|network.scan|portal.check|update.check|walkthrough.done|rename|tier.set|led.set|reboot|ota.check|ota.install|ota.auto|blocklist.update|vpn.import|vpn.mullvad.setup|vpn.connect|vpn.disconnect|vpn.forget)
     enqueue "$op" && emit '{"ok":true,"queued":true}' ;;
   *)
     emit '{"error":"unknown op"}' ;;

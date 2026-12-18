@@ -48,7 +48,7 @@ stage() {   # pristine: the image with this repo's files/ overlaid, first-booted
   echo "$out" | tail -n 1 | grep -q 'fail=0$' || { echo "first boot failed — fix that first" >&2; exit 1; }
   sed -i "s/^\toption walkthrough_done '1'$/\toption walkthrough_done '0'/" "$B/pristine/etc/config/travelcat"   # re-armed
   mkdir -p "$B/pristine/tc-sim/shims" "$B/pristine/tc-sim/mock"
-  for s in dnsmasq https-dns-proxy travelmate; do
+  for s in dnsmasq https-dns-proxy travelmate firewall; do
     printf '#!/bin/sh\nexec /tc-sim/shims/initd %s "$@"\n' "$s" > "$B/pristine/etc/init.d/$s"; chmod 755 "$B/pristine/etc/init.d/$s"
   done
   printf '#!/bin/sh\necho "wifi $*" >> /tc-sim/mock/log\n' > "$B/pristine/tc-sim/shims/wifi"
@@ -109,18 +109,19 @@ exit 0
 EOF
   cat > "$B/pristine/tc-sim/shims/curl" <<'EOF'
 #!/bin/sh
-# Scripted curl. The captive probe answers from $M/captive (ok | portal | anything else: timeout);
-# the DoH check from $M/doh (ok | anything else: timeout). Same output contract as curl -o/-w.
+# Scripted curl. captive/DoH from $M/captive, $M/doh; Mullvad from $M/mullvad-wg and $M/relays.json;
+# blocklist downloads fail (the live list is staged by tests in /tmp/run/travelcat). Same -o/-w contract.
 M=/tc-sim/mock
-out=- w='' url=''
+out='' w='' url=''
 while [ $# -gt 0 ]; do
 	case $1 in
-	-o) out=$2; shift ;;
-	-w) w=$2; shift ;;
-	-*) ;;
-	*) url=$1 ;;
+	-o) out=$2; shift 2 ;;
+	-w) w=$2; shift 2 ;;
+	-X|--data|--data-urlencode|--max-filesize|--retry|--resolve|-H|-m|--connect-timeout) shift 2 ;;
+	-f|-fsS|-fsSL|--compressed|-s|-S|-L) shift ;;
+	http://*|https://*) url=$1; shift ;;
+	*) shift ;;
 	esac
-	shift
 done
 echo "curl $url" >> "$M/log"
 case $url in
@@ -133,10 +134,52 @@ case $url in
 *dns-query*)
 	[ "$(cat "$M/doh" 2>/dev/null)" = ok ] || exit 28
 	code=200 loc='' body='' ;;
+*api.mullvad.net/wg*)
+	[ -f "$M/mullvad-fail" ] && exit 28
+	if [ -f "$M/mullvad-wg" ]; then code=200 loc='' body=$(cat "$M/mullvad-wg"); else code=400 loc='' body='Account does not exist'; fi ;;
+*api.mullvad.net/public/relays*)
+	[ -f "$M/mullvad-fail" ] && exit 28
+	[ -f "$M/relays.json" ] || exit 6
+	code=200 loc='' body=$(cat "$M/relays.json") ;;
+*hagezi/dns-blocklists*|*raw.githubusercontent.com*|*cdn.jsdelivr.net*)
+	exit 6 ;;
 *) exit 6 ;;
 esac
-[ "$out" = - ] || printf '%s' "$body" > "$out"
-printf '%s' "$w" | sed -e "s|%{http_code}|$code|" -e "s|%{redirect_url}|$loc|"
+if [ -z "$out" ]; then printf '%s' "$body"; else printf '%s' "$body" > "$out"; fi
+[ -n "$w" ] && printf '%s' "$w" | sed -e "s|%{http_code}|$code|" -e "s|%{redirect_url}|$loc|"
+exit 0
+EOF
+  cat > "$B/pristine/tc-sim/shims/wg" <<'EOF'
+#!/bin/sh
+# Stands in for wireguard-tools: genkey/pubkey/show latest-handshakes. $M/wg-up = a handshake exists.
+M=/tc-sim/mock
+echo "wg $*" >> "$M/log"
+case $1 in
+genkey) printf '%s\n' 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=' ;;
+pubkey) cat ;;
+show)
+	if [ "$3" = latest-handshakes ] && [ -f "$M/wg-up" ]; then
+		printf 'PEERKEY\t%s\n' "$(date +%s)"
+	fi ;;
+esac
+exit 0
+EOF
+  cat > "$B/pristine/tc-sim/shims/ifup" <<'EOF'
+#!/bin/sh
+# Stands in for /sbin/ifup: logs, and brings a wg_* interface up when $M/vpn-up.json exists.
+M=/tc-sim/mock
+echo "ifup $1" >> "$M/log"
+case $1 in
+wg_*) [ -f "$M/vpn-up.json" ] && cp "$M/vpn-up.json" "$M/ubus/ifstatus.$1.json" ;;
+esac
+exit 0
+EOF
+  cat > "$B/pristine/tc-sim/shims/ifdown" <<'EOF'
+#!/bin/sh
+M=/tc-sim/mock
+echo "ifdown $1" >> "$M/log"
+rm -f "$M/ubus/ifstatus.$1.json"
+exit 0
 EOF
   cat > "$B/pristine/tc-sim/shims/ubus" <<'EOF'
 #!/bin/sh
@@ -149,7 +192,14 @@ done
 [ "$1" = call ] || exit 1
 case $2 in
 network.wireless) exec cat "$M/ubus/wireless.json" 2>/dev/null ;;
-network.interface.*) exec cat "$M/ubus/ifstatus.json" 2>/dev/null ;;
+network.interface.*)
+	name=${2#network.interface.}
+	case $name in
+	wg_*)
+		[ -f "$M/ubus/ifstatus.$name.json" ] && exec cat "$M/ubus/ifstatus.$name.json"
+		echo '{"up":false,"pending":false,"ipv4-address":[]}' ;;
+	*) exec cat "$M/ubus/ifstatus.json" 2>/dev/null ;;
+	esac ;;
 iwinfo)
 	case $3 in
 	info) exec cat "$M/ubus/info.json" 2>/dev/null ;;
@@ -182,7 +232,7 @@ EOF
 
 # ---- the bench: start a fresh device, drive it, assert ---------------------------------------------------
 MOCK=$B/mock; LOG=$MOCK/log; LEDS=$B/leds; WHITE="$LEDS/white:status"
-STATE=$B/tmp/run/travelcat/state.json; SPOOL=$B/tmp/run/travelcat/cmd
+STATE=$B/tmp/run/travelcat/state.json; SPOOL=$B/tmp/run/travelcat/cmd; RUNH=$B/tmp/run/travelcat
 ENGINE_PID=; PASS=0; FAIL=0; OUT=; RC=
 
 ck() {   # ck <label> <got> <want>
@@ -265,6 +315,17 @@ EOF
 {"results":[{"ssid":"Hilton Honors","ssid_hidden":false,"signal":-48,"channel":36,"encryption":{"enabled":true,"wpa":[2,3],"authentication":["PSK","SAE"],"ciphers":["CCMP"]}},{"ssid":"Cafe Free","signal":-77,"channel":40,"encryption":{"enabled":false}}]}
 EOF
 }
+vpn_up() {   # vpn_up up | down — fake tunnel state for the ifup/ifdown/wg shims
+  if [[ $1 == up ]]; then
+    printf '{"up":true,"pending":false,"ipv4-address":[]}\n' > "$MOCK/vpn-up.json"; : > "$MOCK/wg-up"
+  else rm -f "$MOCK/vpn-up.json" "$MOCK/wg-up"; fi
+}
+mullvad_fixture() {   # what api.mullvad.net/wg + the relay list answer in the sandbox
+  printf '10.67.0.2/32,fc00:bbbb::2/128\n' > "$MOCK/mullvad-wg"
+  local k
+  k="$(printf 'B%.0s' {1..43})="
+  printf '{"countries":[{"name":"Sweden","code":"se","cities":[{"name":"Gothenburg","code":"got","relays":[{"hostname":"se-got-wg-001","ipv4_addr_in":"185.65.134.1","public_key":"%s"}]}]},{"name":"USA","code":"us","cities":[{"name":"New York","code":"nyc","relays":[{"hostname":"us-nyc-wg-001","ipv4_addr_in":"185.65.134.2","public_key":"%s"}]}]}]}\n' "$(printf 'C%.0s' {1..43})=" "$k" > "$MOCK/relays.json"
+}
 reset_world() {   # a pristine device: fresh rootfs, empty tmpfs, defaults, LED off
   rm -rf "$B/root" "$B/tmp" "$B/mock" "$B/leds" "$B/noleds"
   cp -a "$B/pristine" "$B/root"
@@ -322,8 +383,9 @@ scenario_walk() {
   boot_engine
   at_state "no station → OFFLINE" 12 '.state == "OFFLINE"'
   ck "state.json is a single line without newline breaks (tc-api embeds it whole)" "$(tr -cd '\n' < "$STATE" | wc -l | tr -d ' ')" 0
-  ck "state.json carries exactly the law's keys + update" "$(sval 'keys | sort | join(",")')" "cat,dns_degraded,dns_profile,family_name,joining,led_night,portal_url,state,tier,update,uplink_ssid,uptime,walkthrough_done"
+  ck "state.json carries exactly the law's keys + onboarding/net-protect/update" "$(sval 'keys | sort | join(",")')" "blocklist,cat,dns_degraded,dns_profile,family_name,joining,led_night,portal_url,protection,saved_networks,state,tier,update,uplink_ssid,uplink_trusted,uptime,vpn,walkthrough_done"
   ck "state.json carries the join/settings truth for the PWA" "$(sval '[.joining, .tier, .led_night, .family_name, .walkthrough_done] | map(tostring) | join(" ")')" "null simple false null false"
+  ck "state.json carries the net-protect idle shape" "$(sval '[.uplink_trusted, .protection, .saved_networks, .blocklist.active, .blocklist.source, .blocklist.entries, .vpn.connected, .vpn.busy, .vpn.active, (.vpn.profiles|length)] | map(tostring) | join(" ")')" "null paused [] false off 0 false false null 0"
   ck "OFFLINE shape" "$(sval '[.uplink_ssid, .portal_url, .dns_profile, .dns_degraded, .update.available, .update.running, .cat] | map(tostring) | join(" ")')" "null null adguard false false false Mochi"
   ck "uptime is seconds since boot" "$(sval '(.uptime | type) + " " + (.uptime > 10 | tostring)')" "number true"
   has "engine start logged" 5 grep -q 'log: -t tc-state engine started' "$LOG"
@@ -552,7 +614,7 @@ scenario_actions() {
   has "scan asked of both radios" 10 bash -c "grep -q '^scan radio0$' '$LOG' && test \$(grep -c '^scan radio1$' '$LOG') -gt $n0"
   has "picker list: one entry per SSID, strongest hit, four bars" 10 jq -e '. == [{"ssid":"Hilton Honors","bars":4,"locked":true,"radio":"radio1"},{"ssid":"Cafe Free","bars":2,"locked":false,"radio":"radio1"}]' "$B/tmp/run/travelcat/networks.json"
   cgi b4 state '{}' GET
-  ck "GET state serves the picker list through the CGI" "$(echo "$OUT" | jq -c '.networks')" '[{"ssid":"Hilton Honors","bars":4,"locked":true,"radio":"radio1","current":false},{"ssid":"Cafe Free","bars":2,"locked":false,"radio":"radio1","current":false}]'
+  ck "GET state serves the picker list through the CGI (saved/trusted annotated)" "$(echo "$OUT" | jq -c '.networks')" '[{"ssid":"Hilton Honors","bars":4,"locked":true,"radio":"radio1","current":false,"saved":true,"trusted":false},{"ssid":"Cafe Free","bars":2,"locked":false,"radio":"radio1","current":false,"saved":false,"trusted":false}]'
   cgi b5 network.join '{"ssid":"Cafe Free"}'
   at_state "open network join in progress" 4 '.joining == "Cafe Free"'
   has "direct join reloaded wifi again" 4 bash -c "test \$(grep -c '^wifi reload$' '$LOG') -ge 2"
@@ -816,8 +878,133 @@ scenario_connect() {   # onboarding/uplink reliability: direct join readiness, i
   at_state "offline after forgetting the active uplink" 5 '.state == "OFFLINE" and .uplink_ssid == null'
 }
 
+scenario_trust() {   # saved-network trust toggle + blocklist gating (DESIGN §4)
+  boot_engine
+  scan_results
+  drop_action network.join '{"ssid":"Hilton Honors","psk":"hotel-psk-123"}'
+  at_state "first saved uplink" 10 '(.saved_networks | map(.ssid)) == ["Hilton Honors"]'
+  drop_action network.join '{"ssid":"HomeNet","psk":"home-psk-123"}'
+  at_state "second saved uplink" 10 '(.saved_networks | length) == 2'
+  at_state "saved networks default untrusted" 6 '((.saved_networks | length) == 2) and (([.saved_networks[].trusted] | any) == false)'
+  wifi assoc; ifstatus up; captive ok
+  at_state "ONLINE on untrusted → strict + fallback blocklist" 12 '.state == "ONLINE" and .protection == "strict" and .uplink_trusted == false and .blocklist.active == true and .blocklist.source == "fallback"'
+  ck "fallback linked into dnsmasq confdir" "$(head -1 "$B/tmp/dnsmasq.d/travelcat-block" 2>/dev/null | cut -c1-20)" "# Travel Cat bundled"
+  ck "fallback entry count in state" "$(sval '.blocklist.entries > 5000')" true
+  has "DNS worker has applied the online profile" 8 grep -q 'dnsmasq-conf noresolv=1' "$LOG"
+  local n0; n0=$(log_count 'dnsmasq-conf noresolv=1')
+  cgi t1 network.trust.set '{"ssid":"Hilton Honors","trusted":true}'
+  ck "network.trust.set queued" "$OUT" '{"ok":true,"queued":true}'
+  at_state "trusted uplink → lenient, blocklist paused" 8 '.protection == "lenient" and .uplink_trusted == true and .blocklist.active == false and .blocklist.source == "off"'
+  ck "blocklist link removed" "$([ -e "$B/tmp/dnsmasq.d/travelcat-block" ] && echo present || echo gone)" gone
+  ck "trust choice persisted in uci" "$(grep -c "option trusted '1'" "$B/root/etc/config/travelcat")" 1
+  has "DNS worker restarted dnsmasq for the blocklist switch" 8 bash -c "test \$(grep -c 'dnsmasq-conf noresolv=1' '$LOG') -gt $n0"
+  ck "dnsmasq restarted once for the blocklist switch" "$(log_count 'dnsmasq-conf noresolv=1')" "$((n0 + 1))"
+  cgi t2 network.trust.set '{"ssid":"Hilton Honors","trusted":false}'
+  at_state "untrusted again → strict fallback" 8 '.protection == "strict" and .uplink_trusted == false and .blocklist.active == true and .blocklist.source == "fallback"'
+  printf '# live list test\nlocal=/ads.example/\n' > "$RUNH/blocklist.live"
+  echo 236496 > "$RUNH/blocklist.entries"
+  touch "$RUNH/blocklist.new"
+  at_state "cron-updated live list picked up" 8 '.blocklist.source == "live" and .blocklist.entries == 236496'
+  ck "confdir link serves the live list" "$(grep -c 'ads.example' "$B/tmp/dnsmasq.d/travelcat-block")" 1
+  captive portal
+  at_state "PORTAL → paused, blocklist off for sign-in" 8 '.state == "PORTAL" and .protection == "paused" and .blocklist.active == false'
+  captive ok
+  at_state "back ONLINE → strict live again" 8 '.state == "ONLINE" and .protection == "strict" and .blocklist.source == "live"'
+  drop_action network.scan '{}'
+  has "scan done" 10 bash -c "test ! -f '$RUNH/scan.running' && jq -e 'any(.[]; .ssid == \"Hilton Honors\")' '$RUNH/networks.json' >/dev/null"
+  cgi s1 state '{}' GET
+  ck "GET state: saved list + trust annotation + protection" "$(echo "$OUT" | jq -c '{sn:(.saved_networks|map({ssid,trusted,current})|sort_by(.ssid)), cur:(.networks[]|select(.ssid=="Hilton Honors")|{current,saved,trusted}), prot:.protection}')" '{"sn":[{"ssid":"Hilton Honors","trusted":false,"current":true},{"ssid":"HomeNet","trusted":false,"current":false}],"cur":{"current":true,"saved":true,"trusted":false},"prot":"strict"}'
+  cgi t3 network.trust.set '{"ssid":"Not Saved","trusted":true}'
+  has "unknown network trust refused" 6 grep -q 'action refused: network.trust.set for an unknown network' "$LOG"
+  cgi t4 network.forget '{"ssid":"HomeNet"}'
+  has "forgotten" 10 grep -q "uplink forgotten: 'HomeNet'" "$LOG"
+  at_state "forgotten network leaves the saved list" 6 '.saved_networks | map(.ssid) == ["Hilton Honors"]'
+  ck "forgotten network's trust record removed" "$(grep -c "option ssid 'HomeNet'" "$B/root/etc/config/travelcat")" 0
+  cgi bu blocklist.update '{}'
+  ck "manual blocklist update queued" "$OUT" '{"ok":true,"queued":true}'
+  has "manual blocklist update requested" 5 grep -q 'blocklist update requested' "$LOG"
+}
+
+scenario_vpn() {   # WireGuard import + Mullvad account flow + kill switch
+  local key pub cfg body
+  key="$(printf 'A%.0s' {1..43})="
+  pub="$(printf 'B%.0s' {1..43})="
+  boot_engine
+  online
+  ck "vpn idle in state" "$(sval '.vpn | "\(.connected) \(.busy) \(.active) \(.profiles|length)"')" "false false null 0"
+  cgi v1 vpn.import '{"provider":"wireguard","name":"Bad","config":"[Interface]\nPrivateKey = nope\n"}'
+  ck "bad import queued" "$OUT" '{"ok":true,"queued":true}'
+  has "bad config refused" 8 grep -q 'action refused: vpn.import' "$LOG"
+  at_state "import error surfaces in state.vpn.error" 6 '.vpn.error != null and (.vpn.profiles|length) == 0'
+
+  cfg="[Interface]
+PrivateKey = $key
+Address = 10.8.0.2/32, fd00:8::2/128
+DNS = 10.8.0.1
+MTU = 1380
+
+[Peer]
+PublicKey = $pub
+Endpoint = vpn.example.net:51820
+AllowedIPs = 0.0.0.0/0, ::/0
+PersistentKeepalive = 25
+"
+  body=$(jq -nc --arg c "$cfg" '{provider:"wireguard",name:"Home",config:$c}')
+  cgi i1 vpn.import "$body"
+  ck "valid import queued" "$OUT" '{"ok":true,"queued":true}'
+  at_state "imported profile listed inactive" 8 '(.vpn.profiles|length) == 1 and (.vpn.profiles[0] | .id == "home" and .provider == "wireguard" and .name == "Home" and (.active == false) and (.connected == false) and .endpoint == "vpn.example.net:51820") and .vpn.error == null'
+  console n1 'echo "$(uci -q get network.wg_home.proto)|$(uci -q get network.wg_home.auto)|$(uci -q get network.wg_home.metric)|$(uci -q get network.wg_home.addresses)|$(uci -q get network.wg_home_peer.endpoint_host)|$(uci -q get network.wg_home_peer.endpoint_port)|$(uci -q get network.wg_home_peer.route_allowed_ips)|$(ls -l /etc/config/network | awk "{print \$1}")|$(uci -q get firewall.zone_vpn.network)"'
+  ck "wireguard uci shape (netifd proto, auto=0, metric 10, addresses, endpoint, 0600)" "$OUT" "wireguard|0|10|10.8.0.2/32 fd00:8::2/128|vpn.example.net|51820|1|-rw-------|wg_home"
+  ck "private key never in the log" "$(grep -c "$key" "$LOG" || true)" 0
+
+  vpn_up up
+  cgi c1 vpn.connect '{"id":"home"}'
+  at_state "connected: active + connected" 8 '.vpn.connected == true and .vpn.active == "home" and (.vpn.profiles[0] | (.active == true) and (.connected == true))'
+  has "kill switch logged" 6 grep -q 'VPN kill switch on' "$LOG"
+  has "interface brought up" 6 grep -q '^ifup wg_home$' "$LOG"
+  console k1 'echo "$(uci -q get firewall.lan_wan.enabled)/$(uci -q get firewall.lan_vpn.enabled)"'
+  ck "kill switch: lan_wan off, lan_vpn on" "$OUT" "0/1"
+
+  cgi c2 vpn.disconnect '{}'
+  at_state "disconnected, no active profile" 8 '.vpn.connected == false and .vpn.active == null and (.vpn.profiles[0].active == false)'
+  has "interface brought down" 6 grep -q '^ifdown wg_home$' "$LOG"
+  console k2 'echo "$(uci -q get firewall.lan_wan.enabled)/$(uci -q get firewall.lan_vpn.enabled)"'
+  ck "firewall normal again" "$OUT" "1/0"
+
+  mullvad_fixture
+  cgi m1 vpn.mullvad.setup '{"account":"1234567890123456","country":"us"}'
+  ck "mullvad setup queued" "$OUT" '{"ok":true,"queued":true}'
+  at_state "mullvad profile created from account number" 20 '(.vpn.profiles|length) == 2 and (.vpn.profiles[] | select(.id == "mullvad") | .provider == "mullvad" and .name == "Mullvad VPN" and .endpoint == "185.65.134.2:51820" and .country == "us")'
+  console m2 'echo "$(uci -q get network.wg_mullvad.proto)|$(uci -q get network.wg_mullvad.private_key)|$(uci -q get network.wg_mullvad.addresses)|$(uci -q get network.wg_mullvad_peer.endpoint_host)|$(uci -q get network.wg_mullvad_peer.public_key)"'
+  ck "mullvad profile stored as netifd wireguard" "$OUT" "wireguard|$key|10.67.0.2/32 fc00:bbbb::2/128|185.65.134.2|$(printf 'B%.0s' {1..43})="
+  ck "mullvad account number never logged" "$(grep -c '1234567890123456' "$LOG" || true)" 0
+  cgi m3 vpn.mullvad.setup '{"account":"123"}'
+  at_state "short account number → error" 6 '.vpn.error | test("16-digit")'
+  cgi m4 vpn.mullvad.setup '{"account":"1234567890123456"}'
+  at_state "good setup clears the error (default country)" 20 '.vpn.error == null and (.vpn.profiles[] | select(.id == "mullvad") | .country == "us")'
+
+  cgi c3 vpn.connect '{"id":"mullvad"}'
+  at_state "mullvad connected" 8 '.vpn.connected == true and .vpn.active == "mullvad" and (.vpn.profiles[] | select(.id == "mullvad") | .connected == true)'
+  captive portal
+  at_state "captive portal suspends the kill switch for sign-in" 8 '.state == "PORTAL"'
+  console k3 'echo "$(uci -q get firewall.lan_wan.enabled)/$(uci -q get firewall.lan_vpn.enabled)"'
+  ck "PORTAL: LAN -> WAN open so the portal page loads" "$OUT" "1/0"
+  captive ok
+  at_state "back ONLINE → VPN kill switch re-armed" 8 '.state == "ONLINE"'
+  console k4 'echo "$(uci -q get firewall.lan_wan.enabled)/$(uci -q get firewall.lan_vpn.enabled)"'
+  ck "ONLINE again: LAN -> VPN only" "$OUT" "0/1"
+  cgi f1 vpn.forget '{"id":"home"}'
+  at_state "home profile forgotten" 8 '(.vpn.profiles|map(.id)) == ["mullvad"]'
+  console f2 'echo "$(uci -q get network.wg_home || echo gone)|$(uci -q get network.wg_home_peer || echo gone)|$(uci -q show firewall.zone_vpn.network | grep -c wg_home || true)|$(uci -q show firewall.zone_vpn.network | grep -c wg_mullvad || true)"'
+  ck "forgotten profile's network + zone membership removed" "$OUT" "gone|gone|0|1"
+  cgi f3 vpn.forget '{"id":"mullvad"}'
+  at_state "forgetting the active profile disconnects it" 8 '(.vpn.profiles|length) == 0 and .vpn.connected == false and .vpn.active == null'
+  console f4 'echo "$(uci -q get firewall.lan_wan.enabled)/$(uci -q get firewall.lan_vpn.enabled)"'
+  ck "firewall restored after forgetting active VPN" "$OUT" "1/0"
+}
+
 # ---- main -------------------------------------------------------------------------------------------------
-SCENARIOS=(walk adopt dns portal_dance degraded actions led update init api generic restart drain connect)
+SCENARIOS=(walk adopt dns portal_dance degraded actions led update init api generic restart drain connect trust vpn)
 if [[ ${1:-} == list ]]; then printf '%s\n' "${SCENARIOS[@]}"; exit 0; fi
 if [[ ${1:-} == bench ]]; then   # bench '<command>' — one command on a fresh device (engine off), for writing scenarios
   [[ $# -eq 2 ]] || { echo "usage: $0 bench '<command>'" >&2; exit 2; }

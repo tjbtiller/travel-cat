@@ -32,14 +32,20 @@ tools/            Off-device helpers (identity generator, image builder, headles
                   simulator, headless state-engine simulator, card QR/SVG pipeline)
 ```
 
-## Status (2026-12-14)
+## Status (2026-12-18)
 
 Design + scaffold, plus **ready-to-flash images** (OpenWrt 25.12.6, one per unit,
 identity proven headless — `docs/IMAGE-MANIFEST.md`), plus the **router-side engine**
 (`tc-state`: state machine, status LED, DNS profiles, the action spool behind the PWA —
-proven headless inside the image's own userland by `tools/simulate-tcstate.sh`). The built
-images predate the engine; a rebuild (`tools/build-image.sh all`) ships it. No hardware in
-hand yet: printed cards land Dec 16–23 per `docs/BUILD-PLAN.md`.
+proven headless inside the image's own userland by `tools/simulate-tcstate.sh`).
+**Net-protect pass (2026-12-18):** hardened firewall (travelmate wan posture, DNS lock,
+DoT block, software flow offloading), Hagezi Multi PRO + TIF Mini DNS blocklist with a
+flash fallback and daily RAM-only update, saved-network trusted/untrusted toggle
+(strict/lenient/paused), and WireGuard profiles (`.conf` import + Mullvad account
+number setup) with a portal-aware kill switch. Tailscale, AdGuard Home and Pi-hole
+exceed the 16 MB flash and are documented as USB-extroot-only, not shipped. Specs in
+`docs/DESIGN.md` §2.4/§3.3/§4, checks in `docs/BUILD-PLAN.md` and
+`docs/BENCH-DAY-RUNBOOK.org`; ceilings measured on unit A.
 
 ## Constraints the whole repo obeys
 

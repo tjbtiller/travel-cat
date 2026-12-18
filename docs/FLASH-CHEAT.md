@@ -97,10 +97,15 @@ uci get network.lan.ipaddr                              # 192.168.77.1/24
 nslookup travel.cat 127.0.0.1                           # 192.168.77.1 (first boot, no manual dnsmasq restart)
 ls /etc/uci-defaults                                    # 60-travelcat-identity is gone (it ran)
 ls /etc/travelcat /www/travelcat                        # identity + the PWA
-curl -s 'http://127.0.0.1/cgi-bin/tc-api?op=state'      # JSON: walkthrough_done:false, cat "Mochi"
-crontab -l                                              # 17 4 * * * apk update
+curl -s 'http://127.0.0.1/cgi-bin/tc-api?op=state'      # JSON: walkthrough_done:false, cat "Mochi", protection, saved_networks, blocklist, vpn
+crontab -l                                              # 17 4 * * * apk update  AND  37 4 * * * /usr/bin/tc-blocklist update
+uci show firewall | grep -E 'flow_offloading|lan_wan|lan_vpn|dns_lock|block_dot'   # hardened net-protect defaults
 ls /sys/class/leds                                      # expect red:power and white:status (names per DTS)
 ```
+Net-protect image (2026-12-18) also includes `/usr/bin/tc-blocklist`,
+`/usr/lib/travelcat/vpn.sh`, `/etc/travelcat/blocklist-fallback.domains.gz` and
+`wireguard-tools` + `kmod-wireguard`; `61-travelcat-net` is consumed from
+`/etc/uci-defaults` after first boot. Full checks: BUILD-PLAN Phase 2 net-protect list.
 
 Retired-idea probe, safe (an RW *open* never writes): `n=$(sed -n 's/^mtd\([0-9]*\):.*"backup"$/\1/p' /proc/mtd); sh -c "exec 3<>/dev/mtd$n" && echo WRITABLE || echo read-only`
 → `read-only` / `Permission denied` is the expected answer. `backup` cannot hold the identity on 25.12.6.

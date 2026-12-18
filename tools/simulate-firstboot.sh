@@ -183,6 +183,15 @@ else
   ck "generic: dropbear unbound" "$(uci -q get dropbear.@dropbear[0].Interface)" ""
 fi
 ck "60-travelcat-identity consumed" "$([ -e /etc/uci-defaults/60-travelcat-identity ] && echo present || echo removed)" removed
+ck "61-travelcat-net consumed" "$([ -e /etc/uci-defaults/61-travelcat-net ] && echo present || echo removed)" removed
+ck "firewall software flow offload on, hw off" "$(uci -q get firewall.@defaults[0].flow_offloading)/$(uci -q get firewall.@defaults[0].flow_offloading_hw)" "1/0"
+ck "hardened forwardings (kill-switch toggles)" "$(uci -q get firewall.lan_wan.enabled)/$(uci -q get firewall.lan_vpn.enabled)" "1/0"
+ck "vpn zone present" "$(uci -q get firewall.zone_vpn.name)/$(uci -q get firewall.zone_vpn.masq)" "vpn/1"
+ck "DNS lock redirects + DoT block" "$(uci -q get firewall.dns_lock_udp.src_dport)/$(uci -q get firewall.block_dot.dest_port)/$(uci -q get firewall.block_dot.target)" "53/853/REJECT"
+ck "wan inbound ping rule removed" "$(uci -q show firewall | grep -c 'Allow-Ping')" 0
+ck "dnsmasq cache 4096" "$(uci -q get dhcp.@dnsmasq[0].cachesize)" 4096
+ck "wifi legacy 802.11b rates off" "$(uci -q get wireless.radio0.legacy_rates)/$(uci -q get wireless.radio1.legacy_rates)" "0/0"
+ck "AP DTIM period 3" "$(uci -q get wireless.default_radio0.dtim_period)/$(uci -q get wireless.default_radio1.dtim_period)" "3/3"
 ck "/luci/ target exists" "$([ -e /www/luci ] && echo yes || echo no)" yes
 ck "sysupgrade keep list carries /etc/travelcat" "$(cat /lib/upgrade/keep.d/travelcat 2>/dev/null)" /etc/travelcat
 
@@ -204,7 +213,7 @@ ck "spool empty again"        "$(ls /var/run/travelcat/cmd 2>/dev/null | wc -l)"
 ck "no tmpfs walkthrough flag" "$([ -e /var/run/travelcat/walkthrough.done ] && echo yes || echo no)" no
 
 echo "evidence (uci, keys stripped):"
-for p in wireless system network dhcp uhttpd dropbear travelcat; do uci show "$p" 2>/dev/null; done \
+for p in wireless system network dhcp uhttpd dropbear travelcat firewall; do uci show "$p" 2>/dev/null; done \
   | grep -v -e '\.key=' -e 'dhcpv6\|ra_\|\.ra=' -e '=dhcp$\|dhcp\.[a-z0-9]*=dhcp\|\.interface=\|\.start=\|\.limit=\|\.leasetime=\|\.domain=\|odhcpd\|rpcd\|\.log_' \
   | sed 's/^/    /'
 [ "$FAIL" -eq 0 ] || { echo "uci_apply_defaults stderr (tail):"; tail -n 15 /tmp/uad.err | sed 's/^/    /'; }

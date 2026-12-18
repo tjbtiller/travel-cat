@@ -1,0 +1,95 @@
+#!/bin/sh
+# tc-blocklist — fetch and validate the DNS blocklists into RAM (DESIGN §4).
+#
+# Two Hagezi lists in ready-made dnsmasq format (`local=/domain/`, no forwarding):
+#   Multi PRO  (~236k domains: ads, trackers, telemetry, phishing, malware, scams, fakes)
+#   TIF Mini   (~126k domains: live threat-intelligence feeds — malware/phishing/C2)
+# ~363k entries measured ~6 MB RSS in dnsmasq 2.93 on this box (device bench 2026-12-18:
+# 300k entries = 5,816 kB VmRSS vs 1,232 kB baseline). Everything lives under /var/run
+# (= /tmp, RAM): no flash wear. If the live download is missing/old, the small bundled
+# fallback (flash, ~10k sampled threat domains) protects until the download completes.
+# tc-state owns which file dnsmasq loads and restarts dnsmasq only when it changes.
+#
+# Usage: tc-blocklist update     (cron 04:37 and on demand by tc-state)
+#        tc-blocklist fallback   (materialize the bundled fallback list into RAM)
+set -u
+
+RUN=/var/run/travelcat
+LIVE=$RUN/blocklist.live
+ENTRIES=$RUN/blocklist.entries
+FALLBACK_GZ=/etc/travelcat/blocklist-fallback.domains.gz
+PRO_URL='https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/dnsmasq/pro.txt'
+PRO_URL2='https://raw.githubusercontent.com/hagezi/dns-blocklists/main/dnsmasq/pro.txt'
+TIF_URL='https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/dnsmasq/tif.mini.txt'
+TIF_URL2='https://raw.githubusercontent.com/hagezi/dns-blocklists/main/dnsmasq/tif.mini.txt'
+MIN_PRO=50000
+MIN_TIF=30000
+
+log() { logger -t tc-blocklist "$*" 2>/dev/null || true; }
+
+# fetch_list <url1> <url2> <out> <min-entries> -> prints entry count, exit 0 on valid list
+fetch_list() {
+	local u1=$1 u2=$2 out=$3 min=$4
+	local url mode entries bad
+	for url in "$u1" "$u2"; do
+		for mode in compressed plain; do
+			rm -f "$out"
+			if [ "$mode" = compressed ]; then
+				curl -fsSL --compressed -m 300 --retry 2 --max-filesize 15000000 -o "$out" "$url" 2>/dev/null ||
+					continue
+			else
+				curl -fsSL -m 300 --retry 2 --max-filesize 15000000 -o "$out" "$url" 2>/dev/null ||
+					continue
+			fi
+			entries=$(grep -c '^local=/' "$out" 2>/dev/null)
+			case $entries in ''|*[!0-9]*) entries=0 ;; esac
+			bad=$(grep -cvE '^(local=/[A-Za-z0-9._-]+/|#|$)' "$out" 2>/dev/null)
+			case $bad in ''|*[!0-9]*) bad=0 ;; esac
+			if [ "$entries" -ge "$min" ] && [ "$bad" = 0 ]; then
+				printf '%s\n' "$entries"
+				return 0
+			fi
+			log "rejected list ($mode): entries=$entries bad-lines=$bad"
+		done
+	done
+	return 1
+}
+
+case "${1:-}" in
+update)
+	[ -d "$RUN" ] || mkdir -p "$RUN"
+	exec 9>"$RUN/blocklist.flock"
+	flock -n 9 || { log "update already running"; exit 0; }
+	trap 'rm -rf "$RUN/blocklist.combined.new" "$RUN/blocklist.pro.new" "$RUN/blocklist.tif.new"' EXIT INT TERM HUP
+	pro_n=$(fetch_list "$PRO_URL" "$PRO_URL2" "$RUN/blocklist.pro.new" "$MIN_PRO") || {
+		log "update failed (Multi PRO unavailable)"
+		exit 1
+	}
+	tif_n=$(fetch_list "$TIF_URL" "$TIF_URL2" "$RUN/blocklist.tif.new" "$MIN_TIF") || {
+		tif_n=0
+		log "warning: TIF Mini unavailable, keeping Multi PRO only"
+	}
+	cp "$RUN/blocklist.pro.new" "$RUN/blocklist.combined.new"
+	if [ "$tif_n" -gt 0 ] 2>/dev/null; then
+		cat "$RUN/blocklist.tif.new" >> "$RUN/blocklist.combined.new"
+	fi
+	total=$((pro_n + tif_n))
+	mv -f "$RUN/blocklist.combined.new" "$LIVE"
+	printf '%s\n' "$total" > "$ENTRIES"
+	touch "$RUN/blocklist.new"   # flag: tc-state relinks and restarts dnsmasq
+	log "updated: $total domains (pro=$pro_n tif=$tif_n)"
+	;;
+fallback)
+	[ -s "$FALLBACK_GZ" ] || { log "no bundled fallback list"; exit 1; }
+	[ -d "$RUN" ] || mkdir -p "$RUN"
+	tmp=$RUN/blocklist.fallback.new
+	gzip -dc "$FALLBACK_GZ" > "$tmp" 2>/dev/null || { rm -f "$tmp"; exit 1; }
+	mv -f "$tmp" "$RUN/blocklist.fallback"
+	grep -c '^local=/' "$RUN/blocklist.fallback" > "$RUN/blocklist.fallback.entries" 2>/dev/null ||
+		echo 0 > "$RUN/blocklist.fallback.entries"
+	;;
+*)
+	echo "usage: tc-blocklist update|fallback" >&2
+	exit 2
+	;;
+esac

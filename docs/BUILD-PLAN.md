@@ -25,9 +25,14 @@ steps are owner's); this doc is the runbook.
 
 > **Done ahead of schedule on Dec 14 (build pass):** ImageBuilder staged, identities generated, three images
 > built and proven headless — `tools/build-image.sh all` is the only command, output in `images/`
-> (`docs/IMAGE-MANIFEST.md`). The package list and commands in this phase are superseded: `adblock-fast`
-> and `mod-alias` are not in the image (not in DESIGN / not an OpenWrt package), `tools/gen-identity.sh`
-> takes no positional arguments, and there is one image *per unit* (not a per-unit `unit.json` copy).
+> (`docs/IMAGE-MANIFEST.md`). The package list and commands in this phase are superseded: `mod-alias`
+> is not an OpenWrt package and `tools/gen-identity.sh` takes no positional arguments; there is one image
+> *per unit* (not a per-unit `unit.json` copy). **Net-protect pass (2026-12-18):** `tools/build-image.sh`
+> now also installs `wireguard-tools` + `kmod-wireguard` (pulls `ip-tiny` + chacha20/curve25519/udptunnel
+> kmods; ~215 KB compressed; image ~7.8 MB) for the WireGuard/Mullvad VPN profiles. The DNS blocklist is
+> handled by the in-tree `tc-blocklist` (no `adblock-fast` package); `adblock-fast` 31 KB was evaluated and
+> kept as the fallback option. Tailscale/AdGuard Home/Pi-hole do not fit the 16 MB flash (see DESIGN §3.3/§4,
+> USB-MODES extroot note).
 
 - [ ] `pacman -S --needed qrencode librsvg` (card pipeline); confirm `curl`, `jq` present.
 - [ ] Download from a laptop, not the router (16 MiB flash, no space):
@@ -100,16 +105,36 @@ Run the **giftee walkthrough end-to-end** on unit A exactly as designed (DESIGN 
 - [ ] Reboot persistence: SSID/open AP/known networks/DNS profile survive
 - [ ] 30-minute soak: travelmate retry loop stable, RAM < 70 MB, no watchdog trips
 
+**Net-protect checks (2026-12-18, DESIGN §2.4/§3.3/§4)** — after the net-protect image rebuild:
+- [ ] `uci show firewall`: `flow_offloading='1'`, `flow_offloading_hw='0'`, `drop_invalid='1'`,
+  `lan_wan` enabled 1, `lan_vpn` enabled 0, `zone_vpn` exists, `dns_lock_tcp/udp` + `block_dot` exist,
+  no `Allow-Ping`/`Allow-IGMP` rules; `nft list table inet fw4` shows the flowtable and DNS redirects
+  (needs an uplink to see flow entries; see device bench notes 2026-12-18)
+- [ ] `crontab -l` shows `17 4 * * * apk update` and `37 4 * * * /usr/bin/tc-blocklist update`
+- [ ] ONLINE on an untrusted network → `tc-api?op=state` shows `protection:"strict"`,
+  `blocklist.active:true`, source `fallback` then `live` after download (entries ≈ 363k; dnsmasq RSS
+  ≈ 6 MB measured offline on 300k entries 5.8 MB); `nslookup doubleclick.net 192.168.77.1` blocked
+- [ ] Tap a saved network → Trusted (`network.trust.set {"ssid":"...","trusted":true}`) → state flips live
+  to `protection:"lenient"`, `blocklist.source:"off"`; toggle back → strict (no reboot)
+- [ ] Join a portal network while blocklist active → `protection:"paused"`, blocklist off; after sign-in
+  ONLINE → strict returns
+- [ ] VPN: import a home WireGuard `.conf` via `vpn.import`; connect → `vpn.connected:true`, wg handshake,
+  `lan_wan.enabled=0` / `lan_vpn.enabled=1`; disconnect → restored. With profile active, PORTAL suspends
+  the kill switch (`lan_wan=1`), ONLINE re-arms it. Mullvad: `vpn.mullvad.setup` with a real 16-digit
+  account number (owner-only; never printed) or accept the simulator-verified flow; confirm profile
+  endpoint/country and connect. `vpn.forget` removes keys/sections/zone membership.
+
 Repeat the full walkthrough on unit B (`Biscuit express`).
 
 **Two-units-together test (Dec 20):** power both side by side; iPhone sees both SSIDs;
 join/leave each 3×; confirm zero confusion (distinct names do the work).
 
-## Phase 3 — home-mode seeding (Dec 20)
+## Phase 3 — home trust seeding (Dec 20)
 
 - [ ] At home: walk each unit through joining the real home wifi (owner walkthrough).
-      travelmate stores it as priority-1 `home`.
-- [ ] Confirm home-mode firewall posture flips on (DESIGN §4) when uplink = home SSID.
+      travelmate stores the saved uplink (default untrusted).
+- [ ] Tap the home saved network → Trusted (`network.trust.set`, DESIGN §4): state shows
+      `protection:"lenient"` and blocklist paused; toggle back to Untrusted to verify strict.
 - [ ] **Re-arm both units**: PWA → Settings → Advanced (slider grant) →
       "Reset to armed": clears walkthrough flag + non-home remembered networks,
       keeps home creds + identity. Verify: fresh walkthrough appears on next connect.
@@ -133,5 +158,8 @@ Dec 23 evening **stays home** — a half-working gift is worse than one gift.
 | `backup`-partition identity write misfires | low | verify `/proc/mtd` mapping first; fallback = re-flash identity builds |
 | Hotel-portal behavior differs on real portals | medium | state machine + user-initiated portal open is portal-agnostic; bench sim covers the logic, giftee's first real portal is the true test — call Tyler card line covers it |
 | Cudy intermediate image link rots (Google Drive) | low | download Dec 15; if dead, TFTP+UART path is documented (RESEARCH §3) |
-| ImageBuilder package set too big for 16 MiB | very low | LuCI+travelmate+DoH ≈ 4 MiB; plenty of headroom |
+| ImageBuilder package set too big for 16 MiB | very low | LuCI+travelmate+DoH+WireGuard ≈ 4.2 MiB compressed; built generic image 7.8 MB of 15.5 MB partition, ~7.9 MB overlay free |
+| Blocklist breaks a site / slow download | low | Hagezi PRO is the "balanced" recommended tier; trusted home turns it off; fallback list while downloading; cron runs in background; `allow`/disable via LuCI if needed |
+| VPN kill switch or Mullvad API fails | medium | kill switch suspended during PORTAL; `vpn.disconnect`/`vpn.forget` restore LAN→WAN; `.conf` import works offline; Mullvad setup errors surface in `vpn.error` |
+| Owner asks for Tailscale / Pi-hole / AGH | confirmed impossible onboard | sizes documented (DESIGN §3.3/§4, USB-MODES); only USB extroot path |
 | Both units confused for each other | zero by design | distinct SSIDs; cards match units |
