@@ -188,8 +188,12 @@ runs 1–5 with only the waiting skipped.
 
 **Health** (`tc-ota health`) is what the image must do by itself, with no uplink: `tc-state`
 writing its state file, `/travelcat/` served, `tc-api?op=state` answering JSON, `travel.cat`
-resolving on the LAN address, at least one AP interface up. **The uplink is never judged** —
-hotel wifi being down at 3 am says nothing about the image.
+resolving on the LAN address, and at least one enabled AP interface on a radio that is up.
+Netifd 25.12 answers `network.wireless status` as an array of radios (an object keyed by radio on
+older builds); the radio carries `up`, while an interface carries `config`, `ifname`, `section`,
+`stations`, `vlans` and no `up` key — the health test reads the radio's `up` together with
+`config.mode == "ap"` and `config.disabled` not true. **The uplink is never judged** — hotel wifi
+being down at 3 am says nothing about the image.
 
 `blocked` builds are never offered again to that cat (manual install included) until the operator
 runs `tc-ota unblock <build_id>`.
@@ -402,7 +406,7 @@ shim that records every invocation and plays back what procd made of the hand-of
 | `handoff` | what a non-zero `sysupgrade -v` means, read from the box (§3.2, §9): an accepted hand-off — the call dies `Connection failed`, pid 1 becomes `upgraded`, at once or on the updater's next look — keeps the image byte for byte, the marker and the flag for stage2, and is confirmed after the reboot; procd answering the hand-off with an error is a failure at once; a call that dies with nothing starting is a failure after the grace window — and neither refusal leaves the nightly pass blocked |
 | `gates` | each nightly gate skips (auto off, walkthrough unfinished, clock unset, wrong hour, portal sign-in, app in use, still settling) and writes nothing; all open = it installs; no uplink = try tomorrow |
 | `postboot` | healthy = confirmed; unhealthy or three boots = rollback to the previous release (signed, verified) with the bad build withdrawn; no way back = "needs manual support"; still the old image once/twice; foreign build; nothing pending |
-| `health` | each health component fails on its own; no uplink is not a failure |
+| `health` | each health component fails on its own; the AP check uses the real netifd shape (radio `up`, one radio down still healthy, both radios down, disabled AP, no AP interface); no uplink is not a failure |
 | `keep` | the image's own `sysupgrade -b` on a configured cat → unpacked on a new ROM → booted with every uci-defaults script again: identity, settings, the joined network with its key, the root password and the pending marker survive; stamp/key/pending are the new image's; one `travel.cat` record; a switched-off service stays off. And the counter-proof: the old wide keep list makes the old stamp and key shadow the new image |
 | `api` | the PWA's path end to end: `POST ota.auto` → uci + status at once; `POST ota.check` → engine → offer; `GET state` carries `ota`; `POST ota.install` → engine → `tc-ota` → `sysupgrade` with settings kept; bad values and unknown ops refused |
 
@@ -419,23 +423,42 @@ SIGKILL of the process group, an aborted `negatives`, an unreachable cat (the re
 and done by the next entry point), teardown twice and without a prep, `assert-restored` catching a
 leftover override, the dead-man cron line run the way crond runs a job, the nightly pass under
 cron's PATH (`uci` lives in `/sbin`), and `install` on a flapping link — a refused download
-retried, a flash told from a link flap by the time away. Run it after any change under `tools/e2e`.
+retried, a flash told from a link flap by the time away and confirmed with ssh/uptime,
+`install` recognising a flash already landed instead of POSTing again, the pre-install baseline
+captured before the first POST, the got/want wording when the cat never comes back, and a
+portable `reachable()` probe (`nc`/HTTP fallback, not bash `/dev/tcp` alone). The bench-only
+helpers `health.sh` (read-only look at a cat) and `reflash.sh` (cable-path sysupgrade keeping
+settings) live beside the steps. Run it after any change under `tools/e2e`.
 
 ## 9. Unit A, end to end — the test that is still owed
 
-**Status, bench day 2026-12-18.** Steps 0 and the first half of 1 ran on unit A with the bench
-harness (`tools/e2e/`, its `STEPS.txt`): a channel that exists only on the laptop — served on
-loopback, carried onto the cat by a reverse ssh tunnel, signed with the real key, nothing
-published. *Passed:* the tunnel and the channel through it (6/6); the before-state, the override
-and its dead-man (7/7); the offer as `tc-ota check` and `tc-api` report it (7/7); the negatives
-(9/9 — a tampered manifest refused, an older and the running build "up to date", no channel
-`unreachable`, nothing downloaded). *Not passed: the install, four attempts — and the cause is
-found and fixed.* Three ended `outcome: "failed"` with "The update could not start. Nothing was
-changed." — a sentence the updater wrote when `sysupgrade -v` returned non-zero, that is after
-download, sha256, usign and `sysupgrade -T` all passed. The fourth was a cut download ("did not
-match": the laptop-side server died and the Wi-Fi link flaps).
+**Status, bench day 2026-12-18 (hardware retest still owed).** Unit A ran the bench harness
+(`tools/e2e/`, its `STEPS.txt`): a channel that exists only on the laptop — served on loopback,
+carried onto the cat by a reverse ssh tunnel, signed with the real key, nothing published.
+*Passed:* the tunnel and the channel through it (6/6); the before-state, the override and its
+dead-man (7/7); the offer as `tc-ota check` and `tc-api` report it (7/7); the negatives (9/9 — a
+tampered manifest refused, an older and the running build "up to date", no channel `unreachable`,
+nothing downloaded); and the **install flash and hand-off on hardware** — settings kept, procd
+took the hand-off (`boot 1 with an update in flight: target=... from=... running=...`), and the
+unit booted the new build.
 
-**The cause: the exit status of a successful hand-off is non-zero.** `sysupgrade -v` ends with
+*Failed after the reboot:* the post-boot health check reported `unhealthy after 900s: ok ap` and
+withdrew the build (`outcome: "failed"`, build in `blocked`); the attempted rollback could not
+fetch the previous release because the bench channel override had been restored, so the updater
+stopped for an admin. Hardware evidence showed the AP check looked for an `up` key on wireless
+interfaces — netifd 25.12.6 has none (only the radio carries `up: true`) — while the simulator
+fixture had invented an interface `up`, so simulations passed. The health test now reads the real
+shape (radio `up` plus an enabled `config.mode == "ap"` interface) and the simulator uses it
+with radio-down, disabled-AP and no-interface regression cases. The harness bugs the hardware
+run exposed are fixed too: `after` compares facts read after the flash with a baseline captured
+immediately before `install` (previously it compared the prep baseline with itself), the probe
+uses `nc`/HTTP instead of bash `/dev/tcp` alone and a reboot is confirmed via ssh/uptime,
+`install` recognises a flash already landed or under way instead of POSTing again, and the
+unreachable-reboot message has got/want the right way round. The bench helpers `health.sh` and
+`reflash.sh` are in `tools/e2e/`.
+
+**Earlier failures, cause and fix (in build 202612181802): the exit status of a successful
+hand-off is non-zero.** `sysupgrade -v` ends with
 `ubus call system sysupgrade`, and that call cannot report success. On an accepted hand-off
 procd's handler stops every service — ubusd among the first, which kills the call with
 `Connection failed` — and then, a few seconds on, execs `/sbin/upgraded` as pid 1, which replies
@@ -456,10 +479,14 @@ a marker. A refusal from before the hand-off never meets this path, and no secur
 `tools/simulate-ota.sh handoff` proves all of it against a `sysupgrade` that records what procd
 made of the hand-off.
 
-**Still owed: the install on the unit, then steps 2–5.** Until they pass nothing goes to
-`stable`. The harness tails the updater's log over ssh during the attempt (`logs/updater-*.log`;
-`/var/run/travelcat/ota.log` is tmpfs and gone after a reboot) and runs the no-risk
-`sysupgrade -b -` first (the settings backup a real flash writes before anything).
+**Still owed: the hardware retest of the install, post-boot health confirmation, and steps 2–5.**
+The fixed software is build `202612181937` (tree `4c639ef`). Unit A is on the earlier candidate
+`202612181802` with `outcome: failed` and that build in `blocked`; clear it with
+`tc-ota unblock 202612181802` or reflash a fresh baseline by cable before retesting. Until the
+hardware steps pass nothing goes to `stable`. The harness tails the updater's log over ssh
+during the attempt (`logs/updater-*.log`; `/var/run/travelcat/ota.log` is tmpfs and gone after a
+reboot) and runs the no-risk `sysupgrade -b -` first (the settings backup a real flash writes
+before anything).
 
 What follows is the procedure as written before the bench day. The cat needs a reachable channel,
 so this is also the first real release: the channel must exist (§6, set-up 1–2) and the unit must

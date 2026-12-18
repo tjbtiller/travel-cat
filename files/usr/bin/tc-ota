@@ -309,8 +309,22 @@ health() {   # what the new image must do by itself, with no uplink. These are w
 	curl -s -m 5 'http://127.0.0.1/cgi-bin/tc-api?op=state' 2>/dev/null | jq -e 'type == "object" and has("state")' >/dev/null 2>&1 || HEALTH="$HEALTH api"
 	lan=$(uci -q get network.lan.ipaddr); lan=${lan%%/*}; lan=${lan%% *}
 	nslookup travel.cat 127.0.0.1 2>/dev/null | grep -q "$lan" || HEALTH="$HEALTH dns"
+	# netifd 25.12 answers an array of radios (an object keyed by radio on older builds):
+	# the RADIO has `up: true`; its interfaces carry config/ifname/section/stations/vlans and
+	# NO `up` key. An AP is a mode=ap interface whose radio is up and which is not disabled.
 	ubus -t 5 call network.wireless status 2>/dev/null |
-		jq -e '[.[] | .interfaces[]? | select(.config.mode == "ap" and .up == true)] | length > 0' >/dev/null 2>&1 ||
+		jq -e '
+			def is_on: . == true or . == 1 or . == "1" or . == "true";
+			def cfg: if (.config | type) == "object" then .config else {} end;
+			def off: ((cfg.disabled // false) | is_on) or ((.disabled // false) | is_on);
+			[ .[]?
+			  | select(type == "object" and .up == true)
+			  | select((((if (.config | type) == "object" then .config.disabled else false end) // false) | is_on) | not)
+			  | .interfaces[]?
+			  | select(type == "object")
+			  | select((cfg.mode // .mode) == "ap")
+			  | select((off | not) and .up != false) ]
+			| length > 0' >/dev/null 2>&1 ||
 		HEALTH="$HEALTH ap"
 	# the uplink is never judged: hotel wifi being down at 3 am says nothing about the image
 	[ "$HEALTH" = ok ]

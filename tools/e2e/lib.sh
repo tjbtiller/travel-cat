@@ -23,6 +23,7 @@ SD=${TC_E2E_STATE_DIR:-$HERE/e2e}                  # this run's bookkeeping (the
 LOGDIR=${TC_E2E_LOGDIR:-$SD/logs}
 BEFORE=$SD/.before                                # facts of the cat before prep
 BEFORE_UCI=$SD/.before-uci                        # ota_url / ota_channel as prep found them
+BEFORE_INSTALL=$SD/.before-install                # facts of the cat immediately before install
 PENDING=$SD/.restore-pending                      # the cat could not be reached to restore
 ONBENCH=$SD/.on-bench                             # the cat IS on the bench channel right now (prep sets it, a restore clears it)
 DEADLINE_S=${TC_E2E_DEADLINE_S:-10800}            # the cat restores itself after this long, whatever happened here
@@ -71,8 +72,30 @@ ensure_tunnel() {   # laptop server + a master that carries the reverse tunnel, 
   return 1
 }
 close_tunnel() { tunnel_up && ssh -o ControlPath="$CTRL" -O exit "root@$HOST" >/dev/null 2>&1 || true; rm -f "$CTRL"; }
-reachable() {   # the ssh port answers = the cat is up (the self-test substitutes a scripted probe)
-  if [[ -n ${TC_E2E_PROBE:-} ]]; then eval "$TC_E2E_PROBE"; else (exec 3<>"/dev/tcp/$HOST/22") 2>/dev/null; fi
+reachable() {   # the cat is up: its ssh port answers (nc, or its HTTP port), never bash /dev/tcp alone.
+                # A restricted non-interactive bash can refuse /dev/tcp; the self-test substitutes
+                # TC_E2E_PROBE. Ports are parameters only so the self-test can point them at a local listener.
+  if [[ -n ${TC_E2E_PROBE:-} ]]; then eval "$TC_E2E_PROBE"; return $?; fi
+  local rport=${TC_E2E_SSH_PORT:-22} hport=${TC_E2E_HTTP_PORT:-80}
+  if command -v nc >/dev/null 2>&1 && nc -z -w 2 "$HOST" "$rport" >/dev/null 2>&1; then return 0; fi
+  curl -s -o /dev/null --max-time 3 "http://$HOST:$hport/" >/dev/null 2>&1 && return 0
+  (exec 3<>"/dev/tcp/$HOST/$rport") 2>/dev/null
+}
+cat_uptime() {   # the cat's own uptime in seconds over ssh (empty when unreachable)
+  dssh 'cut -d. -f1 /proc/uptime 2>/dev/null' 2>/dev/null | tr -d ' \n' || true
+}
+rebooted() {   # after a long away: did the cat really reboot? (uptime reset or the candidate runs)
+               # $1 = uptime measured before the install (empty = unknown). The self-test substitutes.
+  if [[ -n ${TC_E2E_REBOOT_PROBE:-} ]]; then eval "$TC_E2E_REBOOT_PROBE"; return $?; fi
+  local up0=${1:-} up cur
+  cur=$(dssh 'jq -r .build_id /etc/travelcat/version.json 2>/dev/null' 2>/dev/null | tr -d ' \n') || cur=""
+  [[ $cur == "$CAND" ]] && return 0
+  up=$(cat_uptime)
+  if [[ $up =~ ^[0-9]+$ ]]; then
+    if [[ $up0 =~ ^[0-9]+$ ]]; then (( up < up0 )) && return 0
+    else (( up <= 120 )) && return 0; fi
+  fi
+  return 1
 }
 stop_server() {   # whatever listens on the bench port on this laptop (it is ours by definition)
   local pids

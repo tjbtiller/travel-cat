@@ -172,10 +172,22 @@ reboot() {   # a reboot: tmpfs is gone, the flash (root) is not. $1 = the build 
   fi
 }
 logged() { grep -q -F -- "$1" "$B/mock/log"; }
-ap_up() {   # netifd's answer: one radio, its AP interface up
-  printf '{"radio0":{"up":true,"pending":false,"interfaces":[{"section":"default_radio0","ifname":"phy0-ap0","up":true,"config":{"mode":"ap","ssid":"%s"}}]}}\n' "$ID_SSID" > "$B/mock/ubus/wireless.json"
+wireless_fixture() {   # wireless_fixture <radio0-up> <radio1-up> <ap-disabled> <interfaces> — real netifd 25.12 shape:
+  # an array of radios (the radio has up); its interfaces carry config/ifname/section/stations/vlans
+  # and NO up key (only the radio is up).
+  jq -n --arg ssid "$ID_SSID" --argjson r0 "$1" --argjson r1 "$2" --argjson off "$3" --argjson n "$4" '
+    def radio($name; $up; $ord; $idx):
+      {radio: $name, up: $up, pending: false,
+       interfaces: (if $n > 0 then [{section: ("default_" + $name), ifname: ("phy" + ($idx|tostring) + "-ap0"),
+                                    config: ({mode: "ap", ssid: $ssid} + (if $off then {disabled: true} else {} end)),
+                                    stations: [], vlans: []}] else [] end)};
+    [radio("radio0"; $r0; "0"; 0), radio("radio1"; $r1; "1"; 1)]' > "$B/mock/ubus/wireless.json"
 }
-ap_down() { echo '{"radio0":{"up":false,"interfaces":[]}}' > "$B/mock/ubus/wireless.json"; }
+ap_up() { wireless_fixture true true false 1; }
+ap_one_down() { wireless_fixture true false false 1; }
+ap_down() { wireless_fixture false false false 1; }
+ap_disabled() { wireless_fixture true true true 1; }
+ap_no_interface() { wireless_fixture true true false 0; }
 guestscript() {   # guestscript <tag> <script-text|@file>: what procd hands a booting box, then the script
   local tag=$1 body=$2
   { echo 'umask 022; mkdir -p /tmp/sysinfo /tmp/.uci /var/run /var/lock /var/log /var/tmp /tmp/travelcat-ota 2>/dev/null; chmod 0700 /tmp/.uci'
@@ -515,11 +527,14 @@ scenario_postboot() {   # the box came back with an update in flight: judge, con
 }
 
 scenario_health() {   # what postboot judges an image by — and what it deliberately does not
-  fresh; ota health; ck "a healthy box" "$OUT" "ok"
+  fresh; ota health; ck "a healthy box (real shape: radio up, AP in config, no interface.up)" "$OUT" "ok"
+  ap_one_down; ota health; ck "one radio down, the other's AP up: still healthy" "$OUT" "ok"
   echo down > "$B/mock/app"; ota health; ck "the app not served" "$OUT" "ok app"
   : > "$B/mock/app"; echo fail > "$B/mock/dns"; ota health; ck "travel.cat not resolving" "$OUT" "ok dns"
   : > "$B/mock/dns"; echo down > "$B/mock/api"; ota health; ck "the API not answering JSON" "$OUT" "ok api"
-  : > "$B/mock/api"; ap_down; ota health; ck "no AP up" "$OUT" "ok ap"
+  : > "$B/mock/api"; ap_down; ota health; ck "both radios down" "$OUT" "ok ap"
+  ap_disabled; ota health; ck "AP interface disabled" "$OUT" "ok ap"
+  ap_no_interface; ota health; ck "radio up but no AP interface" "$OUT" "ok ap"
   ap_up; touch -d '5 minutes ago' "$B/tmp/run/travelcat/state.json"; ota health; ck "tc-state not writing state" "$OUT" "ok tc-state"
   touch "$B/tmp/run/travelcat/state.json"; echo '{"state":"OFFLINE"}' > "$B/tmp/run/travelcat/state.json"; ota health
   ck "no uplink is NOT a health failure (3 am in a hotel)" "$OUT" "ok"

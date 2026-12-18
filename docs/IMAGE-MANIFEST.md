@@ -6,22 +6,28 @@ after the engine landed on main; **rebuilt 2026-12-18 for the open-Wi-Fi default
 `encryption=none`, no key, `ieee80211w=0`; no PSK generated or shipped; QR
 `WIFI:T:nopass;S:<ssid>;;` — DESIGN §1), then through the same-day UX, iOS-overlay, onboarding/uplink
 reliability, net-protect/net-contract, OTA and Wi-Fi-password/admin-gate passes. **Final 2026-12-18
-combined build (`feat/extroot-engine` @ `126d24b`: design doc `2bd0151`, engine `55b24ba`, build+sim
-`06709fd`, UI merge `c42c274` of `feat/extroot-ui` @ `81b8817`, contract fixes `126d24b`; `VERSION 1.0.0`,
-build_id `202612181954`) merges everything:** net-protect hardening + Hagezi DNS blocklist/saved-network trust
+combined build (`feat/extroot-engine` @ `126d24b` + `fix/ota-health` @ `762bde0`: design doc `2bd0151`,
+engine `55b24ba`, build+sim `06709fd`, UI merge `c42c274` of `feat/extroot-ui` @ `81b8817`, contract
+fixes `126d24b`, OTA AP-health/harness `4c639ef`; `VERSION 1.0.0`, build_id `202612181954` at merge
+time, refreshed below after the combined build) merges everything:** net-protect hardening + Hagezi
+DNS blocklist/saved-network trust
 + Mullvad/WireGuard VPN, net-contract status/timeout/import request-id fields, Protection/VPN/trust
 PWA screens, AP Wi-Fi password set/clear with the physical admin gate, the autonomous signed OTA
 updater with channel URL `tjbtiller/travel-cat`, and USB extroot + Tailscale: baked extroot
 prerequisites (`block-mount`, `e2fsprogs`, `kmod-usb-storage`, `kmod-usb-storage-uas`, `kmod-fs-ext4`,
 `kmod-tun`, `sfdisk`), `/etc/config/fstab` option (a), `tc-storage`/`storage.sh`, `storage.*`/`extras.*`
-engine ops + tc-api validation, and the PWA Extra storage / Tailscale screens.
+engine ops + tc-api validation, and the PWA Extra storage / Tailscale screens. The combined build
+also includes the license/OTA fixes: `tc-ota health` now judges AP health from the real netifd
+`network.wireless status` shape (radio `up` plus an enabled `config.mode == "ap"` interface; no
+nonexistent interface `up`), and the bench harness compares pre-install/post-install facts, probes
+portably and recognises an in-flight flash.
 
 **Sanitized source:** public docs and code carry neutral strings (the PWA fallback name is
 "Travel Cat", identity examples use placeholders). The gift units' real names come only from the
 untracked `identities/unit-{A,B}.{conf,json}` files at build time and are not reproduced here; the
 built unit-A/unit-B images bake those configured identities, while the PWA's fallback and the web
 manifest labels stay generic. Sim proofs on this build: firstboot **237 pass**, tcstate **479 checks /
-22 scenarios**, OTA **147 pass**, web **163/163**, e2e selftest **40/0**. Re-run with `tools/simulate-firstboot.sh all`
+22 scenarios**, OTA **150 pass**, web **163/163**, e2e selftest **50/0**. Re-run with `tools/simulate-firstboot.sh all`
 (≈40 s), `tools/simulate-tcstate.sh` (≈5 min), `tools/simulate-ota.sh` (≈4 min) and
 `node tools/simulate-web.mjs` (≈60 s). Bench card: `FLASH-CHEAT.md`.
 
@@ -116,7 +122,7 @@ generic image has none):
   -rwxr-xr-x  root/root    5189  /etc/uci-defaults/61-travelcat-net
   -rwxr-xr-x  root/root    1167  /etc/uci-defaults/70-travelcat-migrate
   -rwxr-xr-x  root/root    5547  /usr/bin/tc-blocklist
-  -rwxr-xr-x  root/root   22702  /usr/bin/tc-ota
+  -rwxr-xr-x  root/root   23431  /usr/bin/tc-ota
   -rwxr-xr-x  root/root   55516  /usr/bin/tc-state
   -rwxr-xr-x  root/root   16048  /usr/bin/tc-storage
   -rwxr-xr-x  root/root   28172  /usr/lib/travelcat/vpn.sh
@@ -215,7 +221,7 @@ Also proven by the same run:
   1.5 s foreground poll, Online ~2.5 s, Protection/blocklist trust, VPN import/failed_id/mullvad
   sheets, Wi-Fi password set/clear/link-drop pending, admin grant/Advanced/update gating,
   a11y/overflow/320x300).
-- **Prior feature integration (build tree `e7cae02`, build_id `202612181801`; carried into the combined build above):**
+- **Feature integration (merged extroot + OTA-health branches; carried into the combined build above):**
   net-protect (`tc-blocklist`, `/usr/lib/travelcat/vpn.sh`, `61-travelcat-net` hardening, Hagezi
   fallback 81,533 B, saved-network trust, Mullvad/WireGuard profiles + kill switch), net-contract
   status fields (`blocklist updated/busy/error`, VPN `failed_id`/404 error, `vpn.import`
@@ -223,7 +229,7 @@ Also proven by the same run:
   (`/etc/rc.button/mode`, `state.admin`), and autonomous signed OTA (`/usr/bin/tc-ota`,
   `/etc/init.d/tc-ota` at `S11tc-ota`, NTP hotplug, crontab line, `keys/ota.pubkey` fingerprint
   `80c43204c820806d`, schema-1 migrator, `ota_url` = `tjbtiller/travel-cat` releases).
-  `simulate-ota.sh` **147 pass, 0 fail** on a local mock channel; the live GitHub channel must be
+  `simulate-ota.sh` **150 pass, 0 fail** on a local mock channel; the live GitHub channel must be
   public for devices (docs/OTA.md §6–8). Sanitized source means public code/docs hold no gift-unit
   names; the PWA fallback is "Travel Cat" and the web manifest labels are generic, while the
   built unit-A/unit-B images display their configured cat name from the untracked identity state.
@@ -251,9 +257,19 @@ Also proven by the same run:
   exit (`handoff()`): pid 1 running `upgraded` = taken (keep image, marker and flag for stage2);
   procd still answering `ubus call system board` = refused (show failure at once); neither for
   `TC_OTA_HANDOFF_WAIT` (60 s) = nothing started (failure, no marker left holding the nightly
-  pass). `simulate-ota.sh` adds the `handoff` scenario (**147 pass, 0 fail**); bench E2E harness
-  self-test `tools/e2e/selftest-abort.sh` **40/0**. An image built before this needs a cable
-  flash of this build before OTA can update itself (docs/OTA.md §6/§9).
+  pass). `simulate-ota.sh` adds the `handoff` scenario and the real-netifd AP-health cases (**150
+  pass, 0 fail**); bench E2E harness self-test `tools/e2e/selftest-abort.sh` **50/0**. An image built
+  before this needs a cable flash of this build before OTA can update itself (docs/OTA.md §6/§9).
+- **OTA AP health + harness fix (`4c639ef`, build_id `202612181937`):** real hardware OTA booted the
+  new build but post-boot health failed on `ok ap` because `network.wireless status` in netifd 25.12.6
+  has no `up` key on interfaces (only the radio is `up`). `tc-ota health` now checks a radio `up` plus
+  an enabled `config.mode == "ap"` interface (not disabled, and interface `up` not false when present),
+  handling the array (real) and keyed-object (older) radio shapes. `simulate-ota.sh` uses the real
+  fixture with radio-down, disabled-AP and no-interface regression cases. E2E harness fixes:
+  pre-install baseline facts compared after the flash, portable `reachable()` (`nc`, HTTP/curl
+  fallback, not `/dev/tcp` alone), reboot confirmed via ssh/uptime, install recognises a flash already
+  landed or under way, and the unreachable message's got/want order is fixed; `health.sh` and
+  `reflash.sh` ported into `tools/e2e/`.
 
 ## 6. Findings that changed the design
 
@@ -334,7 +350,7 @@ slider grant/Advanced/update gating, Extra storage offer/format/missing/active/s
 Tailscale install/connect/login-URL/remove/conflict flows, engine-state contract checks,
 a11y/overflow/320x300 fits, CSP/no-JS-errors). The OTA
 updater `/usr/bin/tc-ota` + `/etc/init.d/tc-ota` (`S11tc-ota`), `tc-blocklist`, `vpn.sh`, and the
-`61-travelcat-net` hardening uci-defaults all ship; `tools/simulate-ota.sh`: **147 pass, 0 fail**
+  `61-travelcat-net` hardening uci-defaults all ship; `tools/simulate-ota.sh`: **150 pass, 0 fail**
 (local mock channel; signed manifests, keep-config sysupgrade, healthy/rollback paths, API ops).
 
 Still not in it: the speed chip, a PWA reset from the UI (the `reset.armed` scaffold was removed;
@@ -353,7 +369,7 @@ tools/gen-identity.sh            # once; SSIDs/hostnames only (no PSK; gitignore
 tools/build-image.sh all         # ImageBuilder (downloaded + sha256-checked on first run), three images
 tools/simulate-firstboot.sh all  # the proof in §5: 237 pass
 tools/simulate-tcstate.sh        # the engine + extroot/Tailscale, on the image's own userland: 479 checks / 22 scenarios
-tools/simulate-ota.sh            # updater on the image's own userland against a mock channel: 147 pass
-tools/e2e/selftest-abort.sh      # OTA bench harness self-test (no hardware): 40 pass
+tools/simulate-ota.sh            # updater on the image's own userland against a mock channel: 150 pass
+tools/e2e/selftest-abort.sh      # OTA bench harness self-test (no hardware): 50 pass
 node tools/simulate-web.mjs      # PWA onboarding/protection/VPN/admin/AP password/storage/Tailscale (headless Chrome + CDP): 163 checks
 ```

@@ -182,16 +182,46 @@ engine() {   # the engine's own line — ( /usr/bin/tc-ota install >/dev/null 2>
   done
 }
 engine & ENGINE=$!
-export TC_E2E_TICK=1 TC_E2E_AWAY_MIN=5 TC_E2E_INSTALL_TRIES=3 TC_E2E_PROBE='[[ ! -e $SIMCAT_STATE/away ]]'
+export TC_E2E_TICK=1 TC_E2E_AWAY_MIN=5 TC_E2E_INSTALL_TRIES=3 TC_E2E_PROBE='[[ ! -e $SIMCAT_STATE/away ]]' TC_E2E_REBOOT_PROBE=true
 step install >"$S/install.log" 2>&1; rc=$?
 rm -f "$S/.s9-run"; wait "$ENGINE" 2>/dev/null
-unset TC_E2E_PROBE TC_E2E_TICK TC_E2E_AWAY_MIN TC_E2E_INSTALL_TRIES
+unset TC_E2E_PROBE TC_E2E_TICK TC_E2E_AWAY_MIN TC_E2E_INSTALL_TRIES TC_E2E_REBOOT_PROBE
 t "install ends well once the cat was away long enough" "$rc" 0
 t "…the first try's refusal (image) was named and retried" "$(grep -c 'install refused: image .* trying again' "$S/install.log")" 1
 t "…exactly two tries were made" "$(grep -c 'try [0-9] of 3' "$S/install.log")" 2
 t "…the flash is told from the flap by the time away" "$(grep -c 'away for minutes and is back' "$S/install.log")" 1
+t "…install captured the pre-install baseline (build $BASE)" "$(sed -n 's/^build=//p' "$(cat "$BEFORE_INSTALL" 2>/dev/null)" 2>/dev/null)" "$BASE"
 t "…the staged candidate image is untouched (sha256 of the test copy's file)" "$(sha256sum "$img" | cut -d' ' -f1)" "$CAND_A_SHA"
-t "…the tunnel is closed, the bench itself stays up for `after`" "$(laptop)" "server=up tunnel=down pending=no"
+t '…the tunnel is closed, the bench itself stays up for after' "$(laptop)" "server=up tunnel=down pending=no"
+
+echo "== S10 install recognises a flash already landed from an earlier try (no new POST)"
+fresh_cat; step prep >/dev/null
+tmp=$(mktemp); jq --argjson b "$CAND" '.build_id = $b' "$SIMCAT_ROOT/etc/travelcat/version.json" > "$tmp"; mv "$tmp" "$SIMCAT_ROOT/etc/travelcat/version.json"
+rc=$(step install); t "install exits 0 when the cat already runs the candidate" "$rc" 0
+t "…it says the earlier flash landed" "$(grep -c 'already running the candidate' "$S/install.log")" 1
+t "…it did not POST ota.install again" "$(grep -c 'POST ota.install' "$S/install.log")" 0
+t "…the baseline stayed the pre-flash one (build $BASE)" "$(sed -n 's/^build=//p' "$(cat "$BEFORE_INSTALL" 2>/dev/null)" 2>/dev/null)" "$BASE"
+t "…the cat stays on the bench for after" "$(catstate)" "$ON"
+
+echo "== S10b a cat that never comes back: the message names got/want the right way round"
+fresh_cat; step prep >/dev/null
+export TC_E2E_PROBE='false' TC_E2E_TICK=1 TC_E2E_AWAY_MIN=2 TC_E2E_CEIL_S=2 TC_E2E_INSTALL_TRIES=1
+rc=$(step install); tnz "install exits non-zero when the cat stays away" "$rc"
+unset TC_E2E_PROBE TC_E2E_TICK TC_E2E_AWAY_MIN TC_E2E_CEIL_S TC_E2E_INSTALL_TRIES
+t "…got/want are not swapped" "$(grep -c "unit A did not come back within 12 min — got 'still away' want 'back after the reboot'" "$S/install.log")" 1
+
+echo "== S11 reachable() uses a portable probe (nc/curl fallback), not bash /dev/tcp alone"
+p=""; pc=""; for q in $(seq 18200 18230); do
+  ss -ltn 2>/dev/null | grep -q -E ":$q " && continue
+  if [[ -z $p ]]; then p=$q; elif [[ -z $pc ]]; then pc=$q; break; fi
+done
+( cd "$S" && python3 -m http.server "$p" --bind 127.0.0.1 >/dev/null 2>&1 ) & spid=$!
+for i in $(seq 50); do curl -s -o /dev/null --max-time 1 "http://127.0.0.1:$p/" && break; sleep 0.1; done
+probe() { ( export HOST=127.0.0.1 TC_E2E_SSH_PORT="$1" TC_E2E_HTTP_PORT="$1"; reachable; echo $? ); }
+up=$(probe "$p"); down=$(probe "$pc")
+kill "$spid" 2>/dev/null; wait "$spid" 2>/dev/null
+t "reachable() finds an open port (nc or curl fallback)" "$up" 0
+t "reachable() says down for a closed port" "$down" 1
 
 stop_server; rm -f "$SIMCAT_STATE/tunnel"
 echo "RESULT selftest-abort: pass=$PASS fail=$FAIL"
