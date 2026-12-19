@@ -15,6 +15,7 @@
 #   tools/simulate-firstboot.sh http <image.bin>                     boot, then serve it with its own uhttpd
 #   tools/simulate-firstboot.sh public-identity                      stage-only normal vs public-identity overlays + boot both
 #   tools/simulate-firstboot.sh all                                  everything, on images/ as built
+#   (generic = the channel image: public identity in ROM; plus its identity-tar and no-identity cases)
 # Needs: bwrap qemu-mipsel-static unsquashfs curl jq unshare.
 #
 # tools/simulate-tcstate.sh sources this file for the same namespace, sandbox and first-boot
@@ -121,6 +122,15 @@ newroot
 [ -s /etc/travelcat/unit.conf ] && ROM_ID=yes || ROM_ID=no
 [ -n "$IDENTITY" ] && tar -C / -xzf "$IDENTITY"
 if [ -s /etc/travelcat/unit.conf ]; then MODE=identity; . /etc/travelcat/unit.conf; else MODE=generic; fi
+PUBLIC=no; [ -s /etc/travelcat/identity-override.conf ] && PUBLIC=yes
+if [ "$PUBLIC" = yes ]; then
+  if [ -z "$IDENTITY" ]; then
+    # the channel image cold: ROM identity is the generic public one
+    ck "public-identity ROM boots the generic identity" "$TC_SSID/$TC_HOSTNAME/$TC_CAT_NAME" "Unit A express/unit-a/Travel Cat"
+  fi
+  ovr_ssid=$(sed -n "s/^TC_SSID='\(.*\)'$/\1/p" /etc/travelcat/identity-override.conf)
+  [ -z "$IDENTITY" ] && ck "identity-override.conf agrees with the ROM unit.conf" "$ovr_ssid" "$TC_SSID"
+fi
 if [ "$ROM_ID" = yes ]; then EXP=rom; elif [ -n "$IDENTITY" ]; then EXP=overlay; else EXP=none; fi
 case $EXP in rom|overlay) EXP_WANT=identity;; *) EXP_WANT=generic;; esac
 ck "identity source ($EXP) decides the mode" "$MODE" "$EXP_WANT"
@@ -344,6 +354,15 @@ do_identity_profiles() {  # normal vs --public-identity staged overlays (no imag
   return "$bad"
 }
 
+do_stock() {  # <generic image> with its identity files removed: the stock behaviour the hooks must leave alone
+  local root="$WORK/generic-stock/root"
+  echo "== first boot: generic image with no identity files (stock behaviour)"
+  extract_rootfs "$1" "$root"
+  rm -f "$root/etc/travelcat/unit.conf" "$root/etc/travelcat/unit.json" "$root/etc/travelcat/identity-override.conf"
+  guest_boot "" > "$WORK/guest-boot.sh"
+  run_guest "$root" "$WORK/guest-boot.sh"
+}
+
 do_validate() {  # <image>... — inside the OFFICIAL 25.12.6 rootfs: its validator is what hop 3 runs
   local root="$WORK/official/root" binds=() names="" img
   echo "== sysupgrade validator (official 25.12.6 rootfs, board cudy,tr1200-v1)"
@@ -412,6 +431,7 @@ case "${1:-all}" in
     do_boot unit-B "$B" || BAD=$((BAD+1))
     do_boot generic "$G" || BAD=$((BAD+1))
     do_boot generic-plus-identity-A "$G" /images/travelcat-identity-A.tar.gz || BAD=$((BAD+1))
+    do_stock "$G" || BAD=$((BAD+1))
     do_identity_profiles || BAD=$((BAD+1))
     echo "== reboot: unit-A"
     guest_reboot > "$WORK/guest-reboot.sh"

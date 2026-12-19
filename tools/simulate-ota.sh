@@ -652,8 +652,8 @@ EOF
 newrom_public() {   # newrom_public <build> <pubkey marker>: new ROM from the --public-identity overlay (generic)
   rm -rf "$B/rom-public" "$B/overlay-public"
   extract_rootfs "$IMG" "$B/rom-public"
-  tools/build-image.sh --public-identity --stage-only A >/dev/null
-  cp -a build/overlay-A "$B/overlay-public"
+  tools/build-image.sh --stage-only generic >/dev/null
+  cp -a build/overlay-generic "$B/overlay-public"
   cp -a "$B/overlay-public/." "$B/rom-public/"
   ln -sf ../init.d/tc-ota "$B/rom-public/etc/rc.d/S11tc-ota"
   jq ".build_id = $1" "$B/rom-public/etc/travelcat/version.json" > "$B/v.json"; mv -f "$B/v.json" "$B/rom-public/etc/travelcat/version.json"

@@ -1072,7 +1072,7 @@ scenario_api() {   # web/js/app.js is the contract: every field it reads and op 
 }
 
 scenario_generic() {   # the identity-less image, a board without the LED: the engine still works
-  rm -f "$B/root/etc/travelcat/unit.json" "$B/root/etc/travelcat/unit.conf"
+  rm -f "$B/root/etc/travelcat/unit.json" "$B/root/etc/travelcat/unit.conf" "$B/root/etc/travelcat/identity-override.conf"
   LEDS_MOUNT=$B/noleds boot_engine
   at_state "runs without a status LED and without identity" 12 '.state == "OFFLINE"'
   ck "cat is honestly null" "$(sval '.cat')" null

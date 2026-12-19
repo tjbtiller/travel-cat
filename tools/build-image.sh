@@ -4,15 +4,18 @@
 # One recipe, three images (all in images/, gitignored):
 #   A        per-unit image, identity in ROM: re-arms after ANY reset (the product image)
 #   B        same, for the other unit
-#   generic  no identity. Arm it at flash time with its identity tar:
+#   generic  the channel image: the generic public identity in ROM (Travel Cat / Unit A express /
+#            unit-a) as unit.conf + identity-override.conf, always. A kept/real unit.conf wins over
+#            it, so a unit adopting this image by OTA keeps its name. A cat flashed with it cold
+#            boots generic; its identity tar re-arms it only until a reset (NOT reset-proof):
 #              sysupgrade -n -f travelcat-identity-<A|B>.tar.gz <generic image>
-#            NOT reset-proof (the identity lives only in the overlay).
 #
 # Usage: tools/build-image.sh [--public-identity] [--stage-only] [A|B|generic|all]
 #   default target: all. --public-identity (or TC_PUBLIC_IDENTITY=1) bakes the generic public
-#   identity (Travel Cat / Unit A express / unit-a, or B) without touching identities/unit-*.json;
-#   accents are preserved from the local identity. --stage-only builds just build/overlay-<unit>
-#   for inspection/tests (no ImageBuilder run, no images/ changes).
+#   identity (Travel Cat / Unit A express / unit-a, or B) into the A/B builds too, without
+#   touching identities/unit-*.json; accents are preserved from the local identity when present.
+#   --stage-only builds just build/overlay-<unit> for inspection/tests (no ImageBuilder run, no
+#   images/ changes).
 # Needs: make curl tar zstd jq sha256sum; network for the ImageBuilder + package indexes.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -89,7 +92,8 @@ stage_overlay() {
   mkdir -p "$dir/etc/travelcat"
   install -m 644 keys/ota.pubkey "$dir/etc/travelcat/ota.pubkey"
   stamp_version "$dir"
-  [ "$unit" = generic ] && return
+  # The generic image is the channel build: always the public identity (owner-approved).
+  [ "$unit" = generic ] && { PUBLIC_IDENTITY=1; unit=A; }
   if [ "$PUBLIC_IDENTITY" = 1 ]; then
     public_identity_values "$unit"
     # The generic public identity plus a plain fallback override read first by the identity
@@ -129,7 +133,7 @@ stamp_version() {   # <dir> -> /etc/travelcat/version.json: what tc-ota compares
 }
 
 build_one() {
-  local unit=$1 stage="$BUILD/overlay-$1" bin="$BUILD/out-$1"
+  local unit=$1 stage="$BUILD/overlay-$1" bin="$BUILD/out-$1" ident=$1
   # "unit-A"/"unit-B" on purpose: the two images differ only by identity and must
   # never be told apart by memory. Profile is in the image metadata (board: cudy_tr1200-v1).
   local name="travelcat-$OPENWRT-unit-$1-sysupgrade"
@@ -145,7 +149,7 @@ build_one() {
   mkdir -p "$OUT"
   cp "$bin/"*-squashfs-sysupgrade.bin "$OUT/$name.bin"
   cp "$bin/"*.manifest "$OUT/$name.manifest"
-  if [ "$unit" != generic ]; then
+  if [ "$ident" != generic ]; then
     # identity tar for `sysupgrade -f` onto the generic image; byte-reproducible like the image
     tar --sort=name --mtime='@0' --owner=0 --group=0 --numeric-owner -cf - \
         -C "$stage" etc/travelcat/unit.conf etc/travelcat/unit.json | gzip -n -9 > "$OUT/travelcat-identity-$unit.tar.gz"
@@ -188,7 +192,7 @@ if [ "$STAGE_ONLY" = 1 ]; then
   for t in $list; do
     [ "$t" = generic ] || [ "$PUBLIC_IDENTITY" = 1 ] || { [ -s "identities/unit-$t.conf" ] && [ -s "identities/unit-$t.json" ]; } || {
       echo "identities/unit-$t.{conf,json} missing — run tools/gen-identity.sh first" >&2; exit 1; }
-    [ "$t" = generic ] || [ ! "$PUBLIC_IDENTITY" = 1 ] || [ -s "identities/unit-$t.json" ] || {
+    [ ! "$PUBLIC_IDENTITY" = 1 ] || [ -s "identities/unit-$t.json" ] || [ "$t" = generic ] || {
       echo "identities/unit-$t.json missing — public identity needs its accent" >&2; exit 1; }
     stage_overlay "$BUILD/overlay-$t" "$t"
     echo "== staged $t -> $BUILD/overlay-$t (public_identity=$PUBLIC_IDENTITY)"
