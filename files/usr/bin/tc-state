@@ -25,6 +25,7 @@ TOKEN=$RUN/admin.token
 
 TICK=${TC_TICK:-2}                  # seconds between passes; state.json is rewritten every pass
 JOIN_TIMEOUT=${TC_JOIN_TIMEOUT:-40} # seconds a user-requested join may take before fallback to travelmate
+OVERLAY_REBOOT_AFTER=${TC_OVERLAY_REBOOT_AFTER:-60}  # extroot yanked: grace before self-heal reboot
 DNS_TICK=${TC_DNS_TICK:-1}          # DNS worker loop (its own process: proxy/dnsmasq restarts take ~15 s)
 PROBE_EVERY=${TC_PROBE_EVERY:-60}   # captive probe while ASSOCIATED/ONLINE; every pass while PORTAL
 DOH_EVERY=${TC_DOH_EVERY:-60}       # DoH watchdog while ONLINE
@@ -56,7 +57,7 @@ state=OFFLINE uplink_ssid="" portal_url="" profile=adguard degraded=0 led_night=
 tier=simple family_name="" walkthrough_done=0
 UP=0 probe_at=0 force_probe=1 miss=0 portal_seen="" doh_at=0 doh_fail=0 doh_ok=0 doh_on=0 dns_cur=""
 scan_at=0 obs_last="" obs_assoc=0 obs_ipv4=0 obs_ssid="" upd_count=0 upd_running=0
-joining="" join_at=0 tm_stopped=0 dns_worker_pid=""
+joining="" join_at=0 tm_stopped=0 dns_worker_pid="" overlay_bad_since=0
 LED="" LED_ON=255 led_cur="" blink_pid=""
 # trust + DNS blocklist (DESIGN §4): protection = strict | lenient | paused
 uplink_trusted="" protection=paused block_source=off block_entries=0 dns_dirty=0
@@ -839,6 +840,16 @@ act_update_install() {   # packages only. The firmware itself is never flashed f
 	fi ) >/dev/null 2>&1 &
 }
 
+soft_reboot() {   # reboot without depending on the (possibly dead) USB overlay
+	# tc-state is in RAM; /rom is the read-only squashfs, so a binary there never touches the
+	# dead overlay. PATH's reboot is the fallback outside extroot and the simulator shim there.
+	if [ -x /rom/bin/busybox ] && /rom/bin/busybox reboot >/dev/null 2>&1; then return 0; fi
+	if [ -x /rom/sbin/reboot ] && /rom/sbin/reboot >/dev/null 2>&1; then return 0; fi
+	if command -v reboot >/dev/null 2>&1 && reboot >/dev/null 2>&1; then return 0; fi
+	echo b > /proc/sysrq-trigger 2>/dev/null || true
+	return 0
+}
+
 act_reboot() {   # nothing of ours runs long enough to be worth protecting — except a package update
 	if job_busy "$RUN/update.running" 1800; then log "action refused: reboot during a package update"; return; fi
 	if tc_lock_live "$RUN/storage.lock" || tc_lock_live "$RUN/extras.lock"; then
@@ -846,7 +857,27 @@ act_reboot() {   # nothing of ours runs long enough to be worth protecting — e
 		return
 	fi
 	log "rebooting"
-	reboot
+	soft_reboot
+}
+
+overlay_watchdog() {   # extroot device gone (yank / rename): restart after a grace so the cat self-heals
+	local waited
+	if [ "${st_overlay_error:-0}" = 1 ] && [ "${st_format_busy:-0}" != 1 ] \
+	   && [ "${storage_spawned:-0}" != 1 ] \
+	   && ! tc_lock_live "$RUN/storage.lock" && ! tc_lock_live "$RUN/extras.lock"; then
+		[ "$overlay_bad_since" -gt 0 ] || {
+			overlay_bad_since=$UP
+			log "overlay error: USB extroot backing device gone; waiting ${OVERLAY_REBOOT_AFTER}s before restart"
+		}
+		waited=$((UP - overlay_bad_since))
+		if [ "$waited" -ge "$OVERLAY_REBOOT_AFTER" ]; then
+			log "overlay gone for ${waited}s: restarting to recover"
+			overlay_bad_since=$UP
+			soft_reboot
+		fi
+	else
+		overlay_bad_since=0
+	fi
 }
 
 # ---- USB extroot + extras (storage.sh / tc-storage, docs/EXTROOT-TAILSCALE.md §5/§6) ----------------
@@ -1464,6 +1495,7 @@ tick() {   # one pass: consume actions, look at the world, decide, publish (DNS 
 	fi
 	led_render
 	publish
+	overlay_watchdog
 	[ "$dirty_after" = 1 ] && : > "$RUN/dns.dirty"
 }
 

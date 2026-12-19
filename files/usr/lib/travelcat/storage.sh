@@ -181,7 +181,7 @@ storage_status_stale() {   # $1 = ts; 0 when older than STORAGE_STATUS_MAX_AGE (
 storage_probe() {
 	local sysblock mounts fstab devdir name removable devpath size model line
 	local src mp fstype rest dev_mounted=0
-	local ov_active=0 ov_dev="" ov_fstype=""
+	local ov_active=0 ov_dev="" ov_fstype="" ov_whole="" ov_err=0
 	local fb_has=0 fb_uuid="" fb_label="" fb_device=""
 	local flag enabled_cfg ts_flag ts_enabled_cfg
 	local binfo buuid blabel match=0
@@ -205,6 +205,19 @@ storage_probe() {
 			esac
 		done < "$mounts"
 	fi
+	# A live extroot mount whose backing USB disk disappeared from sysfs is the half-dead
+	# yank state: /overlay still appears mounted, but every write fails and /etc (dropbear keys,
+	# uci) is unreadable. Read-only sysfs check only — never depends on a write test, and never
+	# matches a device letter: after sda→sdb re-enumeration the old mount is still dead until a
+	# reboot, so the error must stay true (the configured label/uuid is matched elsewhere).
+	if [ "$ov_active" = 1 ]; then
+		ov_whole=${ov_dev##*/}
+		ov_whole=${ov_whole%%[0-9]*}
+		if ! storage_device_ok "$ov_whole" || [ ! -d "$sysblock/$ov_whole" ]; then
+			ov_err=1
+		fi
+	fi
+	st_overlay_error=$ov_err
 	st_overlay_active=$ov_active st_overlay_dev=$ov_dev st_overlay_fstype=$ov_fstype
 
 	storage_read_fstab
@@ -553,6 +566,7 @@ storage_publish_into() {
 		json_add_null model
 		json_add_int size 0
 	fi
+	json_add_boolean overlay_error "${st_overlay_error:-0}"
 	json_add_object extroot
 	json_add_boolean configured "$st_configured"
 	json_add_boolean active "$st_overlay_active"

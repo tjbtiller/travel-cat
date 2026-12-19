@@ -35,6 +35,15 @@
 
   <div class="conn-banner" id="conn-banner" role="status" hidden>Travel Cat went quiet — trying again…</div>
 
+  <div class="overlay-error-banner" id="overlay-error-banner" role="alertdialog" aria-modal="true"
+       aria-labelledby="overlay-error-title" aria-describedby="overlay-error-sub" hidden>
+    <div class="overlay-error-card">
+      <h2 id="overlay-error-title">Restart your Travel Cat</h2>
+      <p id="overlay-error-sub">The USB storage was removed while Travel Cat was using it. Restart to recover — nothing on the stick is erased.</p>
+      <button class="btn btn-primary" id="overlay-error-restart" type="button">Restart Travel Cat</button>
+    </div>
+  </div>
+
   <!-- ============ HOME / status ============ -->
   <section class="screen" id="screen-home" aria-labelledby="status-title">
     <div class="status-card" id="status-card" data-state="loading">

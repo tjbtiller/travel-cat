@@ -25,7 +25,7 @@ cd "$(dirname "$0")/.."
 
 IMG=${TRAVELCAT_SIM_IMAGE:-$PWD/images/travelcat-$(sed -n 's/^OPENWRT=//p' tools/build-image.sh)-unit-A-sysupgrade.bin}
 # the design's intervals are 10 s / 60 s / 60 s / 30 s; the engine takes them from the environment
-TICK=1 PROBE_EVERY=3 DOH_EVERY=3 SCAN_CACHE=4 JOIN_TIMEOUT=3 VPN_TIMEOUT=4 TAILSCALE_TIMEOUT=4
+TICK=1 PROBE_EVERY=3 DOH_EVERY=3 SCAN_CACHE=4 JOIN_TIMEOUT=3 VPN_TIMEOUT=4 TAILSCALE_TIMEOUT=4 OVERLAY_WAIT=4
 
 # The namespace, the qemu registration, the sandbox and the first-boot code are simulate-firstboot.sh's.
 # shellcheck source=tools/simulate-firstboot.sh
@@ -596,7 +596,7 @@ boot_box() {   # a device on the bench: the image's own userland, sealed, with a
     --bind "${LEDS_MOUNT:-$LEDS}" /sys/class/leds --bind "$MOCK" /tc-sim/mock \
     --setenv PATH /tc-sim/shims:/usr/sbin:/usr/bin:/sbin:/bin --setenv LC_ALL C \
     ${CONSOLE_ONLY:+--setenv TC_SIM_CONSOLE_ONLY 1} \
-    --setenv TC_TICK "$TICK" --setenv TC_PROBE_EVERY "$PROBE_EVERY" --setenv TC_DOH_EVERY "$DOH_EVERY" --setenv TC_SCAN_CACHE "$SCAN_CACHE" --setenv TC_JOIN_TIMEOUT "$JOIN_TIMEOUT" --setenv TC_VPN_TIMEOUT "$VPN_TIMEOUT" --setenv TC_TAILSCALE_TIMEOUT "$TAILSCALE_TIMEOUT" \
+    --setenv TC_TICK "$TICK" --setenv TC_PROBE_EVERY "$PROBE_EVERY" --setenv TC_DOH_EVERY "$DOH_EVERY" --setenv TC_SCAN_CACHE "$SCAN_CACHE" --setenv TC_JOIN_TIMEOUT "$JOIN_TIMEOUT" --setenv TC_VPN_TIMEOUT "$VPN_TIMEOUT" --setenv TC_TAILSCALE_TIMEOUT "$TAILSCALE_TIMEOUT" --setenv TC_OVERLAY_REBOOT_AFTER "$OVERLAY_WAIT" \
     --setenv TC_SIM_SYSFS /tc-sim/sys --setenv TC_SIM_MOUNTS /tc-sim/mounts \
     --chdir / \
     /bin/sh /tc-sim/guest.sh > "$B/engine.out" 2>&1 &
@@ -1577,6 +1577,49 @@ scenario_storage_safety() {   # mounted/system/small disks and formatter failure
   ck "worker lock is gone after retry" "$([ -d "$B/tmp/run/travelcat/storage.lock" ] && echo yes || echo no)" no
 }
 
+scenario_storage_overlay() {   # extroot yanked: live read-only overlay_error + grace watchdog + sda→sdb rename window
+  boot_engine
+  cgi o0 state '{}' GET
+  ck "GET state storage defaults carry overlay_error=false" "$(echo "$OUT" | jq -r .storage.overlay_error)" false
+  stick_on
+  touch "$B/tmp/run/travelcat/admin.token"
+  cgi o1 storage.enable '{"device":"sda","confirm":"erase","size":64000000000}'
+  ck "storage.enable queued for overlay watchdog scenario" "$OUT" '{"ok":true,"queued":true}'
+  at_state "format finishes → reboot_required" 15 '.storage.extroot.state == "reboot_required" and .storage.extroot.configured == true'
+  overlay_extroot
+  at_state "healthy active extroot has overlay_error false" 8 '.storage.extroot.active == true and .storage.overlay_error == false'
+  sleep $((OVERLAY_WAIT + 1))
+  ck "healthy active extroot never triggers the watchdog" "$(grep -c '^reboot$' "$LOG" || true)" 0
+
+  # transient rename-like glitch shorter than grace: sysfs disappears then returns; error clears, no reboot
+  stick_off
+  at_state "extroot backing device gone → storage.overlay_error true" 6 '.storage.overlay_error == true'
+  sleep 1
+  stick_on
+  at_state "backing device returns within grace → overlay_error clears" 6 '.storage.overlay_error == false'
+  sleep $((OVERLAY_WAIT + 1))
+  ck "brief overlay glitch did not reboot" "$(grep -c '^reboot$' "$LOG" || true)" 0
+  has "watchdog logs the overlay loss and grace" 3 grep -q 'overlay error: USB extroot backing device gone' "$LOG"
+
+  # yank lasting past grace: watchdog restarts to recover (sim reboot shim logs and returns)
+  stick_off
+  at_state "yanked active extroot stays flagged" 6 '.storage.overlay_error == true'
+  has "overlay watchdog reboots after the grace" $((OVERLAY_WAIT + 6)) grep -q '^reboot$' "$LOG"
+  has "overlay watchdog logs the recovery reason" 3 grep -q 'overlay gone for' "$LOG"
+
+  # reinsert under a new device letter (sda→sdb), same uuid/label: matched, no overlay_error, no reboot loop
+  overlay_internal
+  at_state "back on internal overlay → overlay_error false" 6 '.storage.overlay_error == false'
+  stick_on
+  printf '%s\n' '11111111-2222-3333-4444-555555555555' > "$MOCK/block-uuid-sdb1"
+  printf '%s\n' 'travelcat-extroot' > "$MOCK/block-label-sdb1"
+  mv "$B/root/tc-sim/sys/block/sda" "$B/root/tc-sim/sys/block/sdb"
+  : > "$LOG"
+  at_state "reinserted as sdb with same label/uuid → reboot_required, not overlay_error" 8 '.storage.device == "sdb" and .storage.extroot.configured == true and .storage.extroot.state == "reboot_required" and .storage.overlay_error == false'
+  sleep $((OVERLAY_WAIT + 1))
+  ck "renamed stick (sda→sdb) did not trigger the watchdog" "$(grep -c '^reboot$' "$LOG" || true)" 0
+}
+
 scenario_extras() {   # Tailscale install/connect/login-URL/reconnect, whitelist, VPN exclusivity
   stick_on
   overlay_extroot
@@ -2103,7 +2146,7 @@ scenario_extras_channel() {   # the private signed extras channel (tc-extras): t
 }
 
 # ---- main -------------------------------------------------------------------------------------------------
-SCENARIOS=(walk adopt dns portal_dance degraded actions led update init api generic restart drain connect trust vpn vpn_timeout wifi_password admin storage storage_resume storage_safety extras extras_channel library storage_race storage_lock)
+SCENARIOS=(walk adopt dns portal_dance degraded actions led update init api generic restart drain connect trust vpn vpn_timeout wifi_password admin storage storage_resume storage_safety storage_overlay extras extras_channel library storage_race storage_lock)
 if [[ ${1:-} == list ]]; then printf '%s\n' "${SCENARIOS[@]}"; exit 0; fi
 if [[ ${1:-} == bench ]]; then   # bench '<command>' — one command on a fresh device (engine off), for writing scenarios
   [[ $# -eq 2 ]] || { echo "usage: $0 bench '<command>'" >&2; exit 2; }

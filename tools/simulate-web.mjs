@@ -66,7 +66,7 @@ const DEFAULTS = {
     action: { id: null, type: null, status: 'idle', profile_id: null, error: null }, profiles: [] },
   update: { available: false, count: 0, running: false },
   storage: {
-    present: false, device: null, model: null, size: 0,
+    present: false, device: null, model: null, size: 0, overlay_error: false,
     extroot: { configured: false, active: false, state: 'none', label: 'travelcat-extroot',
       uuid: null, free: 0, error: null, busy: null },
     extras: {
@@ -1510,6 +1510,17 @@ try {
   await chrome.ev(`document.querySelector('#storage-erase-confirm').click()`);
   ck('storage format failure after POST lands on plain error sheet with retry', await chrome.waitFor(`document.querySelector('#sheet-title').textContent === 'Extra storage needs attention' && document.querySelector('#storage-error-text').textContent === 'That stick could not be formatted — try another USB stick.' && !!document.querySelector('#storage-retry-enable')`, 5000) && dev.storageEnablePosts === 1, JSON.stringify({ posts: dev.storageEnablePosts, title: await chrome.ev(`document.querySelector('#sheet-title').textContent`) }));
   await chrome.ev(`document.querySelector('#storage-close').click()`);
+
+  resetDev({ walkthrough_done: true, state: 'ONLINE', uplink_ssid: 'HomeNet',
+    storage: storageState({ present: true, device: 'sdb', model: 'PNY USB 3.0 FD', size: 64000000000,
+      extroot: { configured: true, active: true, state: 'active' }, overlay_error: true }) });
+  await chrome.goto('/travelcat/#settings');
+  ck('storage overlay gone: blocking restart banner covers every screen', await chrome.waitFor(`!document.querySelector('#overlay-error-banner').hidden && document.querySelector('#overlay-error-banner').getAttribute('role') === 'alertdialog' && document.querySelector('#overlay-error-title').textContent === 'Restart your Travel Cat' && document.querySelector('#overlay-error-sub').textContent.includes('USB storage was removed') && document.querySelector('#overlay-error-restart').textContent === 'Restart Travel Cat' && document.querySelector('#storage-label').textContent === 'Restart Travel Cat' && document.querySelector('#row-storage').dataset.tone === 'error'`, 3000), await chrome.ev(`document.querySelector('#overlay-error-banner').innerText`));
+  await chrome.ev(`document.querySelector('#overlay-error-restart').click()`);
+  ck('storage overlay gone: restart button posts reboot', await chrome.waitFor(`location.hash === '#home'`, 3000) && dev.rebootPosts === 1, JSON.stringify({ posts: dev.rebootPosts }));
+  resetDev({ walkthrough_done: true, state: 'ONLINE', uplink_ssid: 'HomeNet', storage: activeStorage() });
+  await chrome.goto('/travelcat/#settings');
+  ck('storage overlay gone: blocker disappears once state reports healthy', await chrome.waitFor(`document.querySelector('#overlay-error-banner').hidden && document.querySelector('#storage-label').textContent === 'Extra storage active'`, 3000), await chrome.ev(`document.querySelector('#overlay-error-banner').hidden`));
 
   /* ===== M: Tailscale extra — ONLINE gate, install, sign-in URL, connect, disconnect, remove, errors ===== */
   resetDev({ walkthrough_done: true, state: 'OFFLINE', uplink_ssid: null, storage: activeStorage() });

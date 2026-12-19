@@ -54,7 +54,7 @@ function freshLibrary() {
 
 function freshStorage() {
   return {
-    present: false, device: null, model: null, size: 0,
+    present: false, device: null, model: null, size: 0, overlay_error: false,
     extroot: { configured: false, active: false, state: 'none', label: 'travelcat-extroot',
       uuid: null, free: 0, error: null, busy: null },
     extras: {
@@ -697,6 +697,7 @@ function normalizeStorage(raw) {
     device: typeof s.device === 'string' && s.device ? s.device : null,
     model: typeof s.model === 'string' && s.model ? s.model : null,
     size: Math.max(0, Number(s.size) || 0),
+    overlay_error: !!s.overlay_error,
     library: lib,
     extroot: {
       configured: !!ex.configured,
@@ -2632,7 +2633,7 @@ function storageView(st) {
   else state = 'none';
   if (state === 'active' || state === 'error') U.storageEnableAt = 0;
   return {
-    s, ex, present, state,
+    s, ex, present, state, overlay_error: !!s.overlay_error,
     device: s.device || null, model: s.model || null, size: Number(s.size) || 0,
     free: Number(ex.free) || 0, configured: !!ex.configured, active: !!ex.active,
     busy: ex.busy || null, error: ex.error || null, label: ex.label || 'travelcat-extroot',
@@ -2669,6 +2670,17 @@ function tailscaleActive(st) {
 function renderStorage(st) {
   const v = storageView(st);
   const row = $('#row-storage');
+  const blocker = $('#overlay-error-banner');
+  const notice = $('#storage-banner');
+  if (v.overlay_error) {
+    if (row) row.dataset.tone = 'error';
+    setText($('#storage-label'), 'Restart Travel Cat');
+    setText($('#storage-sub'), 'USB storage was removed — restart to fix it');
+    if (blocker) setHidden(blocker, false);
+    if (notice) setHidden(notice, true);
+    return;
+  }
+  if (blocker) setHidden(blocker, true);
   if (row) {
     const tone = v.state === 'active' ? 'on'
       : (v.state === 'missing' || v.state === 'reboot_required' || v.state === 'formatting') ? 'warn'
@@ -4817,6 +4829,8 @@ function wire() {
   $('#row-settings').addEventListener('click', () => go('#settings'));
   $('#row-storage').addEventListener('click', openStorageSheet);
   $('#storage-banner').addEventListener('click', openStorageSheet);
+  const overlayRestart = $('#overlay-error-restart');
+  if (overlayRestart) overlayRestart.addEventListener('click', () => startReboot());
   $('#row-library').addEventListener('click', () => {
     const v = libraryView(S.state);
     if (v.mode === 'active' || v.mode === 'missing') { if (v.mode === 'active') go('#library'); else go('#library'); }

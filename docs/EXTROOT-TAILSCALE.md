@@ -136,9 +136,34 @@ Read from `fstools` `mount_root.c` / `libfstools/extroot.c` / the block-mount so
   entries (`if (m && m->extroot) return -1`), so hotplug does not attach it. A reboot is
   required; PWA offers "Restart Travel Cat".
 - **Stick removed while running:** `/overlay` is the overlayfs upper. Yanking it causes
-  I/O errors for any write/process still touching upper; processes may crash until
-  reboot; ext4 journal recovery happens on the next clean mount. Product copy must say
-  "keep the stick plugged in while Travel Cat is on"; never hot-format/auto-recover.
+  I/O errors for any write/process still touching upper; `/etc` (uci, dropbear host keys)
+  becomes unreadable while the running mount still points at the dead `/dev/sdX1`, so new
+  ssh sessions die at kex and the PWA would otherwise serve stale cached reads. Product
+  copy must say "keep the stick plugged in while Travel Cat is on"; never
+  hot-format/auto-recover.
+  - **Detection (`storage.overlay_error`):** read-only probe compares an active `/overlay`
+    mount's backing whole disk (strip the partition number from `/proc/mounts`) against
+    `/sys/block/<sdX>`; missing sysfs block device ⇒ `overlay_error: true`. It is a pure
+    read (sysfs/proc) and does **not** depend on a write test succeeding on `/`, so the
+    probe keeps reporting the half-dead state when uci/overlay writes fail. It never
+    matches a configured device *letter*: after sda→sdb re-enumeration the old mount is
+    still dead until a reboot, so the error stays true; a configured-but-inactive stick
+    is matched by uuid/label for `reboot_required`/`missing` as before.
+  - **Self-heal watchdog:** `tc-state` tracks continuous `overlay_error` time. After
+    `TC_OVERLAY_REBOOT_AFTER` (default **60 s**, a grace that also absorbs transient
+    rename windows) and with no live `storage.lock`/`extras.lock` and no format spawn in
+    this pass (never during a deliberate format/eject), it logs the loss and soft-reboots
+    through `/rom` (squashfs, independent of the dead overlay; PATH `reboot`/sysrq
+    fallback) so the cat lands on internal flash and re-pivots onto the reinserted
+    travelcat-extroot stick by label/uuid. Brief glitches clear the timer without
+    rebooting.
+  - **PWA:** `storage.overlay_error:true` (also in `tc-api` defaults) shows a blocking
+    `role=alertdialog` card on every screen — "Restart your Travel Cat", explaining the
+    USB storage was removed while in use, with one **Restart Travel Cat** button calling
+    `startReboot()`. The normal storage rows/banners are suppressed while this is active.
+  - **Remaining defense-in-depth item:** dropbear host keys still live in `/etc/dropbear`
+    on the overlay; keeping them (and auth state) off the overlay needs an internal-flash
+    mount design and is tracked separately after this watchdog fix.
 - **`/etc/.extroot-default` UUID binding:** `block check_extroot()` only enforces
   `.extroot-uuid` if the stick contains `/etc/.extroot-default`. We do not create it
   (the wiki documents UUID mismatch after upgrades); we match by fs UUID plus label.
@@ -272,6 +297,7 @@ read-only probing never writes/mounts/partitions. Publish in `state.json`:
   "device": "sda",
   "model": "PNY USB 3.0 FD",
   "size": 64000000000,
+  "overlay_error": false,      // active extroot mount's backing block device is gone (dead /overlay)
   "extroot": {
     "configured": false,
     "active": false,
@@ -301,6 +327,9 @@ read-only probing never writes/mounts/partitions. Publish in `state.json`:
   extras are off. Plug it back in and restart Travel Cat." The router still works.
 - Stick present but extroot not active (inserted after boot) → "Restart to turn on
   extras" with one Restart button.
+- Active extroot backing device gone (`overlay_error:true`) → blocking "Restart your
+  Travel Cat" card on every screen with one Restart button; engine self-reboots after
+  the 60 s grace anyway (`overlay_watchdog`).
 - Formatting/installing → progress in detail sheet; engine stays responsive (worker
   process, not main loop); failures are plain sentences ("That stick could not be
   formatted — try another USB stick" / "No internet — connect Travel Cat to Wi-Fi
@@ -344,8 +373,11 @@ Only a single ext4 partition, GPT (or MBR) with a 1 MiB tail; label
 
 - On first enable, screen says "Travel Cat will restart to finish" (reboot expected).
 - If the stick is absent at boot: router normal; extras off; one amber note; plug in +
-  Restart. If removed while running: log/state warning, stop writing; ext4 journal
-  recovery on clean next mount; tell user to restart after plugging back in.
+  Restart. If removed while running: read-only `overlay_error` detection publishes
+  immediately (even though writes to `/` fail), the PWA blocks with "Restart your Travel
+  Cat", and the engine soft-reboots after 60 s unattended to land on internal flash and
+  re-pivot onto the reinserted label/uuid stick; ext4 journal recovery happens on that
+  clean next mount. Never hot-format/auto-recover.
 - OTA: with plan (a) baked label fstab the new image mounts extroot on its first boot;
   keep-config backup covers `/etc/config/` + `/etc/tailscale/`; user sees the normal
   OTA flow. Verify first boot, config, Tailscale node identity, and stale apk DB on the

@@ -145,6 +145,22 @@ main:focus { outline: none; }
   color: var(--caution-ink); font-size: 14px; font-weight: 600;
   text-align: center;
 }
+/* Blocking extroot-gone banner: the overlay was yanked, so the PWA must not look healthy. */
+.overlay-error-banner {
+  position: fixed; inset: 0; z-index: 160;
+  display: grid; place-items: center;
+  padding: max(18px, env(safe-area-inset-top)) 18px max(18px, env(safe-area-inset-bottom));
+  background: rgba(25, 22, 18, .72);
+}
+.overlay-error-card {
+  width: 100%; max-width: 22rem;
+  background: var(--bg-card); border: 1px solid var(--caution-line);
+  border-radius: var(--radius); box-shadow: var(--shadow);
+  padding: 22px 18px; text-align: center;
+}
+.overlay-error-card h2 { margin: 0 0 8px; font-size: 20px; }
+.overlay-error-card p { margin: 0 0 16px; color: var(--ink-muted); line-height: 1.45; }
+.overlay-error-card .btn { min-height: 44px; width: 100%; }
 
 /* ---------- status card ---------- */
 .status-card {
