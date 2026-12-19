@@ -3471,6 +3471,17 @@ function libAuthHeaders() {
 async function libApi(op, body) {
   return api(op, body || {}, libAuthHeaders());
 }
+async function libGet(op, params) {
+  if (S.demo) return mockApi(op, params || {});
+  let url = `${API}?op=${encodeURIComponent(op)}`;
+  for (const k of Object.keys(params || {})) url += `&${encodeURIComponent(k)}=${encodeURIComponent(params[k])}`;
+  const res = await fetch(url, { method: 'GET', cache: 'no-store' });
+  let data = null;
+  try { data = await res.json(); } catch (err) { data = null; }
+  if (!res.ok || data == null) { const e = new Error('unreachable'); e.offline = true; throw e; }
+  if (!Array.isArray(data) && data.error) { const e = new Error(data.error); e.code = data.error; e.data = data; throw e; }
+  return data;
+}
 function libraryErrorText(raw) {
   const s = String(raw || '').trim();
   if (/too small|1 ?gib|size/i.test(s)) return 'That USB stick is too small — use a stick of at least 1 GB.';
@@ -3769,12 +3780,21 @@ function renderMusicPanel(v) {
   const shelf = el('div', { class: 'album-shelf' });
   for (const [folder, tracks] of albums) {
     const cover = albumCoverFor(folder, images);
-    const card = el('button', { type: 'button', class: 'album-card', 'aria-label': `Play album ${folder ? libBase(folder) : 'Music'}` });
+    const name = folder ? libBase(folder) : 'Music';
+    const card = el('div', { class: 'album-card' });
+    const main = el('button', { type: 'button', class: 'album-main', 'aria-label': `Play album ${name}` });
     const art = el('span', { class: 'album-art', 'aria-hidden': 'true' });
     if (cover) art.append(el('img', { src: mediaUrl(cover.p), alt: '' }));
     else art.append(el('span', {}, '🐾'));
-    card.append(art, el('span', { class: 'album-name' }, folder ? libBase(folder) : 'Music'), el('span', { class: 'album-sub' }, `${tracks.length} song${tracks.length === 1 ? '' : 's'}`));
-    card.addEventListener('click', () => playQueue(tracks, 0));
+    main.append(art, el('span', { class: 'album-name' }, name), el('span', { class: 'album-sub' }, `${tracks.length} song${tracks.length === 1 ? '' : 's'}`));
+    main.addEventListener('click', () => playQueue(tracks, 0));
+    const actions = el('div', { class: 'album-actions' });
+    const playAll = el('button', { type: 'button', class: 'btn album-play-all', 'aria-label': `Play all in folder ${name}` }, 'Play all in folder');
+    playAll.addEventListener('click', () => playQueue(tracks, 0));
+    const queueBtn = el('button', { type: 'button', class: 'btn album-queue', 'aria-label': `Queue folder ${name}` }, 'Queue folder');
+    queueBtn.addEventListener('click', () => queueTracks(tracks));
+    actions.append(playAll, queueBtn);
+    card.append(main, actions);
     shelf.append(card);
   }
   nodes.push(shelf);
@@ -3929,6 +3949,35 @@ function renderFilesPanel(v) {
   return nodes;
 }
 
+const PLAYER_KEY = 'tc-player';
+function persistPlayer() {
+  try {
+    if (!U.player.queue.length) { localStorage.removeItem(PLAYER_KEY); return; }
+    localStorage.setItem(PLAYER_KEY, JSON.stringify({
+      idx: U.player.idx,
+      queue: U.player.queue.map((e) => ({ p: e.p, size: e.size, mtime: e.mtime, kind: e.kind })),
+    }));
+  } catch (err) { /* private mode */ }
+}
+function restorePlayer() {
+  let saved = null;
+  try {
+    const raw = localStorage.getItem(PLAYER_KEY);
+    if (raw) saved = JSON.parse(raw);
+  } catch (err) { saved = null; }
+  if (!saved || !Array.isArray(saved.queue)) return;
+  const q = saved.queue
+    .filter((e) => e && typeof e.p === 'string' && e.p)
+    .map((e) => ({ p: e.p, size: Number(e.size) || 0, mtime: Number(e.mtime) || 0, kind: 'audio' }));
+  if (!q.length) { try { localStorage.removeItem(PLAYER_KEY); } catch (err) { /* private mode */ } return; }
+  U.player.queue = q;
+  U.player.idx = Math.max(0, Math.min(Number(saved.idx) || 0, q.length - 1));
+  U.player.playing = false;
+  const a = ensureAudio();
+  if (a) a.src = mediaUrl(q[U.player.idx].p);
+  updateMediaSession();
+  renderPlayer();
+}
 function playQueue(queue, idx) {
   const q = (queue || []).filter(Boolean);
   if (!q.length) return;
@@ -3941,8 +3990,25 @@ function playQueue(queue, idx) {
     try { const pr = a.play(); if (pr && pr.catch) pr.catch(() => {}); } catch (err) { /* headless */ }
   }
   U.player.playing = true;
+  persistPlayer();
   updateMediaSession();
   renderPlayer();
+}
+function queueTracks(tracks) {
+  const add = (tracks || []).filter((e) => e && typeof e.p === 'string');
+  if (!add.length) return;
+  const wasEmpty = !U.player.queue.length;
+  U.player.queue = U.player.queue.concat(add);
+  if (wasEmpty) {
+    U.player.idx = 0;
+    U.player.playing = false;
+    const a = ensureAudio();
+    if (a) a.src = mediaUrl(U.player.queue[0].p);
+    updateMediaSession();
+  }
+  persistPlayer();
+  renderPlayer();
+  toast(`Queued ${add.length} song${add.length === 1 ? '' : 's'}.`, 1800);
 }
 function currentTrack() { return U.player.queue[U.player.idx] || null; }
 function ensureAudio() {
@@ -4608,8 +4674,47 @@ function openNowPlayingSheet() {
     }
   });
   body.push(save);
+  body.push(el('label', { class: 'field-label', for: 'lib-now-playlist' }, 'Load a playlist'));
+  const sel = el('select', { class: 'input', id: 'lib-now-playlist' });
+  body.push(sel);
+  const loadBtn = el('button', { type: 'button', class: 'btn', id: 'lib-now-playlist-load', disabled: true }, 'Load playlist');
+  body.push(loadBtn);
+  const fillPlaylists = (map) => {
+    const keep = sel.value;
+    sel.replaceChildren(el('option', { value: '' }, 'Pick a playlist'));
+    let count = 0;
+    for (const [name, paths] of Object.entries(map && typeof map === 'object' && !Array.isArray(map) ? map : {})) {
+      if (!Array.isArray(paths)) continue;
+      sel.append(el('option', { value: name }, `${name} (${paths.length})`));
+      count++;
+    }
+    if (keep && [...sel.options].some((o) => o.value === keep)) sel.value = keep;
+    loadBtn.disabled = !sel.value;
+    loadBtn.hidden = count === 0;
+  };
+  fillPlaylists(U.lib.index.playlists || {});
+  sel.addEventListener('change', () => { loadBtn.disabled = !sel.value; });
+  libGet('library.playlist.list').then((map) => {
+    if (!map || typeof map !== 'object' || Array.isArray(map)) return;
+    U.lib.index.playlists = map;
+    if (sel.isConnected) fillPlaylists(map);
+  }).catch(() => { /* offline: keep the index copy */ });
+  loadBtn.addEventListener('click', async () => {
+    const name = sel.value;
+    if (!name) return;
+    loadBtn.disabled = true;
+    let paths = null;
+    try { paths = await libGet('library.playlist.load', { name }); } catch (err) { paths = null; }
+    if (!Array.isArray(paths)) paths = (U.lib.index.playlists || {})[name] || [];
+    const map = new Map(libEntries().filter((e) => e.kind === 'audio').map((e) => [e.p, e]));
+    const tracks = paths.map((p) => map.get(p)).filter(Boolean);
+    loadBtn.disabled = false;
+    if (!tracks.length) { toast('Those songs are no longer on the Library.', 2600); return; }
+    playQueue(tracks, 0);
+    closeSheet();
+  });
   const del = el('button', { type: 'button', class: 'btn btn-ghost', id: 'lib-now-clear' }, 'Stop player');
-  del.addEventListener('click', () => { const a = ensureAudio(); if (a) { a.pause(); a.removeAttribute('src'); } U.player.queue = []; U.player.playing = false; closeSheet(); renderPlayer(); });
+  del.addEventListener('click', () => { const a = ensureAudio(); if (a) { a.pause(); a.removeAttribute('src'); } U.player.queue = []; U.player.idx = 0; U.player.playing = false; persistPlayer(); closeSheet(); renderPlayer(); });
   body.push(del);
   openSheet({ type: 'library-now', title: 'Now playing', body, actions: [{ label: 'Close', kind: 'ghost', id: 'lib-now-close', onClick: closeSheet }] });
 }
@@ -4976,6 +5081,7 @@ loadWtPending();
 loadWifiPwPending();
 loadWifiRejoin();
 wire();
+restorePlayer();
 route();
 render();
 tick();
