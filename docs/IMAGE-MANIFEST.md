@@ -205,6 +205,12 @@ Generic (channel) image: the generic public identity is baked (`unit.conf` + `id
 boots as `Travel Cat` / `Unit A express` / `unit-a` (open AP, `192.168.77.1`). A real `unit.conf` (kept over an
 OTA, or armed at flash with `sysupgrade -n -f`) always wins over it (keep_identity).
 
+**Reset boundary (bench 2026-12-19):** a real identity survives OTA and sysupgrade-keep only. A true factory reset
+(`firstboot`/`jffs2reset`) wipes the overlay — keep.d applies to sysupgrade, not to a reset — so a unit that adopted
+the public-identity image over OTA comes back **generic** (`Unit A express`). "The real identity survives a factory
+reset" holds only while the ROM carries it. `simulate-ota.sh keep_identity` proves the keep path (it lays the kept
+files back by hand and never wipes `/etc/travelcat`), not a reset (docs/OTA.md §4).
+
 ## 5. Proven headless — `tools/simulate-firstboot.sh all`: **356 pass, 0 fail**
 
 The image's squashfs is extracted into a bubblewrap sandbox and its own MIPS binaries run under qemu-user:

@@ -22,7 +22,7 @@ whose job is to leave it on the bench (prep, check, negatives, install) and it e
   e2e/health.sh                              # read-only look at the cat: uptime, services, boot timeline, kernel tail (or `health.sh run '<cmd>'`, `health.sh grep PATTERN N`)
   e2e/reflash.sh <image>                     # manual cable-path sysupgrade over ssh keeping settings (not the updater); waits for the reboot
   e2e/run-e2e.sh assert-restored             # the proof, run before reporting: the cat is on its baked channel and the laptop left nothing behind
-  e2e/teardown.sh                            # the manual restore — idempotent, safe without a prep, asks for the root password
+  e2e/teardown.sh                            # the manual restore — idempotent, safe without a prep, owner SSH key
 
 How the cat is protected (three layers, each usable alone)
 

@@ -31,7 +31,8 @@ mkdir -p "$LOGDIR"
 # the channel address the image bakes (the integrated tree the baseline was built from)
 BAKED_URL=$(sed -n "s/^[[:space:]]*option ota_url '//p" "$WT/files/etc/config/travelcat" | tr -d "'")
 # IPQoS=none: over the open Wi-Fi OpenSSH otherwise hangs (bench 2026-12-18, FLASH-CHEAT §9).
-# One master connection, one password prompt: the reverse tunnel rides it.
+# One master connection, authenticated by the owner SSH key the image bakes (root has no password:
+# dropbear is key-only): the reverse tunnel rides it.
 # Own known_hosts file: a reflash with -n regenerates the cat's host key, and the laptop's main
 # known_hosts still holds the old one. The alias is per baseline; after another reflash: rm e2e/known_hosts.
 SSHO=(-o IPQoS=none -o ControlMaster=auto -o ControlPersist=4h -o "ControlPath=$CTRL" -o ServerAliveInterval=15 -o ConnectTimeout=8
@@ -53,9 +54,9 @@ guard() {   # every step that talks to unit A
 
 # ---- connection -------------------------------------------------------------------------------------------
 tunnel_up() { ssh -o ControlPath="$CTRL" -O check "root@$HOST" >/dev/null 2>&1; }
-tunnel() {   # (re)open the ssh master with the reverse tunnel; asks for the root password
+tunnel() {   # (re)open the ssh master with the reverse tunnel; the cat authenticates the owner SSH key
   close_tunnel
-  say "opening ssh master + reverse tunnel 127.0.0.1:$PORT on the cat (root password prompt)"
+  say "opening ssh master + reverse tunnel 127.0.0.1:$PORT on the cat (owner SSH key)"
   ssh "${SSHO[@]}" -N -f -R "127.0.0.1:$PORT:127.0.0.1:$PORT" "root@$HOST"
 }
 dssh() { ssh "${SSHO[@]}" "root@$HOST" "$@"; }
@@ -65,7 +66,7 @@ tunnel_ok() {   # the cat really reaches the channel on its own loopback (master
 ensure_tunnel() {   # laptop server + a master that carries the reverse tunnel, verified end to end
   serve >/dev/null || true
   if tunnel_ok; then return 0; fi
-  say "opening the ssh master with the reverse tunnel 127.0.0.1:$PORT on the cat (root password prompt)"
+  say "opening the ssh master with the reverse tunnel 127.0.0.1:$PORT on the cat (owner SSH key)"
   tunnel
   local i; for i in 1 2 3 4 5 6; do tunnel_ok && return 0; sleep 1; done
   say "!! the cat cannot reach the channel on its loopback (is the ssh master allowed -R? port $PORT free on both?)"
@@ -131,7 +132,7 @@ restore() {   # back to what prep found (the baked channel unless the owner had 
   if ! tunnel_up; then
     : > "$PENDING"
     say "!! could not reach the cat to restore its channel — $PENDING written."
-    say "!! run: TC_E2E_GO=yes e2e/teardown.sh  (asks for the root password; every step also restores first)"
+    say "!! run: TC_E2E_GO=yes e2e/teardown.sh  (owner SSH key; every step also restores first)"
     say "!! and the cat restores itself at the dead-man deadline (crontab line tc-e2e-deadman)."
     stop_channel
     return 2

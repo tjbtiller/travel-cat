@@ -71,18 +71,40 @@ No force here. **`-n` is not optional:** keeping settings would restore the stoc
 on top of the new image and the unit would boot as generic OpenWrt. Identity is written when the config is
 first generated, which only happens on a clean overlay.
 
-## 4. First boot — set the root password before anything else
+## 4. First boot — the owner key is the way in (there is no root password)
 
 The laptop's cable gets `192.168.77.x`; the router is `192.168.77.1`, also `travel.cat`.
 
 ```sh
-ssh root@192.168.77.1       # empty password — for the next 30 seconds only
+ssh root@192.168.77.1       # the owner key (id_ed25519 is OpenSSH's default identity): nothing to type
 # over the open Wi-Fi (not LAN cable): ssh -o IPQoS=none root@192.168.77.1  (known OpenSSH IP_TOS quirk)
-passwd                      # YOUR password, per unit, straight into the password manager
 ```
 
-Nothing in the image knows this password (not baked). A factory reset blanks it again —
-§7 has the step.
+**Root access posture** — `files/etc/uci-defaults/63-travelcat-root`, established by the image:
+
+- **SSH is key-only.** dropbear runs with `PasswordAuth off` and `RootPasswordAuth off`. The one
+  authorized key is the owner public key baked at `files/etc/travelcat/owner-ssh.pubkey` (one per
+  line; a second key or a rotation is an edit there and a rebuild). `/etc/dropbear/authorized_keys`
+  becomes *exactly* that list whenever the script runs — a key a bench session added by hand does
+  not outlive the next flash or factory reset.
+- **No root password exists.** The blank field of a stock image is replaced by a lock token
+  (`root:*travelcat-key-only:…`). A password the owner sets by hand is left alone.
+- **Why:** the APs are open, and stock OpenWrt hands out root with an *empty* password — over ssh
+  and over LuCI. Through build `202612190453` that was every cat: `ssh root@192.168.77.1` from any
+  phone in Wi-Fi range was a root shell (bench: `Auth succeeded with blank password for 'root'`).
+  A giftee never opens a terminal, so "set a password" was never going to happen; and the flash
+  restored a blank `/etc/shadow` from the unit's own backup, so a bench `passwd` did not stick.
+- **Re-established by the image, never by hand:** the script runs on every first boot (fresh
+  overlay, factory reset) and again after a keep-settings upgrade or OTA — *after* preinit has
+  restored the kept `/etc/shadow`, `/etc/config/dropbear` and `authorized_keys`, so a blank
+  password or a password-enabled dropbear that rides over from an older image is caught as well
+  (`tools/simulate-ota.sh keep`).
+- **LuCI** (`http://travel.cat/luci/`) needs a root password, so it stays closed until the owner
+  sets one on purpose (`ssh root@travel.cat passwd`). That opens LuCI and the console only; SSH
+  stays key-only.
+- **Bench and flash tooling use the owner key** from this build on: the ssh calls in `tools/e2e/`
+  and on this card authenticate with it and ask for no password. A key that is not in the image
+  stops working the moment a unit adopts the build.
 
 ## 5. First-boot checks
 
@@ -96,7 +118,11 @@ uci show wireless | grep -c '\.key='                    # 0 (no Wi-Fi key option
 wifi status                                             # both radios up, both APs up
 uci get network.lan.ipaddr                              # 192.168.77.1/24
 nslookup travel.cat 127.0.0.1                           # 192.168.77.1 (first boot, no manual dnsmasq restart)
-ls /etc/uci-defaults                                    # 60-travelcat-identity is gone (it ran)
+ls /etc/uci-defaults                                    # 60-travelcat-identity is gone (it ran), and so is 63-travelcat-root
+grep '^root:' /etc/shadow | cut -d: -f2                 # *travelcat-key-only — no root password exists
+uci get dropbear.@dropbear[0].PasswordAuth; uci get dropbear.@dropbear[0].RootPasswordAuth   # off / off: ssh is key-only
+cat /etc/dropbear/authorized_keys                       # exactly files/etc/travelcat/owner-ssh.pubkey
+logread | grep travelcat-root                           # root access is key-only …
 ls /etc/travelcat /www/travelcat                        # identity + the PWA
 curl -s 'http://127.0.0.1/cgi-bin/tc-api?op=state'      # JSON: walkthrough_done:false, cat, protection, saved_networks, blocklist, vpn
 crontab -l                                              # 17 4 * * * apk update  AND  37 4 * * * /usr/bin/tc-blocklist update
@@ -125,14 +151,15 @@ Retired-idea probe, safe (an RW *open* never writes): `n=$(sed -n 's/^mtd\([0-9]
 until `tc-state` replaces it with the AdGuard default and the portal dance. If it gets in the way of a
 portal test: `/etc/init.d/https-dns-proxy stop`.
 
-LuCI (Advanced tier): `http://travel.cat/luci/`, root + the password from §4.
+LuCI (Advanced tier): `http://travel.cat/luci/`, root + a password — there is none until the
+owner sets one (§4).
 
 ## 7. Re-arm proof (the product promise, ~4 min)
 
 Hold the reset button 10 s (or `factoryreset -y && reboot`). The unit must come back **as itself**:
 
 ```sh
-ssh root@192.168.77.1                 # empty password again — run passwd, then:
+ssh root@192.168.77.1                 # the owner key again: no password, key-only, re-established by the image
 curl -s 'http://127.0.0.1/cgi-bin/tc-api?op=state' | grep -o '"walkthrough_done":[a-z]*'   # false: the walkthrough is fresh
 uci get wireless.default_radio0.ssid  # Cat-A express, open AP (no key)
 uci get wireless.default_radio0.encryption # none
@@ -163,7 +190,10 @@ Print A6, then run the `docs/setup-card.md` quality gates (scan from paper, two 
 - **Flashed B's image onto A** (or the reverse) → flash the right one: §3 again from `192.168.77.1`.
 - **Needs the generic image** (re-identity without rebuilding, testing): flash it with its identity in one go —
   `scp` both files, then `sysupgrade -n -v -f /tmp/travelcat-identity-A.tar.gz /tmp/travelcat-25.12.6-unit-generic-sysupgrade.bin`.
-  Armed on first boot, **not reset-proof**: a factory reset returns it to generic OpenWrt (no wifi, 192.168.1.1, empty password).
+  Armed on first boot, **not reset-proof**: a factory reset returns it to generic OpenWrt (no wifi, 192.168.1.1, key-only ssh).
+- **`Permission denied (publickey)`** → the key in use is not the image's. Use the owner identity
+  (`~/.ssh/id_ed25519`), or add that key's public half to `files/etc/travelcat/owner-ssh.pubkey`
+  and re-flash §3. There is no password to fall back on, by design (§4).
 - **User wants the Wi-Fi password set** → Settings → Wi-Fi password: enter 8–63 chars, confirm,
   reconnect to the SSID with the new password and reopen `travel.cat`; Remove password returns to
   open Wi-Fi. LuCI Wireless still works for troubleshooting.
@@ -185,7 +215,8 @@ Print A6, then run the `docs/setup-card.md` quality gates (scan from paper, two 
    `files/etc/board.d/90-travelcat-identity`, rebuild (`tools/build-image.sh all`, 75 s), re-flash §3.
 2. **Names** are the placeholder proposal `Cat-A express` / `Cat-B express`. Changing them means
    `tools/gen-identity.sh --force --ssid-a "…" --ssid-b "…"` (no Wi-Fi password is regenerated — APs stay open) and a rebuild.
-3. **Root password** is whatever you type in §4 — one per unit.
+3. **Root access** is the owner SSH key in `files/etc/travelcat/owner-ssh.pubkey`; no root password
+   exists (§4). Another key, or a rotation: edit that file and rebuild.
 
 After ANY rebuild: re-run `tools/simulate-firstboot.sh all` (2 min),
 `tools/simulate-tcstate.sh` (2 min, the engine on the image's own userland) and

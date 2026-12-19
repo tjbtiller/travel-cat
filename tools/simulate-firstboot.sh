@@ -153,7 +153,8 @@ else
      "$(jq -c '{sys:.system.hostname,lan:.network.lan.ipaddr,wlan:(.wlan.defaults//null)}' /etc/board.json)" \
      '{"sys":null,"lan":null,"wlan":null}'
 fi
-ck "no credentials baked (root password is a bench step)" "$(jq 'has("credentials")' /etc/board.json)" false
+ck "no credentials baked (no root password is in the image)" "$(jq 'has("credentials")' /etc/board.json)" false
+ck "the root posture ships in the image: 63-travelcat-root + the owner key list" "$([ -e /etc/uci-defaults/63-travelcat-root ] && [ -s /etc/travelcat/owner-ssh.pubkey ] && echo present || echo missing)" present
 ck "system hostname" "$(uci -q get system.@system[0].hostname)" "$EXP_HOST"
 ck "lan proto"       "$(uci -q get network.lan.proto)" static
 ck "lan ipaddr CIDR" "$(uci -q get network.lan.ipaddr)" "$EXP_LAN"
@@ -198,6 +199,11 @@ ck "60-travelcat-identity consumed" "$([ -e /etc/uci-defaults/60-travelcat-ident
 ck "70-travelcat-migrate consumed" "$([ -e /etc/uci-defaults/70-travelcat-migrate ] && echo present || echo removed)" removed
 ck "travelcat schema stamp" "$(uci -q get travelcat.config.schema)" 2
 ck "61-travelcat-net consumed" "$([ -e /etc/uci-defaults/61-travelcat-net ] && echo present || echo removed)" removed
+ck "63-travelcat-root consumed" "$([ -e /etc/uci-defaults/63-travelcat-root ] && echo present || echo removed)" removed
+ck "no root password: the blank field is now a lock token" "$(awk -F: '$1 == "root" { print ($2 == "" ? "blank" : $2); exit }' /etc/shadow)" '*travelcat-key-only'
+ck "/etc/shadow is still 0600 after the lock" "$(ls -l /etc/shadow | cut -c1-10)" "-rw-------"   # the image's BusyBox has no stat applet
+ck "dropbear offers no password auth" "$(uci -q get dropbear.@dropbear[0].PasswordAuth)/$(uci -q get dropbear.@dropbear[0].RootPasswordAuth)" off/off
+ck "root ssh is the image's owner key list, exactly (0600, nothing added)" "$(cmp -s /etc/travelcat/owner-ssh.pubkey /etc/dropbear/authorized_keys && echo same || echo differs)/$(ls -l /etc/dropbear/authorized_keys | cut -c1-10)/$(grep -c '^ssh-' /etc/dropbear/authorized_keys)" "same/-rw-------/$(grep -c '^ssh-' /etc/travelcat/owner-ssh.pubkey)"
 ck "firewall software flow offload on, hw off" "$(uci -q get firewall.@defaults[0].flow_offloading)/$(uci -q get firewall.@defaults[0].flow_offloading_hw)" "1/0"
 ck "hardened forwardings (kill-switch toggles)" "$(uci -q get firewall.lan_wan.enabled)/$(uci -q get firewall.lan_vpn.enabled)" "1/0"
 ck "vpn zone present" "$(uci -q get firewall.zone_vpn.name)/$(uci -q get firewall.zone_vpn.masq)" "vpn/1"
@@ -268,7 +274,8 @@ s=$(REQUEST_METHOD=GET QUERY_STRING=op=state /www/cgi-bin/tc-api 2>/dev/null | t
 ck "walkthrough_done survives reboot (fresh tmpfs)" "$(echo "$s" | jq -r .walkthrough_done)" true
 eval "$(sed -n '/^uci_apply_defaults() {/,/^}/p' /etc/init.d/boot)"
 uci_apply_defaults 2>/dev/null; cd /
-ck "second uci_apply_defaults finds nothing of ours" "$([ -e /etc/uci-defaults/60-travelcat-identity ] || [ -e /etc/uci-defaults/70-travelcat-migrate ] && echo present || echo removed)" removed
+ck "second uci_apply_defaults finds nothing of ours" "$([ -e /etc/uci-defaults/60-travelcat-identity ] || [ -e /etc/uci-defaults/63-travelcat-root ] || [ -e /etc/uci-defaults/70-travelcat-migrate ] && echo present || echo removed)" removed
+ck "root stays locked: the token is in /etc/shadow (flash), not tmpfs" "$(awk -F: '$1 == "root" { print ($2 == "" ? "blank" : "locked"); exit }' /etc/shadow)" locked
 s=$(REQUEST_METHOD=GET QUERY_STRING=op=state /www/cgi-bin/tc-api 2>/dev/null | tail -n 1)
 ck "walkthrough_done still true" "$(echo "$s" | jq -r .walkthrough_done)" true
 echo "RESULT reboot: pass=$PASS fail=$FAIL"

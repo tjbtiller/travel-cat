@@ -6,8 +6,9 @@
 #   TC_E2E_GO=yes e2e/reflash.sh <image>
 #
 # Keeps settings (never -n unless TC_E2E_REFLASH_FLAGS says so), so the unit identity, the
-# walkthrough flag, the root password and the ssh host key survive. The ssh call that starts the
-# upgrade ends with an error or a drop when procd takes the box over: that is normal.
+# walkthrough flag and the ssh host key survive, and authorized_keys becomes the new image's owner
+# key list (FLASH-CHEAT §4). The ssh call that starts the upgrade ends with an error or a drop
+# when procd takes the box over: that is normal.
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
 img=${1:?image file}

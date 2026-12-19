@@ -83,6 +83,10 @@ stage_overlay() {
   mkdir -p "$dir/www/travelcat" "$dir/srv/media"
   cp -a files/. "$dir/"
   cp -a web/. "$dir/www/travelcat/"          # PWA is served from /www/travelcat (DESIGN §7)
+  # Root access is key-only (files/etc/uci-defaults/63-travelcat-root): an image with no owner key
+  # would have no way in as root at all.
+  grep -q -E '^(ssh|ecdsa)-[A-Za-z0-9@.-]+ [A-Za-z0-9+/=]+' "$dir/etc/travelcat/owner-ssh.pubkey" 2>/dev/null \
+    || { echo "files/etc/travelcat/owner-ssh.pubkey carries no public key — the image would have no root access" >&2; exit 1; }
   # Cache-bust the shell per build: uhttpd serves static files with no Cache-Control and
   # squashfs mtimes are fixed, so a phone can keep an older app.js across reflashes unless
   # the asset URL changes. __BUILD_ID__ is stamped here so HTML reloads fetch the new JS/CSS.
@@ -111,7 +115,7 @@ stage_overlay() {
     chmod 600 "$dir/etc/travelcat/unit.conf" "$dir/etc/travelcat/unit.json" "$dir/etc/travelcat/identity-override.conf"
   else
     install -m 600 "identities/unit-$unit.conf" "$dir/etc/travelcat/unit.conf"
-    # identities/ carry no root_password (first-boot root is blank; FLASH-CHEAT §4); strip any legacy field
+    # identities/ carry no root_password (no root password exists — SSH is key-only, FLASH-CHEAT §4); strip any legacy field
     jq 'del(.root_password)' "identities/unit-$unit.json" > "$dir/etc/travelcat/unit.json"
     chmod 600 "$dir/etc/travelcat/unit.json"
   fi

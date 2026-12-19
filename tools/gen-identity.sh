@@ -3,7 +3,8 @@
 # Output: identities/unit-{A,B}.json + the KEY=VALUE twin unit-{A,B}.conf that the
 # router-side scripts source. NEVER committed (.gitignore covers it).
 # APs ship OPEN by default: no Wi-Fi PSK and no root_password are generated or
-# shipped (the root password is set per unit on the bench, docs/FLASH-CHEAT.md).
+# shipped. No root password exists: root access is the owner SSH key every image
+# bakes (files/etc/travelcat/owner-ssh.pubkey, docs/FLASH-CHEAT.md §4).
 # Repo carries placeholders only (see *.json.example).
 # With --force, an existing unit-A identity (the owner's gift identity) keeps
 # its cat_name/ssid/hostname/accent; only unit B is regenerated from defaults.
@@ -67,5 +68,5 @@ write_unit B "$CAT_B" "$SSID_B" "unit-b" honey
 echo
 echo "NEXT: review the SSIDs above. The APs ship OPEN (no Wi-Fi password);"
 echo "cards get the SSID and an open-network QR only."
-echo "Root password is NOT baked into the image: set it per unit on the bench"
-echo "(docs/FLASH-CHEAT.md)."
+echo "No root password exists: root access is the owner SSH key the image bakes"
+echo "(files/etc/travelcat/owner-ssh.pubkey; docs/FLASH-CHEAT.md §4)."

@@ -18,9 +18,12 @@
 # there. No name, note or file of an extra is ever in the public firmware: this client knows a
 # channel address and nothing else.
 #
-# Usage: tc-extras check            ask the channel (the PWA, cron, once per boot once the clock
-#                                  is trusted): refresh the offer and RESTORE what a firmware
-#                                  update removed. It never installs anything new.
+# Usage: tc-extras check            ask the channel (the PWA, cron): refresh the offer and RESTORE
+#                                  what a firmware update removed. It never installs anything new.
+#        tc-extras boot             the same check, once per boot once the clock is trusted
+#                                  (/etc/hotplug.d/ntp/35-travelcat-extras): up to BOOT_TRIES
+#                                  tries BOOT_GAP s apart while the network is still coming up;
+#                                  "unreachable" is logged on the last try only.
 #        tc-extras install <name>   install one extra the channel offers — the engine's action,
 #                                  behind the physical admin grant
 #        tc-extras remove <name>    remove an installed extra
@@ -56,6 +59,8 @@ MAX_UNPACKED=16384
 LOG_MAX=64                         # KiB of log kept in tmpfs
 FDEFAULT='{"schema":1,"installed":{},"seen":null,"seen_at":null,"last_check":null,"outcome":null,"problem":null,"action":null}'
 TAB=$(printf '\t')
+BOOT_TRIES=3                        # the boot check's ladder: the first trusted clock can precede working DNS
+BOOT_GAP=${TC_EXTRAS_BOOT_GAP:-60}  # seconds between tries (bench 2026-12-19: 30 s after ONLINE was too early)
 
 now() { date +%s; }
 cfg() { uci -q get "travelcat.config.$1" 2>/dev/null; }
@@ -308,7 +313,7 @@ do_check() {   # -> RC: ok | unreachable | unsigned | insecure | malformed
 	RC=insecure
 	url_ok "$base" || { log "refused: extras channel '$base' is not https"; return 0; }
 	RC=unreachable
-	fetch_manifest "$base" || { RC=$FETCH; [ "$RC" != unreachable ] || log "check: the extras channel is unreachable"; return 0; }
+	fetch_manifest "$base" || { RC=$FETCH; return 0; }
 	RC=malformed
 	manifest_ok "$m" || { log "refused: the extras manifest is malformed"; return 0; }
 	RC=ok
@@ -321,6 +326,7 @@ do_check() {   # -> RC: ok | unreachable | unsigned | insecure | malformed
 }
 cmd_check() {
 	do_check
+	[ "$RC" != unreachable ] || log "check: the extras channel is unreachable"
 	record_check
 }
 do_install() {   # $1 = name: from a fresh manifest — or, the channel being away, from the last one this cat verified
@@ -371,6 +377,22 @@ check)
 	publish checking
 	cmd_check
 	finish 0 ;;
+boot)
+	n=0
+	while :; do
+		n=$((n + 1))
+		lock
+		st_load
+		publish checking
+		do_check
+		[ "$RC" = unreachable ] && [ "$n" -lt "$BOOT_TRIES" ] || break
+		exec 9>&-   # nothing is held between tries: a check from the PWA is never blocked by the ladder
+		publish ""
+		sleep "$BOOT_GAP"
+	done
+	[ "$RC" != unreachable ] || log "check: the extras channel is unreachable"
+	record_check
+	finish 0 ;;
 install)
 	name_ok "${2:-}" || { echo "usage: tc-extras install <name>" >&2; exit 2; }
 	lock
@@ -386,6 +408,5 @@ remove)
 cron) cmd_cron ;;
 status) cmd_status ;;
 *)
-	echo "usage: tc-extras [check|install <name>|remove <name>|cron|status]" >&2; exit 2
-;;
+	echo "usage: tc-extras [boot|check|install <name>|remove <name>|cron|status]" >&2; exit 2;;
 esac

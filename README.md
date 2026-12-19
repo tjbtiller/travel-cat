@@ -123,9 +123,11 @@ Release helpers: `tools/bump-version.sh`, `tools/ota-keygen.sh`, `tools/publish-
 - `tools/build-image.sh` copies the selected identity into the image's read-only overlay. On
   first boot — and again after a factory reset — the board hook and uci-defaults scripts apply
   hostname, LAN address (`192.168.77.1/24`), the local `travel.cat` name, and open AP SSIDs.
-- **No secrets in git:** no Wi-Fi PSK is generated or baked, and no root password is placed in
-  the image. Set the root password on the device with `passwd` after first boot; a factory reset
-  clears it again.
+- **No secrets in git:** no Wi-Fi PSK is generated or baked, and no root password exists. Root
+  access is key-only: dropbear has password auth off, and `/etc/dropbear/authorized_keys` is
+  exactly the owner public key(s) tracked in `files/etc/travelcat/owner-ssh.pubkey`. The image
+  re-establishes that itself on first boot, after a factory reset and after every keep-settings
+  upgrade (`files/etc/uci-defaults/63-travelcat-root`; docs/FLASH-CHEAT.md §4).
 - The default regulatory country is `US`; adjust the board hook and rebuild if a different
   country is required.
 

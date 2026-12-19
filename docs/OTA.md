@@ -228,10 +228,10 @@ package config file the device changed, and unpacks that archive on the new ROM.
 | Survives | How |
 |---|---|
 | cat name, SSIDs, open AP, LAN address, `travel.cat` | the unit identity (`unit.conf`/`unit.json`) is now in keep.d too; `board.d` prefers a kept `unit.conf` over a public-image `identity-override.conf`, and re-applies it when `board.json` is regenerated |
-| per-unit identity across a public-identity OTA | `/etc/travelcat/unit.conf`, `/etc/travelcat/unit.json` (in our keep.d): a real-identity unit stays real when adopting a `--public-identity` build; a fresh public image is generic |
+| per-unit identity across a public-identity OTA | `/etc/travelcat/unit.conf`, `/etc/travelcat/unit.json` (in our keep.d): a real-identity unit stays real when adopting a `--public-identity` build; a fresh public image is generic. **Boundary:** that is the keep path only — a true factory reset (`firstboot`/`jffs2reset`) wipes the overlay, keep.d included, and the public-identity image then re-arms **generic** (`Unit A express`). Only a real-identity ROM is reset-proof (FLASH-CHEAT §7) |
 | joined networks and their keys | `/etc/config/wireless`, `/etc/config/travelmate` (all of `/etc/config/` is in base-files' keep list) |
 | DNS profile, tier, family name, night mode, walkthrough flag, auto-update switch | `/etc/config/travelcat` |
-| the root password, dropbear keys, authorized keys | `/etc/shadow`, `/etc/dropbear/` (base-files / dropbear keep lists) |
+| the root password field, dropbear host keys | `/etc/shadow`, `/etc/dropbear/` (base-files / dropbear keep lists) — and then `63-travelcat-root` asserts the root posture on top of whatever came back: password auth off, a kept blank root password locked, `authorized_keys` replaced by the image's owner key list (FLASH-CHEAT §4) |
 | an update in flight, withdrawn builds | `/etc/travelcat/ota-state.json` (ours: `files/lib/upgrade/keep.d/travelcat`) |
 | desired storage/library flags | `/etc/travelcat/storage-state.json` (re-asserted after an extroot pivot) |
 | services the user switched off | `sysupgrade` writes `10_disable_services` into the archive |
@@ -260,8 +260,9 @@ a new ROM's `/etc/config/firewall` never reaches an upgraded unit. So:
 doubled on every upgrade; `60-travelcat-identity` now takes it out first.)
 
 **Also closed:** `unit.json` carries no `root_password`, and `gen-identity.sh` no longer generates
-or stores that field; root is blank at first boot and set per unit on the bench. Publishing a
-release refuses an image without a version stamp, and no image carries a password any more.
+or stores that field. No image carries a password, and none needs a bench `passwd` either: root
+has no password at all and SSH is key-only, asserted by `63-travelcat-root` on every first boot
+(FLASH-CHEAT §4). Publishing a release refuses an image without a version stamp.
 
 ## 5. API contract (for the PWA)
 
@@ -367,7 +368,7 @@ end-to-end test (§9) is for, and why the first upstream bump is worth watching 
    `tools/ota-keygen.sh --force`, then rebuild — and every cat already flashed would need the
    new image by cable, so do it before the first OTA-capable image leaves the bench.
 4. **First OTA-capable image by cable, once per cat** (the image on the units today has no
-   updater): FLASH-CHEAT §3, then `passwd`, the walkthrough, and the joined network again —
+   updater): FLASH-CHEAT §3, then the walkthrough, and the joined network again —
    or `sysupgrade -v` keeping settings, which works between two Travel Cat images of the same
    identity (§4). From then on, never a cable for an update.
 5. **`tools/watch-upstream.sh --check-only`** once by hand (prints the pin and the newest
@@ -440,14 +441,14 @@ cat by a reverse ssh tunnel, signed with the real key, nothing published. Baseli
 `202612182019` → candidate `202612182020` **passed on real hardware**: `outcome: "updated"`,
 post-boot health `ok`, config kept, `ota_url` restored. The AP-health fix (`4c639ef`; `tc-ota
 health` reads netifd's real radio `up` + enabled `config.mode == "ap"` shape) ships in builds
-≥ `202612182019` and is carried into the current final `202612190038`; the earlier
+≥ `202612182019` and is carried into the current final `202612190453`; the earlier
 `202612181802` failure and hand-off/exit-status fixes are closed. `simulate-ota.sh` (**150/0**)
 covers the gates, hand-off agreement, health/rollback and keep-config paths.
 
 **Still owed — regression re-verification, not an open fix.** Restage and rerun the hardware E2E
-against the `202612190038` baseline, candidate at next release (the earlier `202612182232` →
-`202612182233` restage already ran the in-sim `selftest-abort.sh` at **50/0**). The harness tails the updater's log over ssh during
-the attempt (`logs/updater-*.log`; `/var/run/travelcat/ota.log` is tmpfs and gone after a
+before the next release: baseline = the build under test at next release, candidate = its successor
+(neither stamped until that build exists; the earlier `202612182232` → `202612182233` restage
+already ran the in-sim `selftest-abort.sh` at **50/0**). The harness tails the updater's log over ssh during the attempt (`logs/updater-*.log`; `/var/run/travelcat/ota.log` is tmpfs and gone after a
 reboot) and runs the no-risk `sysupgrade -b -` first (the settings backup a real flash writes
 before anything).
 
@@ -458,7 +459,7 @@ into chat.
 
 **0 · Before.** On unit A: `cat /etc/travelcat/version.json`, `uci show travelmate`,
 `uci get travelcat.config.{dns_profile,tier,family_name,walkthrough_done}`, both AP SSIDs, and
-confirm ssh as root with the operator's password and the joined uplink coming back after a
+confirm ssh as root with the owner key and the joined uplink coming back after a
 reboot. Keep a cable on the LAN port for the whole test.
 
 **1 · Manual install (the PWA's path).** Publish a build one step newer than the unit's:
@@ -469,7 +470,7 @@ build. `curl -s -X POST 'http://127.0.0.1/cgi-bin/tc-api?op=ota.install'`, then 
 watch `logread -f | grep -E 'tc-ota|upgrade'`: download, sha256, `-T`, "Commencing upgrade".
 The unit reboots in ~90 s and is back in ~3 min.
 
-*Pass:* same SSID (still open), same cat name, the root password still works, the joined
+*Pass:* same SSID (still open), same cat name, the owner key still logs in, the joined
 uplink is back without touching anything, `walkthrough_done` still 1, DNS profile and family
 name unchanged, `version.json` = the new build, `jq .ota` → `outcome: "updated"`,
 `last_applied` set, `problem: null`; `cat /etc/travelcat/ota-state.json` has `pending: null`.

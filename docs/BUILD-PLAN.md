@@ -12,7 +12,7 @@ the runbook.
 2. Approve uplink seeding: a unit can get a known home SSID pre-seeded as a priority-1 `home`
    uplink, or the user can join it in the walkthrough.
 3. Approve DNS default (AdGuard) and the five-profile list (DESIGN §3).
-4. Approve admin model (slider physical grant; root password on a private operator record).
+4. Approve admin model (slider physical grant; root access is the owner SSH key — no root password, FLASH-CHEAT §4).
 5. Print supplies: A6 paper or card stock, color printer test page.
 
 > **APs ship OPEN:** `encryption=none`, no key, `ieee80211w=0`; no Wi-Fi PSK is generated or
@@ -49,9 +49,9 @@ the runbook.
       Package list is finalized on the bench (first boot decides); budget ~200 KiB each,
       16 MiB flash leaves plenty with LuCI included.
 - [ ] Generate identities: `tools/gen-identity.sh` → writes `identities/unit-{A,B}.json`
-      (SSIDs from the chosen names, no Wi-Fi PSK — APs open, random root-password suggestion).
-      **Print the private record** (root passwords) or store in a password manager; setup cards
-      get only what setup-card.md specifies.
+      (SSIDs from the chosen names, no Wi-Fi PSK — APs open; no root password exists).
+      **Keep the owner SSH key safe** (`files/etc/travelcat/owner-ssh.pubkey` is its public half);
+      setup cards get only what setup-card.md specifies.
 - [ ] Build per-unit images with identity baked in (`tools/build-image.sh all`).
 
 ## Phase 1 — flash Unit A
@@ -59,8 +59,8 @@ the runbook.
 > Bench card with every command, expected output and fallback: **`docs/FLASH-CHEAT.md`**.
 > Notes against the steps below: hop 2 is `sysupgrade -n -F` (force once); the Travel Cat image
 > is flashed with `sysupgrade -n` over ssh — keep-settings **must** be off, or the stock config
-> comes back on top of the new image; the root password is set by hand right after first boot
-> (`passwd`), nothing baked.
+> comes back on top of the new image; root access is key-only from first boot on
+> (`63-travelcat-root`) — nothing to set by hand.
 
 1. Stock web UI: connect laptop to stock wifi `Cudy-…` or LAN port; open
    `http://192.168.10.1` (password `admin`) → Upgrade Firmware → `TR1200-OpenWRT-Flash.bin`

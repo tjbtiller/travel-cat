@@ -112,7 +112,9 @@ echo "$name $*" >> "$M/log"
 		else
 			mkdir -p "$M/pids"; : > "$M/pids/$d"   # the daemon, as the pidof shim sees it (qemu renames real ones)
 		fi
-		[ "$name" = minidlna ] && [ -f "$M/leak-marker" ] && { ( sleep 1; rm -f /var/run/travelcat/media.svc/minidlna ) & } ;;
+		# the leak fixture: 3 s later the daemon is alive but its marker is gone (long enough for at least
+		# one engine pass to see it running first: a pass takes over a second under qemu)
+		[ "$name" = minidlna ] && [ -f "$M/leak-marker" ] && { ( sleep 3; rm -f /var/run/travelcat/media.svc/minidlna ) & } ;;
 	stop)
 		d=$name
 		case $name in minidlna) d=minidlnad ;; ksmbd) d=ksmbd.mountd ;; esac
@@ -2036,10 +2038,17 @@ scenario_library() {   # Library MVP: offer/format/active/upload/index/missing/r
   at_state "lighttpd whose modules do not load is never reported as webdav" 8 '.storage.library.services.webdav == false and .storage.library.services.smb == true'
   has "…and says why" 1 grep -q 'tc-media service not started: lighttpd config does not load' "$LOG"
   rm -f "$MOCK/lighttpd-broken"; touch "$MOCK/webdav-dead"; touch "$MOCK/leak-marker"
-  console wd1 '/usr/bin/tc-media stop; /usr/bin/tc-media sync; echo rc=$?'
+  n0=$(log_count 'tc-media service not serving: lighttpd')
+  console wd1 '/usr/bin/tc-media stop; TC_MEDIA_LIGHTTPD_SETTLE=2 /usr/bin/tc-media sync; echo rc=$?'   # 2 s here; the device waits 20
   has "…the config test asked lighttpd itself (lighttpd -tt)" 1 grep -q '^lighttpd -tt' "$LOG"
   at_state "lighttpd that starts but does not serve /dav is not webdav either" 8 '.storage.library.services.webdav == false'
   has "…and the endpoint probe was made" 1 grep -q 'tc-media service not serving: lighttpd' "$LOG"
+  ck "…once: it waited the settle window, then said it a single time" "$(( $(log_count 'tc-media service not serving: lighttpd') - n0 ))" 1
+  n1=$(log_count 'tc-media service not serving: lighttpd')
+  # …but slow is not dead: on a cold boot lighttpd answers seconds late (bench 2026-12-19, two false
+  # warnings) — the device's 20 s window waits for it and says nothing
+  console wd1b 'touch /tc-sim/mock/webdav-dead; ( sleep 3; rm -f /tc-sim/mock/webdav-dead ) & /usr/bin/tc-media stop; /usr/bin/tc-media sync; echo "warned=$(( $(grep -c "tc-media service not serving: lighttpd" /tc-sim/mock/log) - '"$n1"' )) marker=$([ -f /var/run/travelcat/media.svc/lighttpd ] && echo yes || echo no)"'
+  ck "a lighttpd that answers 3 s late is serving: no warning, marker kept" "$(echo "$OUT" | tail -n 1)" "warned=0 marker=yes"
   rm -f "$MOCK/webdav-dead"
   console wd2 '/usr/bin/tc-media stop; /usr/bin/tc-media sync; echo rc=$?'
   at_state "a serving lighttpd is webdav again" 8 '.storage.library.services.webdav == true and .storage.library.services.dlna == true'
@@ -2047,7 +2056,7 @@ scenario_library() {   # Library MVP: offer/format/active/upload/index/missing/r
 
   # eject: minidlna holds files.db on the stick (umount = EBUSY while it lives); a daemon alive without
   # its marker still has to go first
-  console leak 'sleep 2; echo "marker=$([ -f /var/run/travelcat/media.svc/minidlna ] && echo yes || echo no) alive=$(pidof minidlnad >/dev/null 2>&1 && echo yes || echo no)"'
+  console leak 'sleep 4; echo "marker=$([ -f /var/run/travelcat/media.svc/minidlna ] && echo yes || echo no) alive=$(pidof minidlnad >/dev/null 2>&1 && echo yes || echo no)"'
   ck "minidlna runs without its marker (the leak fixture)" "$OUT" "marker=no alive=yes"
   rm -f "$B/tmp/run/travelcat/admin.token"
   cgi e1 library.disable '{}'
@@ -2219,6 +2228,28 @@ scenario_extras_channel() {   # the private signed extras channel (tc-extras): t
   has "…and it restored the extra the offline pass could not" 40 test -f "$B/root/usr/lib/travelcat/extras/demo/lib.sh"
   console c1 '/usr/bin/tc-extras cron; /usr/bin/tc-extras cron; crontab -l | grep -c -E "^[0-9]{1,2} 04 \* \* \* /usr/bin/tc-extras check$"; sh -n /etc/init.d/tc-extras && echo init-ok'
   ck "the nightly line: an hour after the firmware's, exactly once; the init script parses" "$(echo "$OUT" | tail -n 2 | tr '\n' ' ')" "1 init-ok "
+
+  # …and when the network is still coming up behind the first trusted clock (bench 2026-12-19: unreachable
+  # 30 s after ONLINE, fine two minutes later): the boot check is a ladder — three tries a minute apart on
+  # the device, 3 s here — and "unreachable" is only said after the last one
+  : > "$MOCK/extras-offline"
+  n0=$(log_count 'curl .*travelcat/extras/manifest.json$'); u0=$(log_count 'channel is unreachable')
+  console k0 'rm -f /var/run/travelcat/extras.bootcheck; TC_EXTRAS_BOOT_GAP=3 ACTION=step stratum=2 /etc/hotplug.d/ntp/35-travelcat-extras'
+  has "boot, network not ready: the first try is made at once" 5 count_reaches 'curl .*travelcat/extras/manifest.json$' $((n0 + 1))
+  sleep 1
+  ck "…and that first miss is not logged as unreachable while tries remain" "$(log_count 'channel is unreachable')" "$u0"
+  has "…three tries in all, then it is said once" 60 bash -c "test \$(( \$(grep -c 'curl .*travelcat/extras/manifest.json\$' '$LOG') - $n0 )) -ge 3 -a \$(( \$(grep -c 'channel is unreachable' '$LOG') - $u0 )) -eq 1"   # three tries are slow under qemu
+  has "…the status is current and idle again" 10 jq -e '.outcome == "unreachable" and .busy == null' "$RUNH/extras-channel.json"
+  # …the network arriving between two tries: the next one reaches the channel, nothing is ever called unreachable
+  console w3 'rm -rf /usr/lib/travelcat/extras/demo /etc/travelcat/extras/demo /www/travelcat/extras/demo'   # as a firmware update leaves it
+  n1=$(log_count 'curl .*travelcat/extras/manifest.json$'); u1=$(log_count 'channel is unreachable')
+  console k1 'rm -f /var/run/travelcat/extras.bootcheck; TC_EXTRAS_BOOT_GAP=3 ACTION=step stratum=2 /etc/hotplug.d/ntp/35-travelcat-extras'
+  has "network arriving mid-ladder: try 1 misses" 5 count_reaches 'curl .*travelcat/extras/manifest.json$' $((n1 + 1))
+  sleep 1.5; rm -f "$MOCK/extras-offline"
+  has "…try 2 reaches the channel and restores the extra" 20 test -f "$B/root/usr/lib/travelcat/extras/demo/lib.sh"
+  has "…recorded ok, idle again" 10 jq -e '.outcome == "ok" and .busy == null' "$RUNH/extras-channel.json"
+  ck "…exactly two tries" "$(( $(log_count 'curl .*travelcat/extras/manifest.json$') - n1 ))" 2
+  ck "…and no try was called unreachable" "$(log_count 'channel is unreachable')" "$u1"
 
   # the channel's address: uci overrides the baked default, and only a signed manifest may move it
   console u1 'uci set travelcat.extras.url=https://elsewhere.invalid/travelcat/extras; uci commit travelcat; chmod 644 /etc/config/travelcat; /usr/bin/tc-extras check; echo "$(jq -r .outcome /var/run/travelcat/extras-channel.json) $(uci -q get travelcat.extras.url)"'

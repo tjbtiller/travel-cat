@@ -22,6 +22,10 @@
 set -u
 
 RUN=${TC_RUN:-/var/run/travelcat}
+# Seconds the WebDAV endpoint gets to answer after lighttpd was started before it is declared
+# not serving. Whole seconds: this BusyBox's sleep takes no fractions (bench 2026-12-19: the old
+# loop's `sleep 0.5` failed on the spot, so two passes gave up at once while lighttpd still started)
+LIGHTTPD_SETTLE=${TC_MEDIA_LIGHTTPD_SETTLE:-20}
 MEDIA_LOG_TAG=tc-media
 # shellcheck source=/dev/null
 . /usr/lib/travelcat/storage.sh
@@ -299,10 +303,17 @@ svc_stop() {
 	while svc_alive "$1" && [ "$n" -lt 30 ]; do sleep 0.2; n=$((n + 1)); done
 	log "service stopped: $1"
 }
-svc_verify_lighttpd() {   # the marker means "serving": drop it when the endpoint never came up
-	local n=0
+svc_verify_lighttpd() {   # the marker means "serving": drop it when the endpoint stayed silent through the settle window
+	local t0
 	svc_running lighttpd || return 0
-	while ! webdav_answers && [ "$n" -lt 4 ]; do sleep 0.5; n=$((n + 1)); done
+	t0=$(now_s)
+	# A cold boot is slow to answer: lighttpd's modules come off a squashfs that SMB and DLNA are
+	# reading at the same time. Asked once a second for LIGHTTPD_SETTLE seconds; the first answer
+	# ends the wait.
+	while ! webdav_answers; do
+		[ $(( $(now_s) - t0 )) -lt "$LIGHTTPD_SETTLE" ] || break
+		sleep 1
+	done
 	webdav_answers && return 0
 	rm -f "$(svc_marker lighttpd)"
 	log "service not serving: lighttpd (WebDAV endpoint did not answer on port 8081)"

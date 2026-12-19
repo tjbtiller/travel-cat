@@ -4,7 +4,7 @@
 # A static tree on this laptop (channel/, loopback only) + a reverse ssh tunnel, so the cat
 # sees it on ITS own loopback: tc-ota takes plain http from 127.0.0.1 only, and nothing is
 # published anywhere. Without TC_E2E_GO=yes it brings up the laptop half and stops; with it,
-# it opens the ssh master (one root-password prompt) and proves the cat can fetch the manifest.
+# it opens the ssh master (the owner SSH key the image bakes) and proves the cat can fetch the manifest.
 # This script changes nothing on the cat; if it fails halfway it closes what it opened.
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
@@ -19,7 +19,7 @@ ck "…its bytes are what was staged" "$(curl -s "http://127.0.0.1:$PORT/v$CAND/
 ck "…and the baseline release is there for a rollback" "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/v$BASE/manifest.json")" 200
 if [[ ${TC_E2E_GO:-} != yes ]]; then
   ((FAIL)) && { stop_server; exit 1; }
-  say "laptop side is up (pid $(cat "$SD/.http.pid")). The tunnel needs unit A's root password; rerun with TC_E2E_GO=yes to open it."
+  say "laptop side is up (pid $(cat "$SD/.http.pid")). The tunnel needs the owner SSH key the image bakes; rerun with TC_E2E_GO=yes to open it."
   exit 0
 fi
 tunnel

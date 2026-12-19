@@ -370,7 +370,10 @@ free, 580 MHz single core; measured on unit A):
   Allow-Ping, Allow-IGMP, Allow-ICMPv6-Forward and IPSec/ISAKMP removed. Defaults:
   `syn_flood=1`, `drop_invalid=1`, `tcp_syncookies=1`, software `flow_offloading=1`
   (§2.4). No UPnP (package absent). Admin + PWA stay LAN-only: uhttpd listens on
-  0.0.0.0:80 but the wan zone input REJECTs; dropbear is bound to `lan`.
+  0.0.0.0:80 but the wan zone input REJECTs; dropbear is bound to `lan` and is key-only — password
+  auth off, no root password exists, `/etc/dropbear/authorized_keys` is exactly the owner key list
+  the image bakes (`63-travelcat-root`, re-asserted after every first boot and keep-settings
+  upgrade; FLASH-CHEAT §4).
 - **DNS lock:** `dns_lock_tcp`/`dns_lock_udp` redirects DNAT all LAN port-53 traffic
   to the router's dnsmasq (nft redirect, both families); `block_dot` rejects LAN
   TCP/UDP 853 (DNS-over-TLS) to any destination. DNS-over-HTTPS on 443 cannot be
@@ -443,8 +446,8 @@ Full design, schema, contract and procedures: `docs/OTA.md`.*
 - **Nothing flashes unverified.** Signature against the key in ROM; build newer than the
   running one, never one this cat rolled back from; the board matches; size and sha256 as
   signed; `sysupgrade -T` (the image's own validator). `sysupgrade` then runs **keeping the
-  configuration** — never `-n`, never `-F`: cat name, joined networks and their keys, the
-  root password, every setting survive (the keep list is exactly `/etc/config/travelcat` and
+  configuration** — never `-n`, never `-F`: cat name, joined networks and their keys, every
+  setting survive (the keep list is exactly `/etc/config/travelcat` and
   `/etc/travelcat/ota-state.json`; identity and stamp live in ROM).
 - **Never mid-trip, never surprising.** The nightly pass waits for a synced clock, runs in the
   quiet hour (default 03:00 local, a minute of its own plus 0–9 random minutes), and skips a

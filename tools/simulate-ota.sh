@@ -579,6 +579,7 @@ uci set wireless.trm_uplink1.key='hotel-psk-123'
 uci set wireless.trm_uplink1.disabled=1
 uci commit wireless
 sed -i 's|^root:[^:]*:|root:$1$abc$xyzhash:|' /etc/shadow
+uci set dropbear.@dropbear[0].PasswordAuth='on'; uci set dropbear.@dropbear[0].RootPasswordAuth='on'; uci commit dropbear   # the older image's default
 rm -f /etc/rc.d/S20https-dns-proxy
 jq -n '{schema:1,pending:{target:2,from:1,started:1,boots:1,rollback:false},blocked:[],seen:null,last_check:5,last_applied:null,last_applied_version:null,outcome:null,problem:null}' > /etc/travelcat/ota-state.json
 # … and an extra it added from the private channel: the RECORD is the cat's (kept); the files are
@@ -587,6 +588,14 @@ jq -n '{schema:1,installed:{demo:{version:"1.0.0",sha256:"0123456789abcdef012345
 jq -n '{schema:1,storage_enabled:true,library_enabled:true}' > /etc/travelcat/storage-state.json
 mkdir -p /usr/lib/travelcat/extras/demo /etc/travelcat/extras/demo && echo x > /usr/lib/travelcat/extras/demo/lib.sh && echo y > /etc/travelcat/extras/demo/demo.conf
 /sbin/sysupgrade -b /tc-sim/mock/sysupgrade.tgz   # the image's real one, not the recording shim
+EOF
+  cat > "$B/old-image.sh" <<'EOF'
+# a cat on an image older than 63-travelcat-root — blank root, password auth on, a key a bench session
+# added by hand (this root already carries the posture, so the old state is written out) — then the backup
+sed -i 's|^root:[^:]*:|root::|' /etc/shadow
+printf 'ssh-ed25519 AAAAa-bench-session-added-this-key bench\n' > /etc/dropbear/authorized_keys
+uci set dropbear.@dropbear[0].PasswordAuth='on'; uci set dropbear.@dropbear[0].RootPasswordAuth='on'; uci commit dropbear
+/sbin/sysupgrade -b /tc-sim/mock/sysupgrade.tgz
 EOF
   cat > "$B/reboot.sh" <<'EOF'
 # the first boot after an upgrade: board.json is regenerated, the radios come back, every
@@ -610,6 +619,9 @@ echo "profile=$(uci -q get travelcat.config.dns_profile) $(uci -q get travelcat.
 echo "sta=$(uci -q get wireless.trm_uplink1.ssid)/$(uci -q get wireless.trm_uplink1.key)"
 echo "uplink=$(uci -q get travelmate.hilton.ssid)/$(uci -q get travelmate.hilton.enabled)"
 echo "shadow=$(grep -c '^root:$1$abc$xyzhash:' /etc/shadow)"
+echo "rootpw=$(awk -F: '$1 == "root" { print ($2 == "" ? "blank" : ($2 ~ /^\*/ ? "locked" : "set")); exit }' /etc/shadow)"
+echo "pwauth=$(uci -q get dropbear.@dropbear[0].PasswordAuth)/$(uci -q get dropbear.@dropbear[0].RootPasswordAuth)"
+echo "akeys=$(cmp -s /etc/travelcat/owner-ssh.pubkey /etc/dropbear/authorized_keys && echo image-list || echo other)/$(ls -l /etc/dropbear/authorized_keys | cut -c1-10)"
 echo "travelcat_dns=$(uci -q get dhcp.@dnsmasq[0].address | grep -o '/travel.cat/192.168.77.1' | wc -l)"
 echo "build=$(jq -r .build_id /etc/travelcat/version.json)"
 echo "key=$(sed -n 2p /etc/travelcat/ota.pubkey | cut -c1-16)"
@@ -631,6 +643,8 @@ EOF
   ck "the user's settings" "$(ev profile)" "quad9 basic The Smiths 1 0 1"
   ck "the joined network, key included" "$(ev sta)/$(ev uplink)" "Hilton Honors/hotel-psk-123/Hilton Honors/1"
   ck "the root password" "$(ev shadow)" 1
+  ck "…SSH is key-only again although the kept dropbear config allowed passwords" "$(ev pwauth)" off/off
+  ck "…and authorized_keys is the new image's owner list, whatever the kept one held" "$(ev akeys)" image-list/-rw-------
   ck "travel.cat exactly once, although the uci-defaults ran again" "$(ev travelcat_dns)" 1
   ck "version, key and pending marker are the NEW image's" "$(ev build) $(ev key) $(ev pending)" \
      "$(( mine + 100 )) NEW-ROM-KEY {\"target\":2,\"from\":1,\"started\":1,\"boots\":1,\"rollback\":false}"
@@ -640,6 +654,15 @@ EOF
   ck "every uci-defaults script of the new ROM ran again and was consumed" "$(ev defaults)" "[]"
   ck "…the schema stamp lives in the kept config" "$(ev schema)" 2
   ck "a service the owner switched off stays off" "$(ev doh_link)" no
+
+  # What every cat ran before 63-travelcat-root: a blank root password, password auth on, a key a bench
+  # session added by hand. preinit restores exactly that over the new ROM, before uci-defaults run.
+  fresh; run_script "$B/root" "$B/old-image.sh"
+  newrom $(( mine + 100 )) NEW-ROM-KEY; tar -xzf "$B/mock/sysupgrade.tgz" -C "$B/rom"
+  run_script "$B/rom" "$B/reboot.sh" --ro-bind "$WORK/radios.json" /inputs-radios.json
+  ck "a kept BLANK root password does not come back: locked" "$(ev rootpw)" locked
+  ck "…the kept password-enabled dropbear is key-only again" "$(ev pwauth)" off/off
+  ck "…and a hand-added key is not the image's: gone" "$(ev akeys)" image-list/-rw-------
 
   fresh; printf '/etc/travelcat\n' > "$B/root/lib/upgrade/keep.d/travelcat"   # the keep list this replaces
   run_script "$B/root" "$B/configure.sh"
@@ -723,15 +746,17 @@ EOF
   ck "post-upgrade cat_name/display_name stay real (unit.json/conf kept)" "$(ev cat) $(ev api) $(ev unit_ssid)" "$old_cat $old_cat $old_ssid"
   ck "the generic override is present but did not win over the kept real unit.conf" "$(ev override)" "Unit A express"
 
-  # factory reset after the OTA: fresh public ROM + kept real identity files + generic override present
+  # the kept real identity files are still in place when the config is regenerated on the public ROM
+  # (that is a keep-settings upgrade again — NOT a factory reset: that wipes /etc/travelcat with the
+  # rest of the overlay, and a public-identity image then re-arms generic; docs/OTA.md §4)
   mkdir -p "$B/kept-identity"
   cp -a "$B/rom-public/etc/travelcat/unit.conf" "$B/rom-public/etc/travelcat/unit.json" "$B/kept-identity/"
   newrom_public "$new" NEW-PUBLIC-KEY
   cp -a "$B/kept-identity/unit.conf" "$B/kept-identity/unit.json" "$B/rom-public/etc/travelcat/"
   run_script "$B/rom-public" "$B/id-reset.sh" --ro-bind "$WORK/radios.json" /inputs-radios.json
-  ck "factory-reset-after-OTA re-arms the kept real hostname + SSID (override ignored)" "$(ev host)/$(ev ssid)" "$old_host/$old_ssid/$old_ssid"
-  ck "factory-reset-after-OTA keeps cat_name/display_name real" "$(ev cat) $(ev unit_ssid)" "$old_cat $old_ssid"
-  ck "public override is present but the kept real unit.conf wins after reset" "$(ev override)" "Unit A express"
+  ck "config regenerated with the kept identity files: real hostname + SSID, override ignored" "$(ev host)/$(ev ssid)" "$old_host/$old_ssid/$old_ssid"
+  ck "…cat_name/display_name stay real (unit.json/conf kept)" "$(ev cat) $(ev unit_ssid)" "$old_cat $old_ssid"
+  ck "the generic override is present but the kept real unit.conf still wins" "$(ev override)" "Unit A express"
 }
 
 ask() { guest "$1"; echo "$OUT"; }   # ask <command>: its output (guest keeps it in OUT for the assertions)
