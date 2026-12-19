@@ -13,6 +13,7 @@
 #   tools/simulate-firstboot.sh boot <image.bin> [identity.tar.gz]   first boot of that image
 #   tools/simulate-firstboot.sh validate <image.bin>...              official 25.12.6 sysupgrade validator
 #   tools/simulate-firstboot.sh http <image.bin>                     boot, then serve it with its own uhttpd
+#   tools/simulate-firstboot.sh ownerlogin [image.bin...]            its own dropbear, logged into per owner key type
 #   tools/simulate-firstboot.sh public-identity                      stage-only normal vs public-identity overlays + boot both
 #   tools/simulate-firstboot.sh all                                  everything, on images/ as built
 #   (generic = the channel image: public identity in ROM; plus its identity-tar and no-identity cases)
@@ -204,6 +205,7 @@ ck "no root password: the blank field is now a lock token" "$(awk -F: '$1 == "ro
 ck "/etc/shadow is still 0600 after the lock" "$(ls -l /etc/shadow | cut -c1-10)" "-rw-------"   # the image's BusyBox has no stat applet
 ck "dropbear offers no password auth" "$(uci -q get dropbear.@dropbear[0].PasswordAuth)/$(uci -q get dropbear.@dropbear[0].RootPasswordAuth)" off/off
 ck "root ssh is the image's owner key list, exactly (0600, nothing added)" "$(cmp -s /etc/travelcat/owner-ssh.pubkey /etc/dropbear/authorized_keys && echo same || echo differs)/$(ls -l /etc/dropbear/authorized_keys | cut -c1-10)/$(grep -c '^ssh-' /etc/dropbear/authorized_keys)" "same/-rw-------/$(grep -c '^ssh-' /etc/travelcat/owner-ssh.pubkey)"
+ck "an RSA key is among them (the image's dropbear verifies RSA only: an ed25519-only list is a cat with no way in)" "$([ "$(grep -c '^ssh-rsa ' /etc/dropbear/authorized_keys)" -ge 1 ] && echo yes || echo no)" yes
 ck "firewall software flow offload on, hw off" "$(uci -q get firewall.@defaults[0].flow_offloading)/$(uci -q get firewall.@defaults[0].flow_offloading_hw)" "1/0"
 ck "hardened forwardings (kill-switch toggles)" "$(uci -q get firewall.lan_wan.enabled)/$(uci -q get firewall.lan_vpn.enabled)" "1/0"
 ck "vpn zone present" "$(uci -q get firewall.zone_vpn.name)/$(uci -q get firewall.zone_vpn.masq)" "vpn/1"
@@ -419,6 +421,77 @@ do_http() {  # <image> — boot it, then serve with the image's own uhttpd; curl
   [ "$bad" -eq 0 ]
 }
 
+do_ownerlogin() {  # <image>... — does the image let the owner in? Its own dropbear runs in the sandbox the way it
+                   # runs on the cat (key-only: -s -g) and its own dbclient logs in with a throwaway key of every
+                   # TYPE the image's owner list bakes. The laptop's private halves are OpenSSH format, which
+                   # dbclient cannot read: those are proved on the cat (e2e/run-e2e.sh owner-login). A type the
+                   # image cannot verify is said, not failed — the list may carry one for a build that can — but
+                   # none verified is what locked the owner out on 2026-12-19, and fails. The RSA host key is made
+                   # by the image's own dropbearkey (seconds under qemu) and kept for the next run;
+                   # it doubles as the throwaway RSA identity, so there is no second keygen. Host loopback, like `http`.
+  local img name root port out bad=0 list n hk
+  hk=$WORK/ownerlogin/dropbear_rsa_host_key; mkdir -p "$WORK/ownerlogin"
+  for img in "$@"; do
+    name=$(basename "$img" .bin); root="$WORK/ownerlogin/$name"
+    echo "== ownerlogin: $name — the owner key list it bakes, against its own dropbear"
+    extract_rootfs "$img" "$root"
+    list=$root/etc/travelcat/owner-ssh.pubkey
+    n=$(grep -c -v -E '^[[:space:]]*(#|$)' "$list" 2>/dev/null || true); n=${n:-0}
+    if [[ -s $list && $n -gt 0 ]] && out=$(ssh-keygen -lf "$list" 2>&1) && [[ $(wc -l <<<"$out") -eq $n ]]; then
+      echo "  PASS every line of the owner list is a public key:"; sed 's/^/        /' <<<"$out"
+    else echo "  FAIL owner-ssh.pubkey is not a list of public keys ($(tail -n 1 <<<"${out:-no list}")"; bad=$((bad + 1)); continue; fi
+    while :; do port=$(( 20000 + RANDOM % 40000 )); (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null || break; done
+    mkdir -p "$root/etc/dropbear"
+    [[ -s $hk ]] && cp "$hk" "$root/etc/dropbear/dropbear_rsa_host_key"
+    { guest_lib; echo "PORT=$port"; cat <<'EOF'
+umask 077; mkdir -p /var/run /tmp; HOME=/tmp
+if [ ! -s /etc/dropbear/dropbear_rsa_host_key ]; then
+  echo "  (the image's own dropbearkey generates its RSA host key)"
+  /usr/bin/dropbearkey -t rsa -f /etc/dropbear/dropbear_rsa_host_key >/dev/null 2>&1 \
+    || { echo "  FAIL dropbearkey could not generate the host key"; echo "RESULT ownerlogin: pass=0 fail=1"; exit 1; }
+fi
+/usr/sbin/dropbear -p 127.0.0.1:$PORT -s -g -E -P /tmp/dropbear.pid 2>/tmp/dropbear.log &
+i=0; while [ "$(netstat -ltn 2>/dev/null | grep -c ":$PORT ")" -lt 1 ] && [ "$i" -lt 60 ]; do sleep 1; i=$((i + 1)); done   # this BusyBox sleep takes whole seconds
+ck "the image's dropbear listens, key-only (-s -g)" "$(netstat -ltn 2>/dev/null | grep -c ":$PORT ")" 1
+login() {  # login <identity file> → "ok" when the session ran `echo ok`; else dbclient's last word
+  out=$(/usr/bin/dbclient -y -p "$PORT" -i "$1" root@127.0.0.1 'echo ok' 2>&1)
+  if echo "$out" | grep -qx ok; then echo ok; else echo "$out" | tail -n 1 | cut -c1-90; fi
+}
+good=0; inert=0
+for t in $(cut -d' ' -f1 /etc/travelcat/owner-ssh.pubkey | grep -v '^#' | sort -u); do
+  case $t in
+    ssh-rsa)             k=/etc/dropbear/dropbear_rsa_host_key; gen="" ;;   # the host key is an RSA key too
+    ssh-ed25519)         k=/tmp/k-ed25519; gen="-t ed25519" ;;
+    ecdsa-sha2-nistp256) k=/tmp/k-ecdsa; gen="-t ecdsa -s 256" ;;
+    *)                   k=""; gen="" ;;
+  esac
+  if [ -n "$gen" ] && ! /usr/bin/dropbearkey $gen -f "$k" >/tmp/keygen.out 2>&1; then
+    echo "NOTE $t: this image's dropbear cannot verify it ($(head -n 1 /tmp/keygen.out | cut -c1-60)): the line is inert here, kept for a build that can"
+    inert=$((inert + 1)); continue
+  fi
+  if [ -z "$k" ]; then echo "NOTE $t: no throwaway key of this type can be made here — not tested"; inert=$((inert + 1)); continue; fi
+  /usr/bin/dropbearkey -y -f "$k" 2>/dev/null | grep "^$t " > /etc/dropbear/authorized_keys
+  r=$(login "$k")
+  ck "$t: a key of this type, authorized, logs in (the image's dbclient → the image's dropbear)" "$r" ok
+  [ "$r" = ok ] && good=$((good + 1))
+done
+cat /etc/travelcat/owner-ssh.pubkey > /etc/dropbear/authorized_keys; chmod 0600 /etc/dropbear/authorized_keys   # the cat as it boots
+r=$(login /etc/dropbear/dropbear_rsa_host_key)   # a key the image does not authorize: refused by auth, not by a dead port
+case $r in *"No auth methods"*) r=yes ;; *) r="no ($r)" ;; esac
+ck "a key that is not in the image's owner list is refused" "$r" yes
+ck "at least one owner key type the image bakes is verified by its own dropbear" "$([ "$good" -ge 1 ] && echo yes || echo "no: $inert type(s) inert")" yes
+echo "evidence (the dropbear that answered):"; grep -E 'Pubkey auth succeeded|Exit before auth' /tmp/dropbear.log | cut -c1-110 | sed 's/^/    /'
+echo "RESULT ownerlogin: pass=$PASS fail=$FAIL"
+EOF
+    } > "$WORK/guest-ownerlogin.sh"
+    out=$(sandbox "$root" "$WORK/guest-ownerlogin.sh" --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try 2>&1)
+    [[ -s $root/etc/dropbear/dropbear_rsa_host_key ]] && cp "$root/etc/dropbear/dropbear_rsa_host_key" "$hk"
+    sed 's/^/  /' <<<"$out"
+    grep -q 'RESULT ownerlogin: pass=[0-9]* fail=0' <<<"$out" || bad=$((bad + 1))
+  done
+  return "$bad"
+}
+
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
 A=images/travelcat-$OWRT-unit-A-sysupgrade.bin
 B=images/travelcat-$OWRT-unit-B-sysupgrade.bin
@@ -431,6 +504,7 @@ case "${1:-all}" in
   validate) [ $# -ge 2 ] || { echo "usage: $0 validate <image>..." >&2; exit 2; }
            mkdir -p "$WORK"; do_validate "${@:2}" ;;
   http)    mkdir -p "$WORK"; prepare_inputs; do_http "${2:-$A}" ;;
+  ownerlogin) mkdir -p "$WORK"; if [ $# -ge 2 ]; then do_ownerlogin "${@:2}"; else do_ownerlogin "$A" "$B" "$G"; fi ;;
   public-identity) mkdir -p "$WORK"; prepare_inputs; do_identity_profiles ;;
   all)
     mkdir -p "$WORK"; prepare_inputs
@@ -445,9 +519,10 @@ case "${1:-all}" in
     run_guest "$WORK/unit-A/root" "$WORK/guest-reboot.sh" || BAD=$((BAD+1))
     do_validate "$A" "$B" "$G" "$REF" || BAD=$((BAD+1))
     do_http "$A" || BAD=$((BAD+1))
+    do_ownerlogin "$A" "$B" "$G" || BAD=$((BAD+1))
     echo "== simulation: $([ "$BAD" -eq 0 ] && echo GREEN || echo "$BAD step(s) FAILED")"
     [ "$BAD" -eq 0 ]
     ;;
-  *) echo "usage: $0 [boot <image> [identity.tar.gz] | validate <image>... | http <image> | public-identity | all]" >&2; exit 2 ;;
+  *) echo "usage: $0 [boot <image> [identity.tar.gz] | validate <image>... | http <image> | ownerlogin [image...] | public-identity | all]" >&2; exit 2 ;;
 esac
 fi

@@ -15,7 +15,8 @@
 #    never SSH.
 # 3. /etc/dropbear/authorized_keys becomes exactly /etc/travelcat/owner-ssh.pubkey — the image's
 #    owner keys (ROM, never kept, so the next image rotates them). Not a merge: a kept or
-#    hand-added key that is not the image's goes.
+#    hand-added key that is not the image's goes. The list must hold an RSA key: this image's
+#    dropbear verifies RSA (rsa-sha2-256) only, so an ed25519 or ECDSA line in it is inert.
 umask 077
 
 for s in $(uci -q show dropbear | sed -n 's/^dropbear\.\([^.]*\)=dropbear$/\1/p'); do

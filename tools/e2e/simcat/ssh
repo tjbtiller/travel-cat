@@ -10,6 +10,7 @@
 set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 S=$SIMCAT_STATE; mkdir -p "$S"
+printf '%s\n' "$@" > "${SIMCAT_STATE:-/tmp}/last-ssh-args"   # what the last call asked for: the self-test asserts on it
 op=; n=()
 while [[ $# -gt 0 ]]; do
   case $1 in

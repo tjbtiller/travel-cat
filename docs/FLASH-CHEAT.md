@@ -76,17 +76,26 @@ first generated, which only happens on a clean overlay.
 The laptop's cable gets `192.168.77.x`; the router is `192.168.77.1`, also `travel.cat`.
 
 ```sh
-ssh root@192.168.77.1       # the owner key (id_ed25519 is OpenSSH's default identity): nothing to type
-# over the open Wi-Fi (not LAN cable): ssh -o IPQoS=none root@192.168.77.1  (known OpenSSH IP_TOS quirk)
+ssh -i ~/.ssh/id_rsa_tc root@192.168.77.1     # the owner RSA key: nothing to type (not an OpenSSH default identity — `-i` is not optional)
+# over the open Wi-Fi (not LAN cable): ssh -o IPQoS=none -i ~/.ssh/id_rsa_tc root@192.168.77.1  (known OpenSSH IP_TOS quirk)
 ```
 
 **Root access posture** — `files/etc/uci-defaults/63-travelcat-root`, established by the image:
 
-- **SSH is key-only.** dropbear runs with `PasswordAuth off` and `RootPasswordAuth off`. The one
-  authorized key is the owner public key baked at `files/etc/travelcat/owner-ssh.pubkey` (one per
-  line; a second key or a rotation is an edit there and a rebuild). `/etc/dropbear/authorized_keys`
+- **SSH is key-only.** dropbear runs with `PasswordAuth off` and `RootPasswordAuth off`. The
+  authorized keys are the owner public keys baked at `files/etc/travelcat/owner-ssh.pubkey` (one per
+  line; another key or a rotation is an edit there and a rebuild). `/etc/dropbear/authorized_keys`
   becomes *exactly* that list whenever the script runs — a key a bench session added by hand does
   not outlive the next flash or factory reset.
+- **The list must hold an RSA key.** This image's dropbear (2025.89) verifies RSA only — it offers
+  `rsa-sha2-256` and has no ed25519 or ECDSA at all — so the first line is the owner's RSA key
+  (`~/.ssh/id_rsa_tc`; its private half lives on the build laptop). The ed25519 line stays in the
+  list for a build that can use it; on this one it is inert, and a plain `ssh root@192.168.77.1`
+  (OpenSSH's default `id_ed25519`) is refused. OpenSSH signs RSA keys with `rsa-sha2` by default
+  (8.8 and later), which is what this dropbear takes: no algorithm setting is needed. Through
+  build `202612190956` the list was ed25519-only: every cat flashed with it had no root SSH (unit A,
+  2026-12-19). `tools/simulate-firstboot.sh ownerlogin` logs into the image's own dropbear with a
+  key of every type the list bakes, before anything is flashed.
 - **No root password exists.** The blank field of a stock image is replaced by a lock token
   (`root:*travelcat-key-only:…`). A password the owner sets by hand is left alone.
 - **Why:** the APs are open, and stock OpenWrt hands out root with an *empty* password — over ssh
@@ -103,8 +112,10 @@ ssh root@192.168.77.1       # the owner key (id_ed25519 is OpenSSH's default ide
   sets one on purpose (`ssh root@travel.cat passwd`). That opens LuCI and the console only; SSH
   stays key-only.
 - **Bench and flash tooling use the owner key** from this build on: the ssh calls in `tools/e2e/`
-  and on this card authenticate with it and ask for no password. A key that is not in the image
-  stops working the moment a unit adopts the build.
+  and on this card authenticate with it and ask for no password. They offer every key of the list
+  whose private half is in `~/.ssh`, and `e2e/run-e2e.sh owner-login` proves on the cat that a
+  baked key really logs in (`after` and `reflash.sh` run the same proof). A key that is not in the
+  image stops working the moment a unit adopts the build.
 
 ## 5. First-boot checks
 
@@ -121,7 +132,7 @@ nslookup travel.cat 127.0.0.1                           # 192.168.77.1 (first bo
 ls /etc/uci-defaults                                    # 60-travelcat-identity is gone (it ran), and so is 63-travelcat-root
 grep '^root:' /etc/shadow | cut -d: -f2                 # *travelcat-key-only — no root password exists
 uci get dropbear.@dropbear[0].PasswordAuth; uci get dropbear.@dropbear[0].RootPasswordAuth   # off / off: ssh is key-only
-cat /etc/dropbear/authorized_keys                       # exactly files/etc/travelcat/owner-ssh.pubkey
+cat /etc/dropbear/authorized_keys                       # exactly files/etc/travelcat/owner-ssh.pubkey: an ssh-rsa line first
 logread | grep travelcat-root                           # root access is key-only …
 ls /etc/travelcat /www/travelcat                        # identity + the PWA
 curl -s 'http://127.0.0.1/cgi-bin/tc-api?op=state'      # JSON: walkthrough_done:false, cat, protection, saved_networks, blocklist, vpn
@@ -159,7 +170,7 @@ owner sets one (§4).
 Hold the reset button 10 s (or `factoryreset -y && reboot`). The unit must come back **as itself**:
 
 ```sh
-ssh root@192.168.77.1                 # the owner key again: no password, key-only, re-established by the image
+ssh -i ~/.ssh/id_rsa_tc root@192.168.77.1     # the owner key again: no password, key-only, re-established by the image
 curl -s 'http://127.0.0.1/cgi-bin/tc-api?op=state' | grep -o '"walkthrough_done":[a-z]*'   # false: the walkthrough is fresh
 uci get wireless.default_radio0.ssid  # Cat-A express, open AP (no key)
 uci get wireless.default_radio0.encryption # none
@@ -191,9 +202,11 @@ Print A6, then run the `docs/setup-card.md` quality gates (scan from paper, two 
 - **Needs the generic image** (re-identity without rebuilding, testing): flash it with its identity in one go —
   `scp` both files, then `sysupgrade -n -v -f /tmp/travelcat-identity-A.tar.gz /tmp/travelcat-25.12.6-unit-generic-sysupgrade.bin`.
   Armed on first boot, **not reset-proof**: a factory reset returns it to generic OpenWrt (no wifi, 192.168.1.1, key-only ssh).
-- **`Permission denied (publickey)`** → the key in use is not the image's. Use the owner identity
-  (`~/.ssh/id_ed25519`), or add that key's public half to `files/etc/travelcat/owner-ssh.pubkey`
-  and re-flash §3. There is no password to fall back on, by design (§4).
+- **`Permission denied (publickey)`** → the key in use is not the image's, or it is an ed25519 key
+  (this image's dropbear cannot verify those: the list's ed25519 line is inert). Use the owner RSA
+  identity: `ssh -i ~/.ssh/id_rsa_tc root@192.168.77.1`. To authorize another key, add its public
+  half to `files/etc/travelcat/owner-ssh.pubkey` — an RSA one — and re-flash §3. There is no
+  password to fall back on, by design (§4).
 - **User wants the Wi-Fi password set** → Settings → Wi-Fi password: enter 8–63 chars, confirm,
   reconnect to the SSID with the new password and reopen `travel.cat`; Remove password returns to
   open Wi-Fi. LuCI Wireless still works for troubleshooting.
@@ -216,7 +229,8 @@ Print A6, then run the `docs/setup-card.md` quality gates (scan from paper, two 
 2. **Names** are the placeholder proposal `Cat-A express` / `Cat-B express`. Changing them means
    `tools/gen-identity.sh --force --ssid-a "…" --ssid-b "…"` (no Wi-Fi password is regenerated — APs stay open) and a rebuild.
 3. **Root access** is the owner SSH key in `files/etc/travelcat/owner-ssh.pubkey`; no root password
-   exists (§4). Another key, or a rotation: edit that file and rebuild.
+   exists (§4). Another key, or a rotation: edit that file and rebuild — and keep an RSA key in it
+   (`ssh-rsa` line): this image's dropbear verifies nothing else. The owner's is `~/.ssh/id_rsa_tc`.
 
 After ANY rebuild: re-run `tools/simulate-firstboot.sh all` (2 min),
 `tools/simulate-tcstate.sh` (2 min, the engine on the image's own userland) and

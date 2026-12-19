@@ -56,6 +56,8 @@ while ((i < 240)); do
     if ((rebooted_ok)); then
       say "unit A is back after ~$((i * 2)) s on build $(jq -r .build_id <<<"$b") (commit $(jq -r .commit <<<"$b"))"
       say "kept: walkthrough_done=$(dssh 'uci -q get travelcat.config.walkthrough_done') hostname=$(dssh 'uci -q get system.@system[0].hostname') channel=$(dssh 'uci -q get travelcat.config.ota_channel') ota_url=$(dssh 'uci -q get travelcat.config.ota_url')"
+      # the image's owner keys had their say in making the tunnel (lib.sh SSHO); this says it per key
+      owner_login || { say "!! the cat is up on build $(jq -r .build_id <<<"$b") but no owner key logs in — root SSH is unreachable (FLASH-CHEAT §4)"; close_tunnel; exit 1; }
       close_tunnel
       exit 0
     fi

@@ -16,9 +16,12 @@ whose job is to leave it on the bench (prep, check, negatives, install) and it e
   e2e/run-e2e.sh check                       # the cat sees the candidate on offer (tc-ota check + tc-api)
   e2e/run-e2e.sh negatives                   # signed-but-older, tampered, wrong-unit offers are all refused (pointers swapped, then undone)
   e2e/run-e2e.sh install                     # baseline facts before the flash; POST ota.install through tc-api → download → sha256 → usign → sysupgrade -T → flash → reboot
-  e2e/run-e2e.sh after                       # after the reboot: facts compared with the pre-install baseline, update confirmed by the post-boot health check; then restores + asserts
+  e2e/run-e2e.sh after       after the reboot: facts compared with the pre-install baseline, update confirmed by the post-boot health check,
+                             the owner key list is the image's and a real login answers; then restores + asserts
 
-  e2e/run-e2e.sh status                      # read-only: the cat's facts + tc-ota health/status
+  e2e/run-e2e.sh owner-login # read-only, on its own: every owner key the cat carries with a private half on this laptop logs in
+                             # for real — a fresh BatchMode ssh per key must answer `ok` (after and reflash.sh run it too)
+  e2e/run-e2e.sh status      # read-only: the cat's facts + tc-ota health/status
   e2e/health.sh                              # read-only look at the cat: uptime, services, boot timeline, kernel tail (or `health.sh run '<cmd>'`, `health.sh grep PATTERN N`)
   e2e/reflash.sh <image>                     # manual cable-path sysupgrade over ssh keeping settings (not the updater); waits for the reboot
   e2e/run-e2e.sh assert-restored             # the proof, run before reporting: the cat is on its baked channel and the laptop left nothing behind
@@ -71,6 +74,12 @@ Practical
   - State lives in e2e/ (gitignored): .before (facts), .before-uci (the cat's own channel settings),
     .on-bench (the cat is on the bench right now), .restore-pending, logs/. Facts print only
     digests, never keys or hashes.
+  - Which key logs in is written nowhere: the bench offers every key of the bench tree's owner list
+    ($TC_E2E_WORKTREE/files/etc/travelcat/owner-ssh.pubkey, default ~/Projects/travel-cat.ota-e2e)
+    whose private half is in ~/.ssh, and nothing else. The image's dropbear verifies RSA only, and
+    the owner's RSA key is not one of OpenSSH's default identities — so after a change to the list:
+    move the bench tree, stage again, and `e2e/run-e2e.sh owner-login` is the proof. A flashed cat
+    is reached with `ssh -i ~/.ssh/id_rsa_tc root@192.168.77.1` (FLASH-CHEAT §4).
   - The static server is a transient user unit (systemd-run --user, tc-e2e-channel-<port>): no
     job control of any shell can kill it; stop_server / channel-down.sh end it.
   - The simulated proof of all of this:  e2e/selftest-abort.sh   (a copy of the bench on a free

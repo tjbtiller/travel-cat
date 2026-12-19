@@ -17,6 +17,7 @@
 #   S8  the dead-man cron line fires by itself (run the way crond runs a job; the deadline already passed)
 #   S8b the nightly pass under crond's PATH reaches the flash hand-off (no gate skipped for a missing tool)
 #   S9  install on a flapping link: a refused download is retried; a real flash is told apart from a link flap
+#   S12 owner-login is a real call per key: a refused key, or a list nothing here can test, fails
 #
 # Usage: e2e/selftest-abort.sh   (≈4 min; no network host is touched)
 set -uo pipefail
@@ -222,6 +223,25 @@ up=$(probe "$p"); down=$(probe "$pc")
 kill "$spid" 2>/dev/null; wait "$spid" 2>/dev/null
 t "reachable() finds an open port (nc or curl fallback)" "$up" 0
 t "reachable() says down for a closed port" "$down" 1
+
+echo "== S12 owner-login: a real call per key proves the login — a refused key, or a list nothing here can test, fails"
+fresh_cat
+args() { tr ' ' '\n' < "$SIMCAT_STATE/last-ssh-args"; }   # the last ssh call's words, one per line
+dssh true >/dev/null 2>&1
+t "the bench's own ssh offers the baked keys this laptop holds, and only those (-i from the owner list)" "$(args | grep -c -x -- -i)" "$((${#IDFILES[@]} / 2))"
+kpub=${IDFILES[1]}.pub   # a key the bench tree bakes AND this laptop holds (lib.sh derived it): the one case that must pass
+setkeys() { printf 'mkdir -p /etc/dropbear; cat > /etc/dropbear/authorized_keys <<"keys"\n%s\nkeys\nchmod 0600 /etc/dropbear/authorized_keys\n' "$1" | simssh sh -s >/dev/null; }   # a script on stdin: the stand-in's cat would read /dev/null
+probe() { ( PASS=0 FAIL=0; owner_login >/dev/null 2>&1; echo "$PASS/$FAIL/$( ((FAIL == 0)) && echo ok || echo failed)" ); }
+setkeys "$(cat "$kpub")"
+t "a key the cat carries and this laptop holds: the login call answers ok" "$(probe)" "2/0/ok"
+t "…and that login call offers exactly that one key (no other identity may vouch for it)" "$(args | grep -c -x -- -i)" 1
+t "…a refused login (the cat unreachable on exactly that call) fails" "$(SIMCAT_FAIL='echo ok' probe)" "0/1/failed"
+setkeys "$(cut -c1-30 "$kpub")X$(cut -c31- "$kpub")"   # same shape, another key: nothing on this laptop can test it
+t "…a key list with no private half on this laptop fails (it is not 'nothing to see')" "$(probe)" "0/1/failed"
+setkeys "$(cat "$kpub")"
+rc=$(step owner-login); t "e2e/run-e2e.sh owner-login on its own passes while the key answers" "$rc" 0
+t "…said so for the key" "$(grep -c '^PASS  owner key .* a real login answers ok' "$S/owner-login.log")" 1
+t "…read-only on a cat that is not on the bench: the laptop is closed again" "$(laptop)" "$CLOSED"
 
 stop_server; rm -f "$SIMCAT_STATE/tunnel"
 echo "RESULT selftest-abort: pass=$PASS fail=$FAIL"

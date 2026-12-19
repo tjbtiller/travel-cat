@@ -127,7 +127,9 @@ Release helpers: `tools/bump-version.sh`, `tools/ota-keygen.sh`, `tools/publish-
   access is key-only: dropbear has password auth off, and `/etc/dropbear/authorized_keys` is
   exactly the owner public key(s) tracked in `files/etc/travelcat/owner-ssh.pubkey`. The image
   re-establishes that itself on first boot, after a factory reset and after every keep-settings
-  upgrade (`files/etc/uci-defaults/63-travelcat-root`; docs/FLASH-CHEAT.md §4).
+  upgrade (`files/etc/uci-defaults/63-travelcat-root`; docs/FLASH-CHEAT.md §4). The image's
+  dropbear verifies RSA keys only, so that list must hold an RSA key — the first-boot simulator
+  fails a build whose list has none.
 - The default regulatory country is `US`; adjust the board hook and rebuild if a different
   country is required.
 

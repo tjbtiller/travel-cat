@@ -35,8 +35,29 @@ BAKED_URL=$(sed -n "s/^[[:space:]]*option ota_url '//p" "$WT/files/etc/config/tr
 # dropbear is key-only): the reverse tunnel rides it.
 # Own known_hosts file: a reflash with -n regenerates the cat's host key, and the laptop's main
 # known_hosts still holds the old one. The alias is per baseline; after another reflash: rm e2e/known_hosts.
-SSHO=(-o IPQoS=none -o ControlMaster=auto -o ControlPersist=4h -o "ControlPath=$CTRL" -o ServerAliveInterval=15 -o ConnectTimeout=8
-      -o "UserKnownHostsFile=$SD/known_hosts" -o HostKeyAlias="tc-e2e-$BASE" -o StrictHostKeyChecking=accept-new)
+key_lines() {  # the key lines of a file as "type blob" (comment dropped): the form keys are compared in
+  sed -n 's/^[[:space:]]*\([A-Za-z0-9@.-]\{1,\} [A-Za-z0-9+/=]\{1,\}\).*/\1/p' "$1" 2>/dev/null
+}
+local_key_for() {  # <"type blob"> → the private key in ~/.ssh whose public half is exactly that, or nothing
+  local pub
+  for pub in "$HOME"/.ssh/*.pub; do
+    [[ -s $pub && -s ${pub%.pub} && $(cut -d' ' -f1,2 "$pub") == "$1" ]] && { echo "${pub%.pub}"; return 0; }
+  done
+  return 1
+}
+# No identity is named: every key of the bench tree's owner list (files/etc/travelcat/owner-ssh.pubkey,
+# the file the image bakes) whose private half is in this laptop's ~/.ssh is offered, and nothing else.
+# The image's dropbear verifies RSA only, and the owner's RSA key is not one of OpenSSH's default
+# identities: without this a flashed cat takes no key (bench 2026-12-19, an ed25519-only list).
+IDFILES=()
+while IFS= read -r kl; do
+  key=$(local_key_for "$kl") || continue   # a baked key with no private half here is simply not offered
+  IDFILES+=(-i "$key")
+done < <(key_lines "$WT/files/etc/travelcat/owner-ssh.pubkey")
+((${#IDFILES[@]})) || { echo "no key in ~/.ssh is the private half of an owner key in $WT/files/etc/travelcat/owner-ssh.pubkey — the bench cannot log in" >&2; exit 1; }
+SSHO_BASE=(-o IPQoS=none -o ControlMaster=auto -o ControlPersist=4h -o "ControlPath=$CTRL" -o ServerAliveInterval=15 -o ConnectTimeout=8
+            -o "UserKnownHostsFile=$SD/known_hosts" -o HostKeyAlias="tc-e2e-$BASE" -o StrictHostKeyChecking=accept-new)
+SSHO=(-o IPQoS=none "${IDFILES[@]}" -o IdentitiesOnly=yes "${SSHO_BASE[@]}")
 TS=$(date +%Y%m%d-%H%M%S)
 LOG=$LOGDIR/$TS.log
 PASS=0; FAIL=0
@@ -198,6 +219,35 @@ on_exit() {   # the trap of every step. The default is that the cat goes back: a
   return "$rc"
 }
 arm_traps() { trap 'exit 130' INT; trap 'exit 143' TERM; trap on_exit EXIT; }
+owner_login() {  # the proof the bench lacked on 2026-12-19: that the cat lets the owner in, not that a key
+                  # file exists. Every line of the cat's /etc/dropbear/authorized_keys whose private half
+                  # is in this laptop's ~/.ssh gets a connection of its own (no master, BatchMode, that
+                  # key only: nothing else may vouch for it) that must answer `ok` to `echo ok`. At least
+                  # one must; a list nothing here can test counts as none. A line the cat refuses is said,
+                  # not failed: this image's dropbear verifies RSA only; the ed25519 line stays for builds
+                  # that can.
+  local type blob comment key rc out tested=0 good=0
+  while IFS=' ' read -r type blob comment; do
+    key=$(local_key_for "$type $blob") || continue
+    tested=$((tested + 1))
+    out=$(ssh -o IPQoS=none "${SSHO_BASE[@]}" -o IdentitiesOnly=yes -o ControlMaster=no -o ControlPath=none -o BatchMode=yes -o LogLevel=ERROR \
+            -i "$key" "root@$HOST" 'echo ok' 2>&1); rc=$?   # from the base options only: SSHO's own -i would vouch for the key
+    comment=$(tr -d '\n' <<<"$comment")
+    if [[ $rc -eq 0 && $(tr -d '[:space:]' <<<"$out") == ok ]]; then
+      good=$((good + 1)); ok "owner key $type ${comment:+($comment)}: a real login answers ok"
+    else
+      say "   note: the cat does not accept owner key $type ${comment:+($comment)} (rc=$rc: $(grep -v -E 'WARNING|openssh.com/pq|vulnerable' <<<"$out" | tail -n 1 | cut -c1-90))"
+    fi
+  done < <(key_lines <(dssh 'cat /etc/dropbear/authorized_keys' 2>/dev/null))
+  if ((tested == 0)); then
+    bad "an owner key of the cat logs in for real" "no line of its authorized_keys has a private half in ~/.ssh" "at least one real login"
+  elif ((good == 0)); then
+    bad "an owner key of the cat logs in for real" "0 of $tested keys accepted" "at least one real login"
+  else
+    ok "at least one owner key the cat carries logs in for real ($good of $tested with a private half here)"
+  fi
+  ((good > 0))
+}
 
 # ---- what the cat must look like afterwards -----------------------------------------------------------------
 cat_channel() {   # the cat's channel facts as key=value lines

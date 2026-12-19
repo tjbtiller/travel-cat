@@ -8,7 +8,10 @@
 #   e2e/run-e2e.sh negatives   tampered signature, an older build, the same build, no channel: refused or not offered, nothing downloaded
 #   e2e/run-e2e.sh install     POST ota.install through tc-api → the engine → tc-ota → sysupgrade (settings kept); waits for the reboot
 #   e2e/run-e2e.sh after       fresh ssh master + tunnel; new build, everything kept, health confirmed, pending cleared;
-#                             then puts the cat back on its own channel and asserts it
+#                             the owner key list is the image's and a real login answers; then puts the cat back on
+#                             its own channel and asserts it
+#   e2e/run-e2e.sh owner-login the proof on its own, read-only: every owner key the cat carries with a private half on
+#                             this laptop logs in for real (a fresh BatchMode ssh per key must answer ok)
 #   e2e/run-e2e.sh teardown    put the cat back (idempotent; safe twice; safe without a prep); asserts it
 #   e2e/run-e2e.sh assert-restored   only the assertion: baked GitHub channel, channel stable, no server, no tunnel, no dead-man
 #   e2e/run-e2e.sh status      read-only: the cat's facts + tc-ota status
@@ -270,6 +273,9 @@ after)
   for k in hostname ssid2 ssid5 enc lan unit dns_profile tier family_name walkthrough_done led_night ota_auto ota_channel ota_hour ota_url schema uplinks sta_ifaces sta_ssid psk_digest root_digest shadow_set; do
     ck "kept: $k" "$(af "$k")" "$(bi "$k")"
   done
+  ck "root ssh carries exactly the owner key list the bench tree bakes" \
+     "$(cmp -s <(dssh 'cat /etc/dropbear/authorized_keys') "$WT/files/etc/travelcat/owner-ssh.pubkey" && echo same || echo differs)" same
+  owner_login
   say "uplink is $(af state) (reported, never judged)"
   ota=""; i=0
   while ((i < 72)); do
@@ -292,6 +298,14 @@ teardown)
   tunnel
   restore
   assert_restored
+  ;;
+
+owner-login)
+  # Read-only, so the cat is left where it is: on the bench if it was (a later step puts it back), otherwise
+  # the tunnel this opens is closed at exit.
+  [[ -e $ONBENCH ]] && KEEP_BENCH=1
+  need_tunnel
+  owner_login
   ;;
 
 assert-restored)
