@@ -206,9 +206,11 @@ ck "library services baked in ROM (ksmbd/lighttpd/minidlna/wsdd2)" "$([ -f /etc/
 ck "library service boot links removed (started only by tc-media)" "$(ls /etc/rc.d/S??ksmbd /etc/rc.d/S??lighttpd /etc/rc.d/S??minidlna /etc/rc.d/S??wsdd2 2>/dev/null | wc -l | tr -d ' ')" 0
 ck "library defaults: no stick => no library action / no writes" "$(uci -q get travelcat.config.library_enabled)/$( [ -e /srv/media/.travelcat ] && echo dirty || echo clean)" "/clean"
 ck "baked /etc/config/fstab entry does not mark storage configured on a stickless boot" "$(uci -q get travelcat.config.storage_enabled)" ""
-ck "sysupgrade keep list: the cat's own state only, never the image's files" "$(grep -v '^#' /lib/upgrade/keep.d/travelcat 2>/dev/null | tr '\n' ' ')" "/etc/config/travelcat /etc/travelcat/ota-state.json /etc/travelcat/library.auth /etc/travelcat/extras-state.json "
-ck "sysupgrade keep list: never an image file (the whole directory, the stamp, the identity, the key, the blocklist)" "$(grep -v '^#' /lib/upgrade/keep.d/travelcat 2>/dev/null | grep -E '^/etc/travelcat/?$|^/etc/travelcat/(version\.json|unit\.(json|conf)|ota\.pubkey|blocklist-fallback)' | tr '\n' ' ')" ""
+ck "sysupgrade keep list: cat state + per-unit identity, never image metadata" "$(grep -v '^#' /lib/upgrade/keep.d/travelcat 2>/dev/null | tr '\n' ' ')" "/etc/config/travelcat /etc/travelcat/ota-state.json /etc/travelcat/storage-state.json /etc/travelcat/library.auth /etc/travelcat/extras-state.json /etc/travelcat/unit.conf /etc/travelcat/unit.json "
+ck "sysupgrade keep list: never an image file (the whole directory, the stamp, the key, the blocklist)" "$(grep -v '^#' /lib/upgrade/keep.d/travelcat 2>/dev/null | grep -E '^/etc/travelcat/?$|^/etc/travelcat/(version\.json|ota\.pubkey|blocklist-fallback)' | tr '\n' ' ')" ""
 ck "sysupgrade keep list: the updater's memory rides over" "$(grep -c -x /etc/travelcat/ota-state.json /lib/upgrade/keep.d/travelcat 2>/dev/null)" 1
+ck "sysupgrade keep list: storage flags state rides over" "$(grep -c -x /etc/travelcat/storage-state.json /lib/upgrade/keep.d/travelcat 2>/dev/null)" 1
+ck "sysupgrade keep list: the per-unit identity rides over" "$(grep -c -x -E '/etc/travelcat/unit\.(conf|json)' /lib/upgrade/keep.d/travelcat 2>/dev/null)" 2
 
 echo "[5/5] tc-api as CGI"
 state() { REQUEST_METHOD=GET QUERY_STRING=op=state /www/cgi-bin/tc-api 2>/dev/null | tail -n 1; }

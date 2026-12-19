@@ -434,6 +434,7 @@ cmd_format() {
 		uci -q commit travelcat 2>/dev/null || true
 		chmod 0644 /etc/config/travelcat 2>/dev/null || true
 	fi
+	storage_state_write "$(storage_state_get storage_enabled)" 1 >/dev/null 2>&1 || true
 	sync
 	lstatus "busy=" "device=$dev" "error=" "result=ok"
 	log "library prepared on $part (label=$MEDIA_LABEL)"
@@ -473,6 +474,7 @@ cmd_eject() {
 	uci -q set travelcat.config.library_enabled=0
 	uci -q commit travelcat 2>/dev/null || true
 	chmod 0644 /etc/config/travelcat 2>/dev/null || true
+	storage_state_write "$(storage_state_get storage_enabled)" 0 >/dev/null 2>&1 || true
 	lstatus "busy=" "device=" "error="
 	log "library stopped (media left intact)"
 	exit 0

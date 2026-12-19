@@ -9,6 +9,7 @@
 #   remove-extra <name>
 #   connect-extra <name>           Tailscale login/reconnect flow -> extras.status
 #   disconnect-extra <name>
+#   resume                         re-commit storage_enabled/library_enabled from /etc/travelcat/storage-state.json
 #
 # Destructive work is revalidated here (device ^sd[a-z]$, USB + removable, unmounted,
 # >= 1 GiB, confirm=erase) so a stale UI or a direct spool drop can never format a
@@ -142,9 +143,14 @@ cmd_detect() {
 	printf 'tailscale_error=%s\n' "$st_ts_error"
 }
 
+cmd_resume() {   # post-pivot / boot: re-commit desired flags from the flash state file
+	mkdir -p "$RUN" 2>/dev/null || true
+	storage_state_apply
+}
+
 # ---- format ------------------------------------------------------------------------------------------
 cmd_format() {
-	local dev="" confirm="" want_size="" extras=""
+	local dev="" confirm="" want_size="" extras="" lib_flag=""
 	while [ $# -gt 0 ]; do
 		case "$1" in
 		--confirm) confirm=${2:-}; shift 2 ;;
@@ -238,6 +244,11 @@ cmd_format() {
 	else
 		mkdir -p "$mnt/upper" 2>/dev/null || true
 	fi
+	lib_flag=$(storage_state_get library_enabled)
+	if ! storage_state_write 1 "$lib_flag" "$mnt/upper/etc/travelcat/storage-state.json"; then
+		umount "$mnt" >/dev/null 2>&1 || true
+		die "$RUN/storage.status" "That stick could not be prepared — try another USB stick."
+	fi
 	mkdir -p "$mnt/work" 2>/dev/null || true
 	sync
 	if ! umount "$mnt" >/dev/null 2>&1; then
@@ -253,6 +264,7 @@ cmd_format() {
 	fi
 	uci -q commit travelcat
 	chmod 0644 /etc/config/travelcat 2>/dev/null || true
+	storage_state_write 1 "$lib_flag" >/dev/null 2>&1 || true
 	rm -f "$RUN/storage.pending_disable"
 	status_write "$RUN/storage.status" "busy=" "device=$dev" "error=" "result=ok"
 	log "USB extroot prepared on $part (uuid=${uuid:-none}); restart required"
@@ -472,12 +484,13 @@ cmd_disconnect_extra() {
 case "${1:-}" in
 detect) cmd_detect ;;
 status) cmd_detect ;;
+resume) shift; cmd_resume ;;
 format) shift; cmd_format "$@" ;;
 install-extra) shift; cmd_install_extra "$@" ;;
 remove-extra) shift; cmd_remove_extra "$@" ;;
 connect-extra) shift; cmd_connect_extra "$@" ;;
 disconnect-extra) shift; cmd_disconnect_extra "$@" ;;
 *)
-	echo "usage: tc-storage detect|status|format <sdX> --confirm erase [--size B] [--extras tailscale]|install-extra tailscale|remove-extra tailscale|connect-extra tailscale|disconnect-extra tailscale" >&2
+	echo "usage: tc-storage detect|status|resume|format <sdX> --confirm erase [--size B] [--extras tailscale]|install-extra tailscale|remove-extra tailscale|connect-extra tailscale|disconnect-extra tailscale" >&2
 	exit 2 ;;
 esac

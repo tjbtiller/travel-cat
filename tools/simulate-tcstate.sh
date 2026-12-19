@@ -48,8 +48,10 @@ stage() {   # pristine: the image with this repo's files/ overlaid, first-booted
     ota_usign -G -p "$B/pristine/etc/travelcat/ota.pubkey" -s "$TC_OTA_KEY" -c "simulate-tcstate throwaway key" >/dev/null
     export TC_OTA_PUBKEY=$B/pristine/etc/travelcat/ota.pubkey
   fi
-  grep -q -x /etc/travelcat/extras-state.json "$B/pristine/lib/upgrade/keep.d/travelcat" ||   # the overlay ships the extras record in the keep list
-    { echo "overlay keep list lacks /etc/travelcat/extras-state.json" >&2; exit 1; }
+  for k in extras-state.json storage-state.json unit.conf unit.json; do
+    grep -q -x "/etc/travelcat/$k" "$B/pristine/lib/upgrade/keep.d/travelcat" ||   # the overlay ships the state + identity in the keep list
+      { echo "overlay keep list lacks /etc/travelcat/$k" >&2; exit 1; }
+  done
   # the unit's identity is gitignored (whatever the builder baked): read it from the image
   ID_CAT=$(jq -r .cat_name "$B/pristine/etc/travelcat/unit.json")
   ID_HOST=$(jq -r .hostname "$B/pristine/etc/travelcat/unit.json")
@@ -1504,6 +1506,44 @@ scenario_storage() {   # USB extroot detection, safety gates, format worker, sta
   at_state "after restart to internal overlay the stick is an offer again" 6 '.storage.extroot.active == false and .storage.extroot.configured == false and .storage.extroot.state == "offer"'
 }
 
+scenario_storage_resume() {   # enable → pivot → reboot: storage_enabled/library_enabled re-asserted from storage-state.json
+  boot_engine
+  stick_on
+  touch "$B/tmp/run/travelcat/admin.token"
+  cgi e1 storage.enable '{"device":"sda","confirm":"erase","size":64000000000}'
+  ck "storage.enable queued" "$OUT" '{"ok":true,"queued":true}'
+  at_state "format finishes → reboot_required" 15 '.storage.extroot.state == "reboot_required" and .storage.extroot.configured == true'
+  ck "stick upper carries storage-state.json with storage_enabled=true" "$(jq -c . "$B/root/mnt/usb-setup/upper/etc/travelcat/storage-state.json" 2>/dev/null)" '{"schema":1,"storage_enabled":true,"library_enabled":false}'
+  ck "running overlay carries the same storage-state.json" "$(jq -c . "$B/root/etc/travelcat/storage-state.json" 2>/dev/null)" '{"schema":1,"storage_enabled":true,"library_enabled":false}'
+  stop_engine
+  overlay_extroot
+  # the pivot boot comes from the stick upper: state file present, post-copy uci flag absent
+  boot_bench
+  console pivot 'cp /mnt/usb-setup/upper/etc/travelcat/storage-state.json /etc/travelcat/storage-state.json; uci -q delete travelcat.config.storage_enabled; uci commit travelcat; chmod 644 /etc/config/travelcat; echo "flag=$(uci -q get travelcat.config.storage_enabled)"'
+  ck "before the post-pivot boot the uci storage_enabled flag is gone" "$OUT" "flag="
+  stop_engine
+  boot_engine
+  at_state "post-pivot first boot re-asserts storage_enabled=1 (active/configured)" 10 '.storage.extroot.active == true and .storage.extroot.configured == true and .storage.extroot.state == "active"'
+  console r1 'echo "flag=$(uci -q get travelcat.config.storage_enabled)"'
+  ck "uci storage_enabled restored to 1" "$OUT" "flag=1"
+  has "resume logged the re-assert" 5 grep -q 're-asserted uci flags from storage-state.json' "$LOG"
+
+  # library_enabled uses the same flash state through the same resume path
+  stop_engine; reset_world; boot_engine; stick_on
+  console lf '/usr/bin/tc-media format sda --confirm erase --size 64000000000 >/dev/null 2>&1; echo rc=$?'
+  ck "library format succeeded" "$OUT" "rc=0"
+  ck "storage-state.json records library_enabled=true" "$(jq -c . "$B/root/etc/travelcat/storage-state.json" 2>/dev/null)" '{"schema":1,"storage_enabled":false,"library_enabled":true}'
+  stop_engine
+  boot_bench
+  console los 'uci -q delete travelcat.config.library_enabled; uci commit travelcat; chmod 644 /etc/config/travelcat; echo "flag=$(uci -q get travelcat.config.library_enabled)"'
+  ck "before the reboot the uci library_enabled flag is gone" "$OUT" "flag="
+  stop_engine
+  boot_engine
+  at_state "post-pivot/reboot first boot re-asserts library_enabled=1 (library active)" 10 '.storage.library.mode == "active" and .storage.library.configured == true'
+  console r2 'echo "flag=$(uci -q get travelcat.config.library_enabled)"'
+  ck "uci library_enabled restored to 1" "$OUT" "flag=1"
+}
+
 scenario_storage_safety() {   # mounted/system/small disks and formatter failure errors
   boot_engine
   stick_on
@@ -2063,7 +2103,7 @@ scenario_extras_channel() {   # the private signed extras channel (tc-extras): t
 }
 
 # ---- main -------------------------------------------------------------------------------------------------
-SCENARIOS=(walk adopt dns portal_dance degraded actions led update init api generic restart drain connect trust vpn vpn_timeout wifi_password admin storage storage_safety extras extras_channel library storage_race storage_lock)
+SCENARIOS=(walk adopt dns portal_dance degraded actions led update init api generic restart drain connect trust vpn vpn_timeout wifi_password admin storage storage_resume storage_safety extras extras_channel library storage_race storage_lock)
 if [[ ${1:-} == list ]]; then printf '%s\n' "${SCENARIOS[@]}"; exit 0; fi
 if [[ ${1:-} == bench ]]; then   # bench '<command>' — one command on a fresh device (engine off), for writing scenarios
   [[ $# -eq 2 ]] || { echo "usage: $0 bench '<command>'" >&2; exit 2; }

@@ -3,11 +3,11 @@
 # The identity itself (hostname, LAN address, AP SSID) is written into the
 # generated config by /etc/board.d/90-travelcat-identity, which runs earlier, in
 # preinit. This script layers the uci-only parts on top; it is a no-op and
-# disappears on a unit that has no identity (generic image). A public-identity build's
-# /etc/travelcat/identity-override.conf is read after unit.conf and wins.
+# disappears on a unit that has no identity (generic image). A public-identity build ships
+# identity-override.conf as the generic fallback; an existing/kept unit.conf wins.
 [ -s /etc/travelcat/unit.conf ] || [ -s /etc/travelcat/identity-override.conf ] || exit 0
-[ -s /etc/travelcat/unit.conf ] && . /etc/travelcat/unit.conf
 [ -s /etc/travelcat/identity-override.conf ] && . /etc/travelcat/identity-override.conf
+[ -s /etc/travelcat/unit.conf ] && . /etc/travelcat/unit.conf
 [ -n "${TC_SSID:-}" ] || exit 0
 
 # travel.cat — pinned LAN name; users never type an IP (DESIGN §1.3)

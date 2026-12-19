@@ -57,8 +57,10 @@ stage() {
   extract_rootfs "$IMG" "$B/pristine"   # (which starts from an empty directory)
   mkdir -p "$B/pristine/tc-sim/shims" "$B/pristine/tc-sim/mock"
   cp -a files/. "$B/pristine/"   # what the next build ships in place of the image's copies
-  grep -q -x /etc/travelcat/extras-state.json "$B/pristine/lib/upgrade/keep.d/travelcat" ||   # the overlay ships the extras record in the keep list
-    { echo "overlay keep list lacks /etc/travelcat/extras-state.json" >&2; exit 1; }
+  for k in extras-state.json storage-state.json unit.conf unit.json; do
+    grep -q -x "/etc/travelcat/$k" "$B/pristine/lib/upgrade/keep.d/travelcat" ||   # the overlay ships the state + identity in the keep list
+      { echo "overlay keep list lacks /etc/travelcat/$k" >&2; exit 1; }
+  done
   # the unit's identity is gitignored (whatever the builder baked): read it from the image
   ID_HOST=$(jq -r .hostname "$B/pristine/etc/travelcat/unit.json")
   ID_SSID=$(jq -r .ssid "$B/pristine/etc/travelcat/unit.json")
@@ -550,7 +552,7 @@ newrom() {   # newrom <build> <pubkey marker>: a fresh ROM with this overlay —
   printf 'untrusted comment: marker\n%s\n' "$2" > "$B/rom/etc/travelcat/ota.pubkey"
 }
 ev() { sed -n "s/^$1=//p" <<<"$OUT"; }
-KEPT='etc/config/travelcat etc/config/travelmate etc/config/wireless etc/shadow etc/travelcat/extras-state.json etc/travelcat/ota-state.json etc/uci-defaults/10_disable_services '
+KEPT='etc/config/travelcat etc/config/travelmate etc/config/wireless etc/shadow etc/travelcat/extras-state.json etc/travelcat/ota-state.json etc/travelcat/storage-state.json etc/travelcat/unit.conf etc/travelcat/unit.json etc/uci-defaults/10_disable_services '
 
 scenario_keep() {   # the image's own `sysupgrade -b` on a configured cat, unpacked on a new ROM, booted
   local mine; mine=$(my_build)
@@ -582,6 +584,7 @@ jq -n '{schema:1,pending:{target:2,from:1,started:1,boots:1,rollback:false},bloc
 # … and an extra it added from the private channel: the RECORD is the cat's (kept); the files are
 # not in the keep list on purpose — the new ROM's overlay replaces them and the next check restores them
 jq -n '{schema:1,installed:{demo:{version:"1.0.0",sha256:"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",installed:5}},seen:{},seen_at:5,last_check:5,outcome:"ok",problem:null,action:null}' > /etc/travelcat/extras-state.json
+jq -n '{schema:1,storage_enabled:true,library_enabled:true}' > /etc/travelcat/storage-state.json
 mkdir -p /usr/lib/travelcat/extras/demo /etc/travelcat/extras/demo && echo x > /usr/lib/travelcat/extras/demo/lib.sh && echo y > /etc/travelcat/extras/demo/demo.conf
 /sbin/sysupgrade -b /tc-sim/mock/sysupgrade.tgz   # the image's real one, not the recording shim
 EOF
@@ -613,13 +616,14 @@ echo "key=$(sed -n 2p /etc/travelcat/ota.pubkey | cut -c1-16)"
 echo "pending=$(jq -c .pending /etc/travelcat/ota-state.json)"
 echo "extras=$(jq -c '{installed: (.installed | keys), version: .installed.demo.version}' /etc/travelcat/extras-state.json 2>/dev/null)"
 echo "extras_files=$([ -e /usr/lib/travelcat/extras/demo ] || [ -e /etc/travelcat/extras/demo ] && echo kept || echo gone)"
+echo "storage_state=$(jq -c . /etc/travelcat/storage-state.json 2>/dev/null)"
 echo "defaults=[$(ls /etc/uci-defaults | tr '\n' ' ')]"
 echo "schema=$(uci -q get travelcat.config.schema)"
 echo "doh_link=$([ -e /etc/rc.d/S20https-dns-proxy ] && echo yes || echo no)"
 EOF
   fresh; run_script "$B/root" "$B/configure.sh"
   ck "the backup archive is the image's own sysupgrade -b at work" "$([ -s "$B/mock/sysupgrade.tgz" ] && echo yes || echo no)" yes
-  ck "it carries the cat's state — and no file of the image's" "$(tar -tzf "$B/mock/sysupgrade.tgz" | grep -E '^(etc/travelcat/|etc/config/travelcat$|etc/shadow$|etc/config/(wireless|travelmate)$|etc/uci-defaults/)' | sort | tr '\n' ' ')" "$KEPT"
+  ck "it carries the cat's state and per-unit identity — no stamp/key of the image's" "$(tar -tzf "$B/mock/sysupgrade.tgz" | grep -E '^(etc/travelcat/|etc/config/travelcat$|etc/shadow$|etc/config/(wireless|travelmate)$|etc/uci-defaults/)' | sort | tr '\n' ' ')" "$KEPT"
   newrom $(( mine + 100 )) NEW-ROM-KEY
   tar -xzf "$B/mock/sysupgrade.tgz" -C "$B/rom"   # what preinit does with sysupgrade.tgz after the flash
   run_script "$B/rom" "$B/reboot.sh" --ro-bind "$WORK/radios.json" /inputs-radios.json
@@ -632,6 +636,7 @@ EOF
      "$(( mine + 100 )) NEW-ROM-KEY {\"target\":2,\"from\":1,\"started\":1,\"boots\":1,\"rollback\":false}"
   ck "an extra's record rides over (the next check restores its files); the files themselves do not" "$(ev extras) $(ev extras_files)" \
      '{"installed":["demo"],"version":"1.0.0"} gone'
+  ck "storage/library flags state rides over" "$(ev storage_state)" '{"schema":1,"storage_enabled":true,"library_enabled":true}'
   ck "every uci-defaults script of the new ROM ran again and was consumed" "$(ev defaults)" "[]"
   ck "…the schema stamp lives in the kept config" "$(ev schema)" 2
   ck "a service the owner switched off stays off" "$(ev doh_link)" no
@@ -642,6 +647,91 @@ EOF
   run_script "$B/rom" "$B/reboot.sh" --ro-bind "$WORK/radios.json" /inputs-radios.json
   ck "why the keep list is narrow: keeping all of /etc/travelcat makes the OLD stamp and key shadow the new image" \
      "$(ev build) $(ev key)" "$mine $(sed -n 2p "$B/pristine/etc/travelcat/ota.pubkey" | cut -c1-16)"
+}
+
+newrom_public() {   # newrom_public <build> <pubkey marker>: new ROM from the --public-identity overlay (generic)
+  rm -rf "$B/rom-public" "$B/overlay-public"
+  extract_rootfs "$IMG" "$B/rom-public"
+  tools/build-image.sh --public-identity --stage-only A >/dev/null
+  cp -a build/overlay-A "$B/overlay-public"
+  cp -a "$B/overlay-public/." "$B/rom-public/"
+  ln -sf ../init.d/tc-ota "$B/rom-public/etc/rc.d/S11tc-ota"
+  jq ".build_id = $1" "$B/rom-public/etc/travelcat/version.json" > "$B/v.json"; mv -f "$B/v.json" "$B/rom-public/etc/travelcat/version.json"
+  printf 'untrusted comment: marker\n%s\n' "$2" > "$B/rom-public/etc/travelcat/ota.pubkey"
+}
+
+scenario_keep_identity() {   # OLD ROM real identity -> NEW ROM --public-identity: identity survives (no flip)
+  local mine old_host old_ssid old_cat new=$(( $(my_build) + 100 ))
+  mine=$(my_build)
+  old_host=$ID_HOST old_ssid=$ID_SSID
+  old_cat=$(jq -r '.cat_name // empty' "$B/pristine/etc/travelcat/unit.json")
+  cat > "$B/configure-id.sh" <<'EOF'
+uci set travelcat.config.walkthrough_done=1
+uci commit travelcat; chmod 0644 /etc/config/travelcat
+/sbin/sysupgrade -b /tc-sim/mock/sysupgrade.tgz
+EOF
+  cat > "$B/id-boot.sh" <<'EOF'
+umask 022
+mkdir -p /tmp/sysinfo /tmp/.uci /var/run /var/lock /var/log /var/tmp /tmp/resolv.conf.d; chmod 0700 /tmp/.uci
+echo cudy,tr1200-v1 > /tmp/sysinfo/board_name
+/bin/board_detect /tmp/board.json >/dev/null && mv /tmp/board.json /etc/board.json
+/bin/config_generate >/dev/null
+ucode /usr/share/hostap/wifi-detect.uc
+jq '.wlan += input' /etc/board.json /inputs-radios.json > /etc/board.json.new && mv /etc/board.json.new /etc/board.json
+ucode /lib/wifi/mac80211.uc | uci -q batch
+for phy in phy0 phy1; do
+  ACTION=add DEVPATH=/devices/virtual/ieee80211/$phy HOTPLUG_TYPE=ieee80211 /sbin/hotplug-call ieee80211 2>/dev/null
+done
+eval "$(sed -n '/^uci_apply_defaults() {/,/^}/p' /etc/init.d/boot)"
+uci_apply_defaults >/dev/null 2>&1; cd /
+echo "host=$(uci -q get system.@system[0].hostname)"
+echo "ssid=$(uci -q get wireless.default_radio0.ssid)/$(uci -q get wireless.default_radio1.ssid)"
+echo "cat=$(jq -r .cat_name /etc/travelcat/unit.json 2>/dev/null)"
+echo "unit_ssid=$(sed -n "s/^TC_SSID='\(.*\)'$/\1/p" /etc/travelcat/unit.conf 2>/dev/null)"
+echo "override=$(sed -n "s/^TC_SSID='\(.*\)'$/\1/p" /etc/travelcat/identity-override.conf 2>/dev/null)"
+echo "api=$(REQUEST_METHOD=GET QUERY_STRING=op=state /www/cgi-bin/tc-api 2>/dev/null | tail -n 1 | jq -r .cat)"
+EOF
+  cat > "$B/id-reset.sh" <<'EOF'
+umask 022
+mkdir -p /tmp/sysinfo /tmp/.uci /var/run /var/lock /var/log /var/tmp /tmp/resolv.conf.d; chmod 0700 /tmp/.uci
+echo cudy,tr1200-v1 > /tmp/sysinfo/board_name
+rm -f /etc/board.json /etc/config/system /etc/config/wireless
+/bin/board_detect /tmp/board.json >/dev/null && mv /tmp/board.json /etc/board.json
+/bin/config_generate >/dev/null
+ucode /usr/share/hostap/wifi-detect.uc
+[ -f /etc/config/wireless ] || touch /etc/config/wireless
+jq '.wlan += input' /etc/board.json /inputs-radios.json > /etc/board.json.new && mv /etc/board.json.new /etc/board.json
+ucode /lib/wifi/mac80211.uc | uci -q batch
+for phy in phy0 phy1; do
+  ACTION=add DEVPATH=/devices/virtual/ieee80211/$phy HOTPLUG_TYPE=ieee80211 /sbin/hotplug-call ieee80211 2>/dev/null
+done
+echo "host=$(uci -q get system.@system[0].hostname)"
+echo "ssid=$(uci -q get wireless.default_radio0.ssid)/$(uci -q get wireless.default_radio1.ssid)"
+echo "cat=$(jq -r .cat_name /etc/travelcat/unit.json 2>/dev/null)"
+echo "unit_ssid=$(sed -n "s/^TC_SSID='\(.*\)'$/\1/p" /etc/travelcat/unit.conf 2>/dev/null)"
+echo "override=$(sed -n "s/^TC_SSID='\(.*\)'$/\1/p" /etc/travelcat/identity-override.conf 2>/dev/null)"
+EOF
+  fresh; run_script "$B/root" "$B/configure-id.sh"
+  ck "old real ROM backup carries the real identity files" "$(tar -tzf "$B/mock/sysupgrade.tgz" | grep -c -E '^etc/travelcat/unit\.(conf|json)$')" 2
+  newrom_public "$new" NEW-PUBLIC-KEY
+  ck "new ROM is a public-identity build (generic unit.conf + override)" \
+     "$(sed -n "s/^TC_SSID='\(.*\)'$/\1/p" "$B/rom-public/etc/travelcat/unit.conf")/$(sed -n "s/^TC_SSID='\(.*\)'$/\1/p" "$B/rom-public/etc/travelcat/identity-override.conf")" \
+     "Unit A express/Unit A express"
+  tar -xzf "$B/mock/sysupgrade.tgz" -C "$B/rom-public"   # kept config + kept real identity over the public ROM
+  run_script "$B/rom-public" "$B/id-boot.sh" --ro-bind "$WORK/radios.json" /inputs-radios.json
+  ck "post-upgrade hostname + SSID stay the kept real identity" "$(ev host)/$(ev ssid)" "$old_host/$old_ssid/$old_ssid"
+  ck "post-upgrade cat_name/display_name stay real (unit.json/conf kept)" "$(ev cat) $(ev api) $(ev unit_ssid)" "$old_cat $old_cat $old_ssid"
+  ck "the generic override is present but did not win over the kept real unit.conf" "$(ev override)" "Unit A express"
+
+  # factory reset after the OTA: fresh public ROM + kept real identity files + generic override present
+  mkdir -p "$B/kept-identity"
+  cp -a "$B/rom-public/etc/travelcat/unit.conf" "$B/rom-public/etc/travelcat/unit.json" "$B/kept-identity/"
+  newrom_public "$new" NEW-PUBLIC-KEY
+  cp -a "$B/kept-identity/unit.conf" "$B/kept-identity/unit.json" "$B/rom-public/etc/travelcat/"
+  run_script "$B/rom-public" "$B/id-reset.sh" --ro-bind "$WORK/radios.json" /inputs-radios.json
+  ck "factory-reset-after-OTA re-arms the kept real hostname + SSID (override ignored)" "$(ev host)/$(ev ssid)" "$old_host/$old_ssid/$old_ssid"
+  ck "factory-reset-after-OTA keeps cat_name/display_name real" "$(ev cat) $(ev unit_ssid)" "$old_cat $old_ssid"
+  ck "public override is present but the kept real unit.conf wins after reset" "$(ev override)" "Unit A express"
 }
 
 ask() { guest "$1"; echo "$OUT"; }   # ask <command>: its output (guest keeps it in OUT for the assertions)
@@ -683,7 +773,7 @@ scenario_api() {   # the PWA's path: tc-api → the action spool → tc-state �
 
 # ---- the bench -----------------------------------------------------------------------------------------------
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi   # sourced for a bench: helpers only
-SCENARIOS=(cron lock check install handoff gates postboot health keep api)
+SCENARIOS=(cron lock check install handoff gates postboot health keep keep_identity api)
 if [[ ${1:-} == list ]]; then printf '%s\n' "${SCENARIOS[@]}"; exit 0; fi
 stage
 BASE=$(channel)

@@ -931,12 +931,14 @@ act_storage_enable() {   # destructive: admin grant + full revalidation (defence
 act_storage_disable() {   # non-destructive: no admin grant; no erase
 	tc_lock_live "$RUN/storage.lock" && { log "action refused: storage.disable while formatting"; return; }
 	storage_probe
-	local was_active=${st_overlay_active:-0}
+	local was_active=${st_overlay_active:-0} lib_flag
+	lib_flag=$(storage_state_get library_enabled)
 	storage_fstab_write_disable
 	uci -q delete travelcat.config.storage_enabled 2>/dev/null || true
 	uci -q delete travelcat.config.storage_extras 2>/dev/null || true
 	uci -q commit travelcat
 	chmod 0644 /etc/config/travelcat 2>/dev/null || true
+	storage_state_write 0 "$lib_flag" >/dev/null 2>&1 || true
 	if [ "$was_active" = 1 ]; then
 		: > "$RUN/storage.pending_disable"
 		storage_sync_internal_disable
@@ -1512,6 +1514,9 @@ ensure_travelmate() {   # engine respawn mid-join: travelmate was paused for the
 
 adopt() {   # once per start: make this engine the only writer there is
 	mkdir -p "$RUN" "$SPOOL"
+	# Extroot pivot can leave post-format flags on the internal upper (lost on the stick boot):
+	# re-assert storage_enabled/library_enabled from the flash state file before the first tick.
+	[ -x /usr/bin/tc-storage ] && /usr/bin/tc-storage resume >/dev/null 2>&1 || true
 	ensure_travelmate
 	chmod 1777 "$SPOOL"   # tc-api runs unprivileged: anyone may enqueue, only this engine consumes
 	rm -f "$RUN/scan.running" "$RUN/update.check" "$RUN/update.running"

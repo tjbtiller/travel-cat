@@ -398,6 +398,59 @@ storage_probe() {
 	fi
 }
 
+# ---- desired storage/library flags on flash (keep.d) ---------------------------------------------
+# The extroot pivot copies the current internal upper to the stick before the enable uci commit
+# lands on the internal flash, so storage_enabled/library_enabled can vanish on the stick boot.
+# This file records the desired flags; the post-boot resume path re-commits them from it.
+storage_state_file() { printf '%s' "${STORAGE_STATE_FILE:-/etc/travelcat/storage-state.json}"; }
+
+storage_state_get() {   # $1 = storage_enabled|library_enabled -> 1/0 (state file first, else uci)
+	local f k=$1 v=""
+	f=$(storage_state_file)
+	if [ -s "$f" ] && jq -e --arg k "$k" 'type == "object" and has($k)' "$f" >/dev/null 2>&1; then
+		v=$(jq -r --arg k "$k" '.[$k]' "$f" 2>/dev/null || true)
+		case "$v" in true|1) echo 1 ;; *) echo 0 ;; esac
+		return 0
+	fi
+	v=$(uci -q get "travelcat.config.$k" 2>/dev/null || true)
+	case "$v" in 1|true) echo 1 ;; *) echo 0 ;; esac
+}
+
+storage_state_write() {   # <storage_enabled 0|1> <library_enabled 0|1> [file]
+	local se=$1 le=$2 f sj=false lj=false
+	f=${3:-$(storage_state_file)}
+	[ "$se" = 1 ] && sj=true
+	[ "$le" = 1 ] && lj=true
+	mkdir -p "$(dirname "$f")" 2>/dev/null || return 1
+	jq -n --argjson s "$sj" --argjson l "$lj" '{schema: 1, storage_enabled: $s, library_enabled: $l}' > "$f.tmp.$$" 2>/dev/null &&
+		chmod 0600 "$f.tmp.$$" 2>/dev/null && mv -f "$f.tmp.$$" "$f" || { rm -f "$f.tmp.$$"; return 1; }
+}
+
+storage_state_apply() {   # re-commit uci flags from storage-state.json (post-pivot / boot resume)
+	local f s l cs cl changed=0
+	f=$(storage_state_file)
+	[ -s "$f" ] || return 0
+	jq -e 'type == "object"' "$f" >/dev/null 2>&1 || return 0
+	s=$(jq -r 'if has("storage_enabled") then (if .storage_enabled then "1" else "0" end) else "" end' "$f" 2>/dev/null || true)
+	l=$(jq -r 'if has("library_enabled") then (if .library_enabled then "1" else "0" end) else "" end' "$f" 2>/dev/null || true)
+	cs=$(uci -q get travelcat.config.storage_enabled 2>/dev/null || true)
+	cl=$(uci -q get travelcat.config.library_enabled 2>/dev/null || true)
+	case "$s" in
+	1) [ "$cs" = 1 ] || { uci -q set travelcat.config.storage_enabled=1; changed=1; } ;;
+	0) [ -z "$cs" ] || { uci -q delete travelcat.config.storage_enabled 2>/dev/null || true; changed=1; } ;;
+	esac
+	case "$l" in
+	1) [ "$cl" = 1 ] || { uci -q set travelcat.config.library_enabled=1; changed=1; } ;;
+	0) [ -z "$cl" ] || [ "$cl" = 0 ] || { uci -q set travelcat.config.library_enabled=0; changed=1; } ;;
+	esac
+	if [ "$changed" = 1 ]; then
+		uci -q commit travelcat
+		chmod 0644 /etc/config/travelcat 2>/dev/null || true
+		storage_log "storage: re-asserted uci flags from $(basename "$f") (storage_enabled=${s:-unchanged} library_enabled=${l:-unchanged})"
+	fi
+	return 0
+}
+
 # ---- UCI writers (worker / disable action only; never called by probe) --------------------------
 storage_uci() {   # uses STORAGE_CONFDIR when syncing the internal overlay
 	if [ -n "${STORAGE_CONFDIR:-}" ]; then
@@ -475,6 +528,11 @@ storage_sync_internal_disable() {
 			STORAGE_CONFDIR="$mnt/etc/config" storage_uci -q delete travelcat.config.storage_extras 2>/dev/null || true
 			STORAGE_CONFDIR="$mnt/etc/config" storage_uci commit travelcat 2>/dev/null || true
 			chmod 0644 "$mnt/etc/config/travelcat" 2>/dev/null || true
+		fi
+		if [ -s /etc/travelcat/storage-state.json ]; then
+			mkdir -p "$mnt/etc/travelcat" 2>/dev/null || true
+			cp -f /etc/travelcat/storage-state.json "$mnt/etc/travelcat/storage-state.json" 2>/dev/null &&
+				chmod 0600 "$mnt/etc/travelcat/storage-state.json" 2>/dev/null || true
 		fi
 		sync
 		umount "$mnt" 2>/dev/null || true

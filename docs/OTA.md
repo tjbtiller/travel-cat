@@ -227,13 +227,15 @@ package config file the device changed, and unpacks that archive on the new ROM.
 
 | Survives | How |
 |---|---|
-| cat name, SSIDs, open AP, LAN address, `travel.cat` | the identity is in **ROM** of the unit's own image; `board.d` re-applies it when `board.json` is regenerated |
+| cat name, SSIDs, open AP, LAN address, `travel.cat` | the unit identity (`unit.conf`/`unit.json`) is now in keep.d too; `board.d` prefers a kept `unit.conf` over a public-image `identity-override.conf`, and re-applies it when `board.json` is regenerated |
+| per-unit identity across a public-identity OTA | `/etc/travelcat/unit.conf`, `/etc/travelcat/unit.json` (in our keep.d): a real-identity unit stays real when adopting a `--public-identity` build; a fresh public image is generic |
 | joined networks and their keys | `/etc/config/wireless`, `/etc/config/travelmate` (all of `/etc/config/` is in base-files' keep list) |
 | DNS profile, tier, family name, night mode, walkthrough flag, auto-update switch | `/etc/config/travelcat` |
 | the root password, dropbear keys, authorized keys | `/etc/shadow`, `/etc/dropbear/` (base-files / dropbear keep lists) |
 | an update in flight, withdrawn builds | `/etc/travelcat/ota-state.json` (ours: `files/lib/upgrade/keep.d/travelcat`) |
+| desired storage/library flags | `/etc/travelcat/storage-state.json` (re-asserted after an extroot pivot) |
 | services the user switched off | `sysupgrade` writes `10_disable_services` into the archive |
-| **Replaced by the new image:** `version.json`, `unit.json`, `unit.conf`, `ota.pubkey`, the blocklist fallback, the PWA, every script | they live in ROM only |
+| **Replaced by the new image:** `version.json`, `ota.pubkey`, the blocklist fallback, the PWA, every script | they live in ROM only |
 
 **Trap 1 — a keep list that is too wide.** The list used to be the whole of `/etc/travelcat`.
 A keep-config upgrade then restores the *old* `version.json`, `unit.*` and key over the new
@@ -241,8 +243,9 @@ ROM: an updated cat reports the version it came from (so the updater "rolls back
 update), and a changed identity or key never arrives. Hence the narrow list — and the rule:
 
 > Anything under `/etc/travelcat` that a release changes must NOT be in
-> `files/lib/upgrade/keep.d/travelcat`. Only `/etc/config/travelcat` and
-> `/etc/travelcat/ota-state.json` are the cat's own state.
+> `files/lib/upgrade/keep.d/travelcat`. The kept files are the cat's own state —
+> `/etc/config/travelcat`, `ota-state.json`, `storage-state.json`, `library.auth`,
+> `extras-state.json`, and the per-unit identity `unit.conf`/`unit.json`.
 
 **Trap 2 — kept configuration shadows new defaults.** The same mechanism freezes `/etc/config`:
 a new ROM's `/etc/config/firewall` never reaches an upgraded unit. So:

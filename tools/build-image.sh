@@ -90,12 +90,12 @@ stage_overlay() {
   [ "$unit" = generic ] && return
   if [ "$PUBLIC_IDENTITY" = 1 ]; then
     public_identity_values "$unit"
-    # The generic public identity and a plain override file read by the identity hooks
-    # (board.d/90-travelcat-identity + uci-defaults/60-travelcat-identity). Local identities/ stay real.
+    # The generic public identity plus a plain fallback override read first by the identity
+    # hooks; an existing/kept unit.conf wins over it. Local identities/ stay real.
     printf "TC_UNIT=%s\nTC_CAT_NAME='%s'\nTC_SSID='%s'\nTC_HOSTNAME='%s'\n" \
       "$unit" "$PI_CAT" "$PI_SSID" "$PI_HOST" > "$dir/etc/travelcat/unit.conf"
     {
-      echo "# public-identity build override (read after unit.conf by the identity hooks)"
+      echo "# public-identity build override fallback (read before unit.conf; a kept unit.conf wins)"
       printf "TC_UNIT=%s\nTC_CAT_NAME='%s'\nTC_SSID='%s'\nTC_HOSTNAME='%s'\n" \
         "$unit" "$PI_CAT" "$PI_SSID" "$PI_HOST"
     } > "$dir/etc/travelcat/identity-override.conf"
