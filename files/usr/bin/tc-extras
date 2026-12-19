@@ -49,7 +49,7 @@ LIB=/usr/lib/travelcat/extras
 ETC=/etc/travelcat/extras
 WEB=/www/travelcat/extras
 ROOTS="$LIB $ETC $WEB"
-DEFAULT_URL='https://tyler-browning.com/travelcat/extras'
+DEFAULT_URL='https://store.tyler-browning.com/travelcat/extras'
 MEMINFO=${TC_EXTRAS_MEMINFO:-/proc/meminfo}
 MAX_MEMBERS=2000                   # a bundle's limits: files, and KiB once unpacked
 MAX_UNPACKED=16384
@@ -122,7 +122,12 @@ url_ok() {   # the channel is https — or plain http on loopback, which is only
 	esac
 	return 1
 }
-base_url() { local b; b=$(cfg extras_url); echo "${b:-$DEFAULT_URL}" | sed 's|/*$||'; }
+base_url() {   # travelcat.extras.url (UCI) overrides the baked default; legacy config.extras_url still read
+	local b
+	b=$(uci -q get travelcat.extras.url 2>/dev/null)
+	[ -n "$b" ] || b=$(cfg extras_url)
+	echo "${b:-$DEFAULT_URL}" | sed 's|/*$||'
+}
 name_ok() {   # a channel extra's name: what a directory, a uci value and a log line can carry
 	case "$1" in ''|[0-9-]*|*[!a-z0-9_-]*) return 1 ;; esac
 	[ ${#1} -le 32 ]
@@ -152,11 +157,22 @@ problem_for() {   # one calm sentence per outcome; the PWA shows it as it is
 }
 
 # ---- the channel -----------------------------------------------------------------------------------------
-fetch() { curl -sSL -f --connect-timeout 20 --max-time "$2" -o "$1" "$3" 2>>"$LOG"; }
-fetch_manifest() {   # $1 = base -> $WORK/manifest.json; FETCH = unreachable | unsigned
+fetch() {   # $1 = out, $2 = max time, $3 = url, [$4 = request header] — https scheme pinned, no redirect downgrade
+	local out=$1 max=$2 url=$3 hdr=${4:-} proto='=https' redir='=https'
+	case "$url" in
+	http://127.*|http://localhost[:/]*|http://\[::1\][:/]*) proto='=http'; redir='=http' ;;
+	esac
+	if [ -n "$hdr" ]; then
+		curl -sSL -f --connect-timeout 20 --max-time "$max" --proto "$proto" --proto-redir "$redir" -H "$hdr" -o "$out" "$url" 2>>"$LOG"
+	else
+		curl -sSL -f --connect-timeout 20 --max-time "$max" --proto "$proto" --proto-redir "$redir" -o "$out" "$url" 2>>"$LOG"
+	fi
+}
+fetch_manifest() {   # $1 = base -> $WORK/manifest.json; FETCH = unreachable | unsigned; manifest is never edge-cached
 	FETCH=unreachable
 	mkdir -p "$WORK"
-	fetch "$WORK/manifest.json" 60 "$1/manifest.json" && fetch "$WORK/manifest.json.sig" 30 "$1/manifest.json.sig" || return 1
+	fetch "$WORK/manifest.json" 60 "$1/manifest.json" 'Cache-Control: no-cache' \
+		&& fetch "$WORK/manifest.json.sig" 30 "$1/manifest.json.sig" 'Cache-Control: no-cache' || return 1
 	FETCH=unsigned
 	usign -V -q -p "$PUBKEY" -m "$WORK/manifest.json" -x "$WORK/manifest.json.sig" 2>/dev/null
 }
@@ -164,13 +180,14 @@ entries_ok() {   # $1 = entries json (an object keyed by extra name): every entr
 	jq -e 'type == "object" and (all(.[]; (type == "object") and ((.version | type) == "string") and ((.file | type) == "string")
 		and ((.sha256 | type) == "string") and ((.sha256 | length) == 64) and ((.size | type) == "number") and (.size > 0)
 		and ((.signature | type) == "string") and ((.signature | length) > 0)))' "$1" >/dev/null 2>&1 || return 1
-	local n line s f sig rest
+	local n line s f ver sig rest
 	for n in $(jq -r 'keys[]' "$1"); do
 		name_ok "$n" || return 1
-		line=$(jq -r --arg n "$n" '.[$n] | [.sha256, .file, .signature] | @tsv' "$1")
-		s=${line%%"$TAB"*}; rest=${line#*"$TAB"}; f=${rest%%"$TAB"*}; sig=${rest#*"$TAB"}
+		line=$(jq -r --arg n "$n" '.[$n] | [.sha256, .file, .signature, .version] | @tsv' "$1")
+		s=${line%%"$TAB"*}; rest=${line#*"$TAB"}; f=${rest%%"$TAB"*}; rest=${rest#*"$TAB"}; sig=${rest%%"$TAB"*}; ver=${rest#*"$TAB"}
 		case "$s" in ''|*[!0-9a-f]*) return 1 ;; esac
 		file_ok "$f" || return 1
+		[ "$f" = "$n-$ver.tar.gz" ] || return 1   # version-named immutable payload (edge-cached)
 		case "$sig" in ''|*[!A-Za-z0-9+/=]*) return 1 ;; esac
 	done
 }
@@ -196,10 +213,10 @@ record_action() {   # record_action <op> <name>: what the PWA's last request cam
 }
 channel_moved() {   # the channel may move one day: a signed manifest is the only thing allowed to say so
 	local url
-	url=$(jq -r '.url // ""' "$1")
-	[ -n "$url" ] && url_ok "$url" && [ "${url%/}" != "$(cfg extras_url)" ] || return 0
-	uci set travelcat.config.extras_url="${url%/}"; uci commit travelcat; chmod 0644 /etc/config/travelcat
-	log "channel moved to ${url%/}"
+	url=$(jq -r '.url // ""' "$1"); url=${url%/}
+	[ -n "$url" ] && url_ok "$url" && [ "$url" != "$(base_url)" ] || return 0
+	uci set travelcat.extras.url="$url"; uci commit travelcat; chmod 0644 /etc/config/travelcat
+	log "channel moved to $url"
 }
 
 # ---- install: gates 3 to 5, then a staged swap -----------------------------------------------------------

@@ -20,7 +20,7 @@ EXTRAS_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 . "$(dirname "${BASH_SOURCE[0]}")/ota-lib.sh"
 : "${TC_EXTRAS_UPLOAD:=none}"                 # none (stage only) | rsync
 : "${TC_EXTRAS_RSYNC_DEST:=}"                 # a static https webroot, served at TC_EXTRAS_URL
-: "${TC_EXTRAS_URL:=https://tyler-browning.com/travelcat/extras}"
+: "${TC_EXTRAS_URL:=https://store.tyler-browning.com/travelcat/extras}"
 : "${EXTRAS_BUILD:=$EXTRAS_ROOT/build/extras}"   # one directory per extra: its archive, signature, entry.json
 EXTRAS_CHANNEL=$EXTRAS_ROOT/build/extras-channel  # the tree that is uploaded: manifest + signature + archives
 extras_die() { echo "ERROR: $*" >&2; exit 1; }
@@ -80,7 +80,12 @@ extras_manifest() {
   local out=$1 tmp; tmp=$(mktemp)
   [[ -n $TC_EXTRAS_URL && $TC_EXTRAS_URL =~ ^(https|http):// ]] || extras_die "TC_EXTRAS_URL must be the channel's http(s) base address"
   [[ $TC_EXTRAS_URL =~ github\.com|githubusercontent\.com|github\.io ]] && extras_die "the extras channel never lives on GitHub — TC_EXTRAS_URL points at $TC_EXTRAS_URL"
-  for e in "$EXTRAS_BUILD"/*/entry.json; do [[ -f $e ]] || continue; jq -c '{(.name): del(.name)}' "$e" >> "$tmp"; done
+  for e in "$EXTRAS_BUILD"/*/entry.json; do
+    [[ -f $e ]] || continue
+    local n v f; n=$(jq -r .name "$e"); v=$(jq -r .version "$e"); f=$(jq -r .file "$e")
+    [[ $f == "$n-$v.tar.gz" ]] || { rm -f "$tmp"; extras_die "entry $n: payload file '$f' must be version-named $n-$v.tar.gz (immutable at the edge)"; }
+    jq -c '{(.name): del(.name)}' "$e" >> "$tmp"
+  done
   [[ -s $tmp ]] || { rm -f "$tmp"; extras_die "nothing staged under $EXTRAS_BUILD — tools/publish-extras.sh stage first"; }
   mkdir -p "$out"
   jq -s --arg url "$TC_EXTRAS_URL" --arg date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
@@ -103,9 +108,16 @@ extras_upload() {
   none) ota_log "upload disabled (TC_EXTRAS_UPLOAD=none): the channel is staged in $dir" ;;
   rsync)
     [[ -n $TC_EXTRAS_RSYNC_DEST ]] || extras_die "TC_EXTRAS_UPLOAD=rsync needs TC_EXTRAS_RSYNC_DEST"
-    rsync -rlt --chmod=F644 "$dir/manifest.json" "$dir/manifest.json.sig" "$dir"/*.tar.gz "$TC_EXTRAS_RSYNC_DEST/" \
-      || extras_die "rsync to $TC_EXTRAS_RSYNC_DEST failed"
-    ota_log "uploaded the channel to $TC_EXTRAS_RSYNC_DEST" ;;
+    # Payloads are version-named and IMMUTABLE at the edge: never overwrite a published archive.
+    local a
+    for a in "$dir"/*.tar.gz; do
+      [[ -f $a ]] || continue
+      rsync -rlt --ignore-existing --chmod=F644 "$a" "$TC_EXTRAS_RSYNC_DEST/" \
+        || extras_die "rsync payload $(basename "$a") to $TC_EXTRAS_RSYNC_DEST failed"
+    done
+    rsync -rlt --chmod=F644 "$dir/manifest.json" "$dir/manifest.json.sig" "$TC_EXTRAS_RSYNC_DEST/" \
+      || extras_die "rsync manifest to $TC_EXTRAS_RSYNC_DEST failed"
+    ota_log "uploaded the channel to $TC_EXTRAS_RSYNC_DEST (payloads immutable; manifest refreshed)" ;;
   *) extras_die "unknown TC_EXTRAS_UPLOAD '$TC_EXTRAS_UPLOAD'" ;;
   esac
 }

@@ -16,10 +16,6 @@ config travelcat 'config'
 	option ota_channel 'stable'
 	option ota_hour '3'
 	option ota_url 'https://github.com/tjbtiller/travel-cat/releases/download'
-# Extras: a SEPARATE signed channel — same release key, its own manifest — for everything that is
-# not base firmware. Nothing it carries is in the public repository or the public firmware channel
-# (its runbook lives on the private track); the image knows only this address.
-	option extras_url 'https://tyler-browning.com/travelcat/extras'
 	# configuration schema stamp, moved one up by /etc/uci-defaults/70-travelcat-migrate
 	option schema '1'
 	# Library (docs/EXTRAS-STORAGE-MUSIC.md): DLNA on by default; password hash is written at setup
@@ -31,3 +27,10 @@ config travelcat 'config'
 	# 	option key ''        # lives only on the device
 	# 	option priority '1'
 	# 	option home '1'
+# Extras: a SEPARATE signed channel — same release key, its own manifest — for everything that is
+# not base firmware. Nothing it carries is in the public repository or the public firmware channel
+# (its runbook lives on the private track); the image knows only this address. The baked default is
+# a placeholder pending the final origin; flip it without a reflash via `uci set travelcat.extras.url=...`
+# (only a signed manifest may move it automatically). Always https; payloads are version-named and immutable.
+config extras 'extras'
+	option url 'https://store.tyler-browning.com/travelcat/extras'

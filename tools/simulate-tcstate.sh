@@ -2035,11 +2035,11 @@ scenario_extras_channel() {   # the private signed extras channel (tc-extras): t
   ck "the nightly line: an hour after the firmware's, exactly once; the init script parses" "$(echo "$OUT" | tail -n 2 | tr '\n' ' ')" "1 init-ok "
 
   # the channel's address: uci overrides the baked default, and only a signed manifest may move it
-  console u1 'uci set travelcat.config.extras_url=https://elsewhere.invalid/travelcat/extras; uci commit travelcat; chmod 644 /etc/config/travelcat; /usr/bin/tc-extras check; echo "$(jq -r .outcome /var/run/travelcat/extras-channel.json) $(uci -q get travelcat.config.extras_url)"'
-  ck "where to ask is uci's to say — and the signed manifest's to move" "$OUT" "ok https://tyler-browning.com/travelcat/extras"
-  console u2 'uci set travelcat.config.extras_url=http://plain.example/x; uci commit travelcat; chmod 644 /etc/config/travelcat; n=$(grep -c "is not https" /var/run/travelcat/extras.log); /usr/bin/tc-extras check; echo "refused=$(( $(grep -c "is not https" /var/run/travelcat/extras.log) - n )) outcome=$(jq -r .outcome /var/run/travelcat/extras-channel.json)"'
+  console u1 'uci set travelcat.extras.url=https://elsewhere.invalid/travelcat/extras; uci commit travelcat; chmod 644 /etc/config/travelcat; /usr/bin/tc-extras check; echo "$(jq -r .outcome /var/run/travelcat/extras-channel.json) $(uci -q get travelcat.extras.url)"'
+  ck "where to ask is uci's to say — and the signed manifest's to move" "$OUT" "ok https://store.tyler-browning.com/travelcat/extras"
+  console u2 'uci set travelcat.extras.url=http://plain.example/x; uci commit travelcat; chmod 644 /etc/config/travelcat; n=$(grep -c "is not https" /var/run/travelcat/extras.log); /usr/bin/tc-extras check; echo "refused=$(( $(grep -c "is not https" /var/run/travelcat/extras.log) - n )) outcome=$(jq -r .outcome /var/run/travelcat/extras-channel.json)"'
   ck "a channel that is not https is refused before a request is made" "$OUT" "refused=1 outcome=ok"
-  console u3 'uci set travelcat.config.extras_url=https://tyler-browning.com/travelcat/extras; uci commit travelcat; chmod 644 /etc/config/travelcat'
+  console u3 'uci set travelcat.extras.url=https://store.tyler-browning.com/travelcat/extras; uci commit travelcat; chmod 644 /etc/config/travelcat'
 
   # the manifest itself: an extra that needs a newer firmware, edited bytes, a firmware manifest
   extras_fixture 1.0.0 999999999999 "Needs a newer firmware"
