@@ -123,6 +123,14 @@ Run the **user walkthrough end-to-end** on Unit A exactly as designed (DESIGN §
 
 Repeat the full walkthrough on Unit B (`Cat-B express`).
 
+**Extras channel live check (after `tc-extras` is merged into the build; run from the unit):**
+- [ ] Fetch and `usign`-verify the live channel manifest against the ROM key, then run the client check:
+      `curl -fsS -o /tmp/extras-m.json https://store.tyler-browning.com/travelcat/extras/manifest.json`,
+      `curl -fsS -o /tmp/extras-m.sig https://store.tyler-browning.com/travelcat/extras/manifest.json.sig`,
+      `usign -V -p /etc/travelcat/ota.pubkey -m /tmp/extras-m.json -x /tmp/extras-m.sig` → `OK`,
+      `tc-extras check` → `/var/run/travelcat/extras-channel.json` reports `outcome:"ok"`, `problem:null`.
+      The host origin port `8797` (8799 was taken) is bench-debug only; the unit uses the https URL.
+
 **Two-units-together test:** power both side by side; iPhone sees both SSIDs;
 join/leave each 3×; confirm zero confusion (distinct names do the work).
 
