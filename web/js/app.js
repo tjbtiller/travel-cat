@@ -108,6 +108,7 @@ const U = {
   savedSig: '', protUpdating: false, protMsg: '', protErr: '', protMsgTimer: 0,
   vpnSig: '', vpnActionBusy: null, vpnErr: '', vpnErrTimer: 0,
   wifiPwPending: null, wifiPwPosting: false, wifiPwPostAt: 0, wifiPwInitiated: false, wifiRejoin: null,
+  ledPending: null,
   sheetSeq: 0,
   storageEnableAt: 0, storageAdmin: { phase: null, error: '' }, storageSheetSig: '',
   tailscalePendingAt: 0,
@@ -744,6 +745,11 @@ function applyState(st) {
   }
   S.state.wifi_password_set = !!S.state.wifi_password_set;
   S.state.wifi_password_rev = Math.max(0, Math.round(Number(S.state.wifi_password_rev) || 0));
+  if (U.ledPending) {
+    if (!!S.state.led_night === U.ledPending.night) U.ledPending = null;
+    else if (Date.now() - U.ledPending.at < 6000) S.state.led_night = U.ledPending.night;
+    else U.ledPending = null;
+  }
   const blIn = (incoming && incoming.blocklist && typeof incoming.blocklist === 'object')
     ? incoming.blocklist : (S.state.blocklist || {});
   S.state.blocklist = { active: false, source: 'off', entries: 0, updated: 0, busy: false, error: null, ...blIn };
@@ -1356,16 +1362,21 @@ function renderSavedNetworks(st, savedList) {
   box.replaceChildren();
   for (const s of savedList) {
     const current = s.current === true || s.ssid === st.uplink_ssid;
+    const trusted = !!s.trusted;
     const row = el('button', {
       type: 'button', class: 'row saved-row', 'data-saved-ssid': s.ssid,
-      'aria-label': `${s.ssid}, ${s.trusted ? 'home network, lighter protection' : 'untrusted, strict protection'}${current ? ', connected' : ''}. Change protection`,
+      'aria-label': `${s.ssid}, ${trusted ? 'home network, lighter protection' : 'untrusted, strict protection'}${current ? ', connected' : ''}. Change protection`,
     },
       el('span', { class: 'row-main' },
         el('span', { class: 'row-label' }, s.ssid),
-        el('span', { class: 'row-sub2' }, s.trusted ? 'Home network · lighter protection' : 'Public or hotel · strict protection')),
+        el('span', { class: 'row-sub2' }, trusted ? 'Home network · lighter protection' : 'Public or hotel · strict protection')),
       current ? el('span', { class: 'current-tag' }, 'Connected') : null,
       el('span', { class: 'chev', 'aria-hidden': 'true' }, '›'));
-    box.append(row);
+    const chip = el('button', {
+      type: 'button', class: 'trust-chip' + (trusted ? ' on' : ''), 'data-saved-trust-ssid': s.ssid,
+      'aria-label': `Protection for ${s.ssid}: ${trusted ? 'home network, lighter protection' : 'strict protection'}. Change protection`,
+    }, trusted ? 'Home' : 'Strict');
+    box.append(el('div', { class: 'net-item saved-item', 'data-saved-item': s.ssid }, row, chip));
   }
 }
 
@@ -1614,9 +1625,10 @@ function renderSettings(st) {
   setHidden($('#settings-advanced'), tier !== 'advanced');
 
   const night = !!st.led_night;
+  const lightOn = !night;
   const led = $('#row-led');
-  if (led.getAttribute('aria-checked') !== String(night)) led.setAttribute('aria-checked', String(night));
-  led.classList.toggle('on', night);
+  if (led.getAttribute('aria-checked') !== String(lightOn)) led.setAttribute('aria-checked', String(lightOn));
+  led.classList.toggle('on', lightOn);   // iOS UISwitch semantics: right/on = light on
   setText($('#led-state'), night ? 'Night (off)' : 'On');
 
   const upd = st.update || {};
@@ -1739,14 +1751,19 @@ function openAdminTierSheet(tier, initialError) {
 }
 
 async function toggleLed() {
-  const night = !S.state.led_night;
+  if (U.ledPending) return;   // one tap flips immediately; ignore a rapid second tap while saving
+  const prev = !!S.state.led_night;
+  const night = !prev;
+  const pending = { night, at: Date.now() };
+  U.ledPending = pending;
   S.state.led_night = night;
   renderSettings(S.state);
   try {
     await api('led.set', { night });
     toast(night ? 'Status light off for the night.' : 'Status light on.', 1800);
   } catch (err) {
-    S.state.led_night = !night;
+    if (U.ledPending === pending) U.ledPending = null;
+    S.state.led_night = prev;
     renderSettings(S.state);
     toast('Couldn’t change the light — try again.');
   }
@@ -4770,17 +4787,20 @@ function selectLibTab(tab) {
   }
   renderLibrary(S.state);
 }
-function go(hash) {
-  if (location.hash === hash) { route(); return; }
-  location.hash = hash;
-}
-window.addEventListener('hashchange', () => {
+function routeAfterHash() {
   route();
   if (U.route === 'home' && U.wtResume) {
     U.wtResume = false;
     openWalkthrough(4);
   }
-});
+}
+function go(hash) {
+  if (location.hash !== hash) {
+    try { history.pushState(null, '', hash); } catch (err) { location.hash = hash; }
+  }
+  routeAfterHash();   // synchronous: never depend on the browser delivering hashchange
+}
+window.addEventListener('hashchange', routeAfterHash);
 
 /* ---------- wiring ---------- */
 function wire() {
@@ -4828,9 +4848,10 @@ function wire() {
   $('#portal-recheck').addEventListener('click', checkPortal);
 
   $('#saved-list').addEventListener('click', (e) => {
+    const chip = e.target.closest('.trust-chip');
     const row = e.target.closest('button[data-saved-ssid]');
-    if (!row) return;
-    const ssid = row.dataset.savedSsid;
+    if (!chip && !row) return;
+    const ssid = chip ? chip.dataset.savedTrustSsid : row.dataset.savedSsid;
     const saved = (S.state.saved_networks || []).find((s) => s.ssid === ssid);
     openTrustSheet(ssid, saved ? !!saved.trusted : false);
   });

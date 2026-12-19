@@ -306,6 +306,8 @@ do_http() {  # <image> — boot it, then serve with the image's own uhttpd; curl
   ok() { if [ "$2" = "$3" ]; then echo "  PASS $1 -> $2"; else echo "  FAIL $1 -> $2 (want $3)"; bad=$((bad+1)); fi; }
   code=$(get /);                              ok "/ (redirect)" "$code" 200;  echo "      points at /travelcat/: $(grep -c '/travelcat/' "$WORK/body")"
   code=$(get /travelcat/);                    ok "/travelcat/ (PWA index)" "$code" 200; echo "      $(stat -c %s "$WORK/body") bytes, apple-mobile-web-app-title present: $(grep -c apple-mobile-web-app-title "$WORK/body")"
+  bid=$(jq -r .build_id "$root/etc/travelcat/version.json" 2>/dev/null || true)
+  ok "/travelcat/ shell assets are build-stamped (cache-bust)" "$(grep -o 'app\.css?v=[0-9]*' "$WORK/body" | head -1)/$(grep -o 'app\.js?v=[0-9]*' "$WORK/body" | head -1)" "app.css?v=$bid/app.js?v=$bid"
   code=$(get /travelcat/js/app.js);           ok "/travelcat/js/app.js" "$code" 200
   code=$(get /travelcat/icons/icon-192.png);  ok "/travelcat/icons/icon-192.png" "$code" 200
   code=$(get '/cgi-bin/tc-api?op=state');     ok "/cgi-bin/tc-api?op=state" "$code" 200; echo "      $(jq -c '{walkthrough_done,cat}' "$WORK/body" 2>/dev/null || echo 'not JSON')"

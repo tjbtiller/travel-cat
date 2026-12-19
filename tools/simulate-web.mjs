@@ -110,7 +110,7 @@ const dev = {
   mullvadError: '', importError: '', blocklistEngineError: '',
   mullvadDelayMs: 650, importDelayMs: 450,
   adminGranted: false, adminRequests: 0, tierAdminError: 0, tierPosts: 0,
-  updatePosts: 0, updateInstallError: 0,
+  updatePosts: 0, updateInstallError: 0, ledPosts: 0, ledDelayMs: 0,
   wifiPasswordPosts: 0, wifiClearPosts: 0, wifiFailures: 0, wifiEngineDelayMs: 500,
   lastWifiPassword: '',
   lastVpnSetup: null, lastImport: null, lastImportRid: '', importSeq: 0,
@@ -140,7 +140,7 @@ function resetDev(over = {}) {
     mullvadError: '', importError: '', blocklistEngineError: '',
     mullvadDelayMs: 650, importDelayMs: 450,
     adminGranted: false, adminRequests: 0, tierAdminError: 0, tierPosts: 0,
-    updatePosts: 0, updateInstallError: 0,
+    updatePosts: 0, updateInstallError: 0, ledPosts: 0, ledDelayMs: 0,
     wifiPasswordPosts: 0, wifiClearPosts: 0, wifiFailures: 0, wifiEngineDelayMs: 500,
     lastWifiPassword: '',
     lastVpnSetup: null, lastImport: null, lastImportRid: '', importSeq: 0,
@@ -814,12 +814,18 @@ const server = http.createServer((req, res) => {
         res.end('{"ok":true,"queued":true}');
         return;
       }
+      if (op === 'led.set') {
+        dev.ledPosts++;
+        const night = !!body.night;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{"ok":true,"queued":true}');
+        later(dev.ledDelayMs, () => { dev.state.led_night = night; });
+        return;
+      }
       if (op === 'dns.set') {
         if (body.profile) dev.state.dns_profile = body.profile;
       } else if (op === 'rename') {
         dev.state.family_name = body.family_name || null;
-      } else if (op === 'led.set') {
-        dev.state.led_night = !!body.night;
       } else if (op === 'network.forget') {
         dev.state.saved_networks = (dev.state.saved_networks || []).filter((s) => s.ssid !== body.ssid);
         dev.state.networks = (dev.state.networks || []).filter((n) => n.ssid !== body.ssid);
@@ -903,12 +909,26 @@ async function launchChrome(url) {
     }
     return false;
   };
+  const tap = async (selector) => {   // real pointer press/release through Chrome hit-testing, not element.click()
+    const pos = JSON.parse(await ev(`(() => {
+      const e = document.querySelector(${JSON.stringify(selector)});
+      if (!e) return 'null';
+      e.scrollIntoView({ block: 'center' });
+      const r = e.getBoundingClientRect();
+      return JSON.stringify({ x: r.left + r.width / 2, y: r.top + r.height / 2 });
+    })()`));
+    if (!pos) throw new Error('tap: missing ' + selector);
+    await sleep(70);
+    await send('Input.dispatchMouseEvent', { type: 'mousePressed', x: pos.x, y: pos.y, button: 'left', clickCount: 1 });
+    await send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: pos.x, y: pos.y, button: 'left', clickCount: 1 });
+    await sleep(90);
+  };
   const close = async () => {
     try { ws.close(); } catch {}
     child.kill('SIGKILL');
     try { fs.rmSync(profile, { recursive: true, force: true }); } catch {}
   };
-  return { send, ev, goto, waitFor, errors, close };
+  return { send, ev, goto, waitFor, tap, errors, close };
 }
 
 /* ---------------- tests ---------------- */
@@ -1034,7 +1054,7 @@ try {
     blocklist: { active: true, source: 'live', entries: 363000, updated: Math.floor(Date.now() / 1000) - 7200, busy: false, error: null },
   });
   await chrome.goto('/travelcat/#networks');
-  ck('saved networks are listed separately on the picker', await chrome.waitFor(`document.querySelectorAll('#saved-list button').length === 2`, 3000), await chrome.ev(`document.querySelector('#saved-list').innerText`));
+  ck('saved networks are listed separately on the picker, each with a trust control', await chrome.waitFor(`document.querySelectorAll('#saved-list .saved-row').length === 2 && document.querySelectorAll('#saved-list .saved-item .trust-chip').length === 2 && [...document.querySelectorAll('#saved-list .trust-chip')].every((c) => c.textContent === 'Strict')`, 3000), await chrome.ev(`document.querySelector('#saved-list').innerText`));
   ck('saved list explains strict vs home in plain words', await chrome.ev(`document.querySelector('#saved-list').innerText.includes('strict protection') && document.querySelector('#saved-list').innerText.includes('2 saved') === false`));
   ck('saved scan rows get a trust chip; unsaved rows do not', await chrome.waitFor(`document.querySelectorAll('#net-list .trust-chip').length === 2 && document.querySelector('#net-list .trust-chip').textContent === 'Strict'`, 3000));
   await chrome.ev(`document.querySelector('#net-list .trust-chip').click()`);
@@ -1043,8 +1063,9 @@ try {
   const trustedHome = await chrome.waitFor(`document.querySelector('#sheet-backdrop').hidden && document.querySelector('#row-protection-value').textContent === 'Home · lighter'`, 5000);
   ck('marking a saved network Home applies lenient protection and turns the blocklist off', trustedHome && dev.state.protection === 'lenient' && dev.state.uplink_trusted === true && dev.state.blocklist.active === false && dev.state.blocklist.source === 'off', JSON.stringify({ prot: dev.state.protection, bl: dev.state.blocklist }));
   ck('scan row chip reflects Home after state confirms', await chrome.waitFor(`document.querySelector('#net-list .trust-chip').textContent === 'Home'`, 4000), await chrome.ev(`document.querySelector('#net-list .trust-chip').textContent`));
+  ck('saved network trust control reflects Home after state confirms', await chrome.waitFor(`document.querySelector('#saved-list .trust-chip').textContent === 'Home'`, 4000), await chrome.ev(`document.querySelector('#saved-list .trust-chip').textContent`));
 
-  await chrome.ev(`document.querySelector('#saved-list button').click()`);
+  await chrome.ev(`document.querySelector('#saved-list .saved-row').click()`);
   await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-title').textContent === 'Protection for this network'`, 2000);
   await chrome.ev(`document.querySelector('#sheet-body input[name="trust-choice"][value="no"]').click()`);
   dev.trustFailures = 1;
@@ -1226,8 +1247,8 @@ try {
     ck(`${label} sheet fits 320x300: title at top, primary action reachable, no horizontal overflow`, m.sw <= m.iw + 1 && m.ssw <= m.scw + 1 && m.titleTop >= 0 && m.actBottom <= m.sheetBottom + 1 && m.sheetBottom <= m.vh + 1 && m.scrollable, raw);
   };
   await chrome.goto('/travelcat/#networks');
-  await chrome.waitFor(`document.querySelectorAll('#saved-list button').length === 2`, 2500);
-  await chrome.ev(`document.querySelector('#saved-list button').click()`);
+  await chrome.waitFor(`document.querySelectorAll('#saved-list .saved-row').length === 2`, 2500);
+  await chrome.ev(`document.querySelector('#saved-list .saved-row').click()`);
   await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden`, 1500);
   await sheetFit('trust');
   await chrome.ev(`document.querySelector('#sheet-actions .btn-ghost').click()`);
@@ -1838,6 +1859,61 @@ try {
   const lib320 = JSON.parse(await chrome.ev(`JSON.stringify({ sw: document.documentElement.scrollWidth, iw: window.innerWidth, missing: [...document.querySelectorAll('#screen-library *')].filter((e) => { const r = e.getBoundingClientRect(); return r.width > 0 && (r.right > window.innerWidth + 1 || r.left < -1); }).length })`));
   ck('library screen fits 320px width with no overflow', lib320.sw <= lib320.iw + 1 && lib320.missing === 0, JSON.stringify(lib320));
   await chrome.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 664, deviceScaleFactor: 2, mobile: true });
+
+  /* ===== Owner phone regression: stale-cache bust, home cards, saved trust controls, LED switch ===== */
+  resetDev({
+    walkthrough_done: true, state: 'ONLINE', uplink_ssid: 'HomeNet', tier: 'basic', led_night: false,
+    saved_networks: [
+      { ssid: 'HomeNet', trusted: true, current: true },
+      { ssid: 'Hilton Honors', trusted: false, current: false },
+    ],
+    networks: [
+      { ssid: 'HomeNet', bars: 4, locked: true, current: true, saved: true, trusted: true },
+      { ssid: 'Hilton Honors', bars: 3, locked: true, current: false, saved: true, trusted: false },
+    ],
+    uplink_trusted: true, protection: 'lenient', blocklist: { active: false, source: 'off', entries: 0 },
+  });
+  await chrome.goto('/travelcat/');
+  await chrome.waitFor(`document.querySelector('#walkthrough').hidden && !document.querySelector('#screen-home').hidden`, 4000);
+  ck('shell CSS/JS URLs are build-stamped to defeat stale browser caches', await chrome.ev(`document.querySelector('link[rel="stylesheet"]').getAttribute('href').includes('app.css?v=') && document.querySelector('script[src*="js/app.js"]').getAttribute('src').includes('app.js?v=')`), await chrome.ev(`document.querySelector('link[rel="stylesheet"]').getAttribute('href') + ' / ' + document.querySelector('script[src*="js/app.js"]').getAttribute('src')`));
+  await chrome.tap('#row-protection');
+  ck('real tap on Protection opens the Protection screen', await chrome.waitFor(`location.hash === '#protection' && !document.querySelector('#screen-protection').hidden && document.querySelector('#screen-home').hidden`, 2500), await chrome.ev(`location.hash`));
+  await chrome.goto('/travelcat/');
+  await chrome.waitFor(`!document.querySelector('#screen-home').hidden`, 2500);
+  await chrome.tap('#row-vpn');
+  ck('real tap on VPN opens the VPN screen', await chrome.waitFor(`location.hash === '#vpn' && !document.querySelector('#screen-vpn').hidden && document.querySelector('#screen-home').hidden`, 2500), await chrome.ev(`location.hash`));
+  await chrome.goto('/travelcat/');
+  await chrome.waitFor(`!document.querySelector('#screen-home').hidden`, 2500);
+  await chrome.tap('#row-library');
+  ck('real tap on Library with no stick opens the calm empty-state offer', await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-title').textContent === 'Library' && document.querySelector('#library-sheet-body').innerText.includes('USB stick plugged into Travel Cat') && document.querySelector('#library-sheet-body').innerText.includes('only USB port') && document.querySelector('#library-sheet-body').innerText.includes('never formats') && ![...document.querySelectorAll('#sheet-actions button')].some((b) => b.textContent.includes('Erase')) && !!document.querySelector('#library-close')`, 2500), await chrome.ev(`document.querySelector('#sheet-body').innerText`));
+  await chrome.ev(`document.querySelector('#library-close').click()`);
+  await chrome.goto('/travelcat/#networks');
+  await chrome.waitFor(`document.querySelectorAll('#saved-list .saved-row').length === 2`, 2500);
+  ck('saved networks show a Home/Strict trust control per entry', await chrome.ev(`[...document.querySelectorAll('#saved-list .saved-item')].map((i) => i.querySelector('.trust-chip') && i.querySelector('.trust-chip').textContent).join('/') === 'Home/Strict'`), await chrome.ev(`document.querySelector('#saved-list').innerText`));
+  await chrome.tap('#saved-list .saved-item:nth-of-type(2) .trust-chip');
+  ck('tapping a saved network trust control opens its Home/Public sheet', await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-title').textContent === 'Protection for this network' && document.querySelector('#sheet-body').innerText.includes('Hilton Honors')`, 2000), await chrome.ev(`document.querySelector('#sheet-title').textContent`));
+  await chrome.ev(`document.querySelector('#sheet-actions .btn-ghost').click()`);
+  await chrome.goto('/travelcat/#settings');
+  await chrome.waitFor(`!document.querySelector('#screen-settings').hidden && !!document.querySelector('#row-led')`, 2500);
+  const ledStateExpr = `(() => { const row = document.querySelector('#row-led'), sw = row.querySelector('.switch'), knob = sw.querySelector('span'); const a = sw.getBoundingClientRect(), b = knob.getBoundingClientRect(); return JSON.stringify({ on: row.classList.contains('on'), aria: row.getAttribute('aria-checked'), val: document.querySelector('#led-state').textContent, offset: Math.round(b.left - a.left) }); })()`;
+  await chrome.ev(`document.querySelector('#row-led').scrollIntoView({ block: 'center' })`); await sleep(120);
+  const led0 = JSON.parse(await chrome.ev(ledStateExpr));
+  ck('LED switch starts On at the right/on position (iOS convention)', led0.on && led0.aria === 'true' && led0.val === 'On' && led0.offset > 10, JSON.stringify(led0));
+  dev.ledDelayMs = 2400;
+  await chrome.tap('#row-led');
+  await sleep(260); // let the 0.2 s knob transition finish; state class/aria update on the tap itself
+  const led1 = JSON.parse(await chrome.ev(ledStateExpr));
+  ck('single tap turns the LED off immediately: left/off + Night (off), one POST', !led1.on && led1.aria === 'false' && led1.val === 'Night (off)' && led1.offset < 10 && dev.ledPosts === 1, JSON.stringify({ led: led1, posts: dev.ledPosts }));
+  await sleep(1700);
+  const ledStale = JSON.parse(await chrome.ev(ledStateExpr));
+  ck('a stale state poll before the engine applies does not snap the switch back', !ledStale.on && ledStale.aria === 'false' && ledStale.val === 'Night (off)' && dev.state.led_night === false, JSON.stringify({ ui: ledStale, server: dev.state.led_night }));
+  for (let i = 0; i < 30 && dev.state.led_night !== true; i++) await sleep(100);
+  await sleep(1800); // let the confirming poll clear the pending flag
+  dev.ledDelayMs = 0;
+  await chrome.tap('#row-led');
+  await sleep(260);
+  const led2 = JSON.parse(await chrome.ev(ledStateExpr));
+  ck('after confirmation one tap turns the LED back On at the right/on position', led2.on && led2.aria === 'true' && led2.val === 'On' && led2.offset > 10 && dev.ledPosts === 2, JSON.stringify({ led: led2, posts: dev.ledPosts, server: dev.state.led_night }));
 
 } finally {
   const errs = chrome.errors.filter((e) => !/Failed to load resource|ERR_EMPTY_RESPONSE|ERR_CONNECTION/.test(e));

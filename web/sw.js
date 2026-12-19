@@ -2,12 +2,13 @@
  * NOTE: service workers require a secure context. Served over plain http://travel.cat
  * this file never registers (see app.js); it exists so the app is install-grade when
  * fronted by TLS (or on localhost for testing). See docs/DESIGN.md §7. */
-const CACHE = 'travelcat-shell-v3';
+const BUILD = '__BUILD_ID__';
+const CACHE = 'travelcat-shell-v4-' + BUILD;
 const SHELL = [
   './',
   'index.html',
-  'css/app.css',
-  'js/app.js',
+  'css/app.css?v=' + BUILD,
+  'js/app.js?v=' + BUILD,
   'manifest.webmanifest',
   'icons/icon.svg',
   'icons/icon-192.png',

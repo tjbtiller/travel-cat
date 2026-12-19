@@ -478,8 +478,9 @@ and shows a "you can always come back" note).
   show/hide + validation, no `prompt()`)
 - Settings: Experience level picker, Internet helper (5 DNS profiles), Forget current
   network (when connected), Restart Cat-A
-- Saved network trust (tap a saved network → Trusted / Untrusted; `network.trust.set`;
-  §4) and the plain-language VPN screen (Home WireGuard `.conf` import + Mullvad
+- Saved network trust (every saved-network entry and scan row carries a Home/Strict
+  trust chip; tap it or the row → Home/Public sheet; `network.trust.set`; §4) and the
+  plain-language VPN screen (Home WireGuard `.conf` import + Mullvad
   account number setup, connect/disconnect, `vpn.*` ops; §4)
 - **Protection & VPN UI (2026-12-18):** Home rows **Protection** and **VPN** open plain-language
   screens. Protection shows Strict ON / Home · lighter / Paused, live-or-fallback blocklist
@@ -507,7 +508,8 @@ hint (§1; ops `wifi.password.set` / `wifi.password.clear`). This lives in Setti
 for every tier so a non-technical user can set their own router password.
 
 **Basic** (+):
-- Status light switch (LED night mode; `led.set`)
+- Status light switch (right/on = light on, left/off = Night off, iOS UISwitch
+  convention; optimistic single-tap guarded against stale polls; `led.set`)
 - Software update: "Up to date · checked <when>" / "Update available", *Check now*, *Update now*,
   the auto-update switch (`ota.check` / `ota.install` / `ota.auto`; manual `ota.install`
   requires the side-switch admin grant, while the cat's automatic nightly update needs none).
@@ -647,11 +649,16 @@ single amber note + one retry button; never a red wall of error text. The cat lo
   native one-tap install** needs a secure context (https or localhost) + service
   worker for `beforeinstallprompt`; over plain http the row/step detects this and
   shows the honest fallback (browser menu shortcut steps + the HTTPS caveat), never a
-  dead button. `sw.js` (`travelcat-shell-v3`) caches the static shell network-first
-  for navigations, cache-first for assets, and bypasses `/cgi-bin/` (live state);
-  it registers only when `isSecureContext` and is therefore inert on-device until
-  fronted by TLS (the router is the server — offline shell cache is a future-TLS
-  nicety; documented, not an oversight). v1 remains iPhone-first.
+  dead button. `sw.js` (`travelcat-shell-v4-<build_id>`) caches the static shell
+  network-first for navigations, cache-first for assets, and bypasses `/cgi-bin/`
+  (live state); `build-image.sh` stamps `?v=<build_id>` on `css/app.css` and
+  `js/app.js` in index.html and the SW shell list so a phone's heuristic HTTP cache
+  (uhttpd sends no Cache-Control and squashfs mtimes are fixed) cannot keep an old
+  app.js across reflashes; `sw.js` registers only when `isSecureContext` and is
+  therefore inert on-device until fronted by TLS (the router is the server —
+  offline shell cache is a future-TLS nicety; documented, not an oversight).
+  `go()` updates history and calls `route()` synchronously, never relying only on
+  the hashchange event to open Protection/VPN/Library. v1 remains iPhone-first.
 - **iOS overlays & keyboard (2026-12-18 fix):** walkthrough and bottom-sheet overlays are
   pinned to `window.visualViewport` height/offsetTop via a live CSSOM `:root` rule
   (`--tc-vvh`/`--tc-vvo`, no inline styles), synced on resize/orientation/visualViewport
