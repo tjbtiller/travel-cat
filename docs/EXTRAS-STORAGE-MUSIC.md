@@ -76,7 +76,7 @@ Exact closures over the shipped unit-A manifest (`libc`/kernel excluded as alrea
 | Service / package group | Version(s) | apk bytes | Installed bytes | Packages added |
 |---|---:|---:|---:|---:|
 | **SMB**: `ksmbd-server` + `kmod-fs-ksmbd` + `wsdd2` | 3.5.6-r1, 6.12.112-r1, 2023.12.21~b676d8ac-r2 | **364,812** (356.3 KiB) | **867,452** (0.83 MiB) | 15 |
-| **WebDAV / media HTTP**: `lighttpd` + `lighttpd-mod-webdav_min` (+ `libpcre2`; `libmbedtls21` already in image via wpad) | 1.4.85-r1, 10.47-r1 | **326,484** (318.8 KiB) | **701,056** (0.67 MiB) | 3 |
+| **WebDAV / media HTTP**: `lighttpd` + `lighttpd-mod-webdav_min` + `lighttpd-mod-auth` + `lighttpd-mod-authn_file` (the auth modules the generated conf loads; + `libpcre2`; `libmbedtls21` already in image via wpad) | 1.4.85-r1, 10.47-r1 | **326,484** (318.8 KiB) | **701,056** (0.67 MiB) | 3 |
 | **DLNA**: `minidlna` with `libffmpeg` satisfied by `libffmpeg-mini` (+ sqlite, jpeg-turbo, vorbis, flac, exif, id3tag, bz2, ogg, atomic) | 1.3.3-r1, 6.1.4-r1 | **2,101,334** (2,052.1 KiB) | **5,474,934** (5.22 MiB) | 11 |
 | **Total MVP services (union)** | | **2,792,630 (2.66 MiB)** | **7,043,442 (6.72 MiB)** | **29** |
 
@@ -389,7 +389,7 @@ Keep the shipped extroot path **byte-compatible**; add a library layer.
   `library.playlist.save/delete`; publish `storage.library`; keep `storage.*`/`extras.*` intact.
   `tc-api` GET default JSON gains the library defaults (like the other objects). All POSTs remain
   tiny JSON; **no file bytes through tc-api** in the recommended path.
-- **`tools/build-image.sh`:** add `ksmbd-server kmod-fs-ksmbd wsdd2 lighttpd
+- **`tools/build-image.sh`:** add `ksmbd-server kmod-fs-ksmbd wsdd2 lighttpd lighttpd-mod-auth lighttpd-mod-authn_file
   lighttpd-mod-webdav_min minidlna libffmpeg-mini` to `PACKAGES` (pin `libffmpeg-mini` so the
   virtual `libffmpeg` cannot pull `libffmpeg-full`), and add the new init script/script files to
   `files/`. Manifest/simulator counts change (192 → 221 packages).

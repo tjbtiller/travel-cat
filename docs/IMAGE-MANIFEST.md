@@ -18,7 +18,7 @@ netifd wireless shape), USB extroot + Tailscale (`block-mount`, `e2fsprogs`, `km
 `kmod-usb-storage-uas`, `kmod-fs-ext4`, `kmod-tun`, `sfdisk`, `/etc/config/fstab` option (a),
 `tc-storage`/`storage.sh` with atomic cmdline-checked locks + requeue, `storage.*`/`extras.*` ops,
 PWA Extra storage/Tailscale screens), the Library MVP (baked SMB/WebDAV/DLNA services
-`ksmbd-server` + `kmod-fs-ksmbd`, `wsdd2`, `lighttpd` + `lighttpd-mod-webdav_min`, `minidlna` +
+`ksmbd-server` + `kmod-fs-ksmbd`, `wsdd2`, `lighttpd` + `lighttpd-mod-auth` + `lighttpd-mod-authn_file` + `lighttpd-mod-webdav_min`, `minidlna` +
 `libffmpeg-mini`; `tc-media`/`media.sh`, `library.*` state+ops, `/srv/media` + `travelcat-media`
 fstab, PWA Library tab), the offline on-demand Wi-Fi scan model (no periodic picker scans), the
 mt7615e 5 GHz VHT20 cap, the **stale-shell/UX fix** (build-stamped asset URLs/SW cache, synchronous
@@ -85,7 +85,7 @@ Image layout (all three): kernel 2,124,003 bytes, squashfs at byte 2,124,003 —
 
 - OpenWrt 25.12.6, target `ramips/mt76x8`, profile **`cudy_tr1200-v1`**, kernel 6.12.112, `apk` package manager.
 - Packages added over the default set:
-  `travelmate https-dns-proxy jq curl uhttpd uhttpd-mod-ubus luci luci-app-travelmate luci-app-https-dns-proxy wireguard-tools kmod-wireguard block-mount e2fsprogs kmod-usb-storage kmod-usb-storage-uas kmod-fs-ext4 kmod-tun sfdisk ksmbd-server kmod-fs-ksmbd wsdd2 lighttpd lighttpd-mod-webdav_min minidlna libffmpeg-mini-any`
+  `travelmate https-dns-proxy jq curl uhttpd uhttpd-mod-ubus luci luci-app-travelmate luci-app-https-dns-proxy wireguard-tools kmod-wireguard block-mount e2fsprogs kmod-usb-storage kmod-usb-storage-uas kmod-fs-ext4 kmod-tun sfdisk ksmbd-server kmod-fs-ksmbd wsdd2 lighttpd lighttpd-mod-auth lighttpd-mod-authn_file lighttpd-mod-webdav_min minidlna libffmpeg-mini-any`
   (extroot + Tailscale prerequisites plus Library MVP SMB/WebDAV/DLNA services; the target `ramips/mt76x8` index supplies `block-mount`; closure brings the manifest to 221 packages)
 - Overlay staged by `tools/build-image.sh`: `files/`, plus `web/` as `/www/travelcat/`, `keys/ota.pubkey`
   as `/etc/travelcat/ota.pubkey`, and a build stamp `/etc/travelcat/version.json` (VERSION, UTC
@@ -312,7 +312,7 @@ Also proven by the same run:
     in `61-travelcat-net` (only radars/paths whose driver is `mt7615e`, channels ≥32; fixes the
     VHT80 data-plane stall documented in `FLASH-CHEAT.md`).
   - `feat/library-mvp` (`3a0edd5c`, merged `3bd0c40`): baked `ksmbd-server`, `kmod-fs-ksmbd`,
-    `wsdd2`, `lighttpd`, `lighttpd-mod-webdav_min`, `minidlna`, `libffmpeg-mini` (221-package
+    `wsdd2`, `lighttpd`, `lighttpd-mod-auth`, `lighttpd-mod-authn_file`, `lighttpd-mod-webdav_min`, `minidlna`, `libffmpeg-mini` (221-package
     manifest); `media.sh`/`tc-media` (format/eject/sync/upload commit/index/playlists), Library
     state + `library.*` ops in `tc-state`/`tc-api`, `/etc/config/fstab` `travelcat-media → /srv/media`,
     `62-travelcat-library` removing package boot links (tc-media owns services), schema 2 migrator
