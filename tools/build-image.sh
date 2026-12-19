@@ -58,6 +58,10 @@ stage_overlay() {
   mkdir -p "$dir/www/travelcat" "$dir/srv/media"
   cp -a files/. "$dir/"
   cp -a web/. "$dir/www/travelcat/"          # PWA is served from /www/travelcat (DESIGN §7)
+  # Cache-bust the shell per build: uhttpd serves static files with no Cache-Control and
+  # squashfs mtimes are fixed, so a phone can keep an older app.js across reflashes unless
+  # the asset URL changes. __BUILD_ID__ is stamped here so HTML reloads fetch the new JS/CSS.
+  sed -i "s/__BUILD_ID__/$BUILD_ID/g" "$dir/www/travelcat/index.html" "$dir/www/travelcat/sw.js"
   # OTA (docs/OTA.md): the release key's public half and this build's stamp are the image's own
   # (never carried over by an upgrade, see files/lib/upgrade/keep.d/travelcat).
   mkdir -p "$dir/etc/travelcat"
