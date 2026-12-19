@@ -1,7 +1,9 @@
 /* Travel Cat service worker — offline shell cache.
  * NOTE: service workers require a secure context. Served over plain http://travel.cat
- * this file never registers (see app.js); it exists so the app is install-grade when
- * fronted by TLS (or on localhost for testing). See docs/DESIGN.md §7. */
+ * this file never registers (app.js skips it there); it is the offline shell for when
+ * Travel Cat is fronted by TLS (and on localhost, where the web sim exercises it).
+ * Chrome's install checks do not look at it — the secure origin is what they require.
+ * See docs/DESIGN.md §7. */
 const BUILD = '__BUILD_ID__';
 const CACHE = 'travelcat-shell-v4-' + BUILD;
 const SHELL = [

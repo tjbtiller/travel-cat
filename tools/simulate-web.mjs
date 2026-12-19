@@ -3,7 +3,8 @@
  * Serves web/ at /travelcat/ with a controllable mock /cgi-bin/tc-api and drives headless Chrome via CDP.
  * Usage: node tools/simulate-web.mjs   (CHROME overrides google-chrome-stable)
  * Covers: finish-setup save lag/failure must not bounce back to setup (incl. reload), transient join
- * failures keep position + retry, state poll reflects uplink Online within ~2 s, done persists.
+ * failures keep position + retry, state poll reflects uplink Online within ~2 s, done persists, and
+ * (section P) install-as-app in real Chrome on a secure origin and on a plain-http non-localhost origin.
  */
 import http from 'node:http';
 import net from 'node:net';
@@ -205,7 +206,9 @@ const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.
   '.json': 'application/json', '.webmanifest': 'application/manifest+json', '.png': 'image/png',
   '.svg': 'image/svg+xml' };
 
+let serverDown = false;   // tests flip this to make the "router" unreachable (service-worker shell check)
 const server = http.createServer((req, res) => {
+  if (serverDown) { req.socket.destroy(); return; }
   const u = new URL(req.url, 'http://x');
   if (u.pathname === '/cgi-bin/tc-api') {
     const op = u.searchParams.get('op');
@@ -866,10 +869,10 @@ const server = http.createServer((req, res) => {
 });
 
 /* ---------------- CDP ---------------- */
-async function launchChrome(url) {
+async function launchChrome(url, extraArgs = []) {
   const port = await freePort();
   const profile = `/tmp/tc-web-sim-${process.pid}-${port}`;
-  const args = ['--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
+  const args = [...extraArgs, '--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
     `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, '--hide-scrollbars',
     '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--disable-sync',
     '--window-size=390,664', 'about:blank'];
@@ -1957,6 +1960,219 @@ try {
   const led2 = JSON.parse(await chrome.ev(ledStateExpr));
   ck('after confirmation one tap turns the LED back On at the right/on position', led2.on && led2.aria === 'true' && led2.val === 'On' && led2.offset > 10 && dev.ledPosts === 2, JSON.stringify({ led: led2, posts: dev.ledPosts, server: dev.state.led_night }));
 
+  /* ===== P. Install as app — manifest, service worker, install prompt, in real Chrome on the
+   * secure loopback origin (what TLS would give a phone) AND on a plain-http non-localhost
+   * origin (what the router gives a phone today). The second origin exists only inside the test
+   * Chrome via a host-resolver rule; nothing is exposed on the LAN. ===== */
+  const LAN_HOST = 'tc-lan.test';
+  const lanBase = `http://${LAN_HOST}:${port}`;
+  const lan = await launchChrome(lanBase, [`--host-resolver-rules=MAP ${LAN_HOST} 127.0.0.1`]);
+  const DESKTOP_UA = await chrome.ev('navigator.userAgent');
+  const ANDROID_UA = 'Mozilla/5.0 (Linux; Android 16; Pixel 11 Pro XL) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Mobile Safari/537.36';
+  const IOS_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 26_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.1 Mobile/15E148 Safari/604.1';
+  const setUA = (c, ua) => c.send('Emulation.setUserAgentOverride', {
+    userAgent: ua, platform: ua === ANDROID_UA ? 'Linux armv81' : ua === IOS_UA ? 'iPhone' : 'Linux x86_64' });
+  const homeReady = async (c, path = '/travelcat/#home') => {
+    await c.goto(path);
+    await c.waitFor(`!!document.querySelector('#screen-home') && !document.querySelector('#screen-home').hidden`, 6000);
+  };
+  const fresh = async (c, over = {}) => {
+    resetDev({ walkthrough_done: true, state: 'ONLINE', uplink_ssid: 'HomeNet', ...over });
+    await c.goto('/travelcat/#home');
+    await c.ev(`localStorage.clear(); sessionStorage.clear()`);
+    await homeReady(c);
+  };
+  const installRow = async (c) => JSON.parse(await c.ev(`JSON.stringify({
+    hidden: document.querySelector('#row-install').hidden,
+    label: document.querySelector('#install-label').textContent,
+    sub: document.querySelector('#install-sub').textContent })`));
+  const sheetText = async (c) => {
+    await c.tap('#row-install');
+    await c.waitFor(`!document.querySelector('#sheet-backdrop').hidden`, 2500);
+    return JSON.parse(await c.ev(`JSON.stringify({ title: document.querySelector('#sheet-title').textContent,
+      text: document.querySelector('#sheet-body').innerText.replace(/\\s+/g, ' ') })`));
+  };
+  const closeSheet = (c) => c.ev(`document.querySelector('#sheet-actions .btn-primary').click()`);
+  const BIP_RECORDER = `window.__bip = 0; addEventListener('beforeinstallprompt', () => { window.__bip++; });`;
+  // Chrome's install offer as a test double: real event type, recorded prompt(), scripted choice.
+  const fireBip = (c, outcome) => c.ev(`(() => {
+    const e = new Event('beforeinstallprompt', { cancelable: true });
+    window.__promptCalls = 0;
+    e.prompt = () => { window.__promptCalls++; };
+    Object.defineProperty(e, 'userChoice', { value: Promise.resolve({ outcome: ${JSON.stringify(outcome)}, platform: 'web' }) });
+    return !window.dispatchEvent(e);   // false => the page called preventDefault()
+  })()`);
+
+  /* P1. What Chrome itself says about the page on each origin */
+  await chrome.send('Page.addScriptToEvaluateOnNewDocument', { source: BIP_RECORDER });
+  await lan.send('Page.addScriptToEvaluateOnNewDocument', { source: BIP_RECORDER });
+  await fresh(chrome);
+  await fresh(lan);
+  await sleep(1500);   // Chrome runs its install check right after load; same window for both origins
+  const lanCtx = JSON.parse(await lan.ev(`JSON.stringify({ secure: window.isSecureContext, sw: typeof navigator.serviceWorker, bip: window.__bip })`));
+  ck('plain http (non-localhost): not a secure context, so the page has no service worker API at all', lanCtx.secure === false && lanCtx.sw === 'undefined', JSON.stringify(lanCtx));
+  const lanBlockers = (await lan.send('Page.getInstallabilityErrors')).installabilityErrors.map((e) => e.errorId);
+  ck('plain http (non-localhost): exactly one thing blocks install — not-from-secure-origin (not the manifest, not a service worker)', JSON.stringify(lanBlockers) === JSON.stringify(['not-from-secure-origin']), JSON.stringify(lanBlockers));
+  ck('plain http (non-localhost): beforeinstallprompt never fires', lanCtx.bip === 0, `bip=${lanCtx.bip}`);
+  // Page.getAppManifest reports the browser-parsed manifest as a JSON string, not an object
+  const manOf = (res) => ({ url: res.url, errors: res.errors, data: JSON.parse(res.data) });
+  const lanMan = manOf(await lan.send('Page.getAppManifest'));
+  const chromeMan = manOf(await chrome.send('Page.getAppManifest'));
+  for (const [label, am] of [['plain http (non-localhost)', lanMan], ['secure origin', chromeMan]]) {
+    ck(`${label}: Chrome fetches and parses the manifest with zero errors (name, id /travelcat/, display standalone)`,
+      am.url.endsWith('/travelcat/manifest.webmanifest') && am.errors.length === 0 && am.data.name === 'Travel Cat' && am.data.id === '/travelcat/' && am.data.display === 'standalone',
+      JSON.stringify(am.errors));
+  }
+  const blockers = (await chrome.send('Page.getInstallabilityErrors')).installabilityErrors.map((e) => e.errorId);
+  ck('secure origin: Chrome reports zero installability errors — these same files are install-ready the moment the origin is trusted', blockers.length === 0, JSON.stringify(blockers));
+
+  /* P2. The served install surface, fetched and decoded as a phone would */
+  const surface = JSON.parse(await lan.ev(`(async () => {
+    const link = document.querySelector('link[rel="manifest"]');
+    const meta = (n) => (document.querySelector('meta[name="' + n + '"]') || {}).content || '';
+    const probe = async (url) => {
+      const res = await fetch(url);
+      const blob = await res.blob();
+      let w = 0, h = 0;
+      try { const b = await createImageBitmap(blob); w = b.width; h = b.height; b.close(); } catch (err) {}
+      return { url, status: res.status, type: (res.headers.get('content-type') || '').split(';')[0], w, h };
+    };
+    const man = await (await fetch(link.href)).json();
+    const icons = [];
+    for (const ic of man.icons) {
+      const p = await probe(new URL(ic.src, link.href).href);
+      icons.push({ ...p, sizes: ic.sizes, purpose: ic.purpose && ic.purpose.length ? ic.purpose : ['any'], declared: ic.type });
+    }
+    const apple = document.querySelector('link[rel="apple-touch-icon"]');
+    return JSON.stringify({
+      man, icons, apple: apple ? await probe(apple.href) : null,
+      meta: { capable: meta('apple-mobile-web-app-capable'), title: meta('apple-mobile-web-app-title'), mobile: meta('mobile-web-app-capable'),
+        themes: [...document.querySelectorAll('meta[name="theme-color"]')].map((m) => m.content) },
+      cspText: (document.querySelector('meta[http-equiv="Content-Security-Policy"]') || {}).content || '',
+    });
+  })()`));
+  const m = surface.man;
+  ck('manifest: name + short_name, id/start_url/scope pinned to the served path /travelcat/, display standalone', [m.name, m.short_name].every((s) => typeof s === 'string' && s.trim()) && m.id === '/travelcat/' && m.start_url === '/travelcat/' && m.scope === '/travelcat/' && m.display === 'standalone' && ['standalone', 'fullscreen', 'minimal-ui'].includes((m.display_override || [])[0]), JSON.stringify({ id: m.id, start_url: m.start_url, scope: m.scope, display: m.display, display_override: m.display_override }));
+  ck('manifest: theme_color and background_color are solid colors and the theme matches the page toolbar', /^#[0-9a-f]{6}$/i.test(m.theme_color) && /^#[0-9a-f]{6}$/i.test(m.background_color) && surface.meta.themes.some((t) => t.toLowerCase() === m.theme_color.toLowerCase()), JSON.stringify({ theme: m.theme_color, bg: m.background_color, page: surface.meta.themes }));
+  const iconOk = (i) => i.status === 200 && i.type === i.declared && (i.declared !== 'image/png' || (i.w > 0 && (i.sizes === 'any' || i.sizes === `${i.w}x${i.h}`)));
+  const badIcon = surface.icons.find((i) => !iconOk(i));
+  ck('manifest: every icon downloads and is exactly the size and type it declares (PNGs decoded)', surface.icons.length > 0 && !badIcon, JSON.stringify(badIcon || surface.icons.map((i) => `${i.url.split('/').pop()}:${i.w}x${i.h}/${i.sizes}`)));
+  const hasIcon = (purpose, size) => surface.icons.some((i) => i.purpose.includes(purpose) && i.sizes === size && i.declared === 'image/png');
+  ck('manifest: regular and maskable icons at both 192 and 512', ['any', 'maskable'].every((p) => ['192x192', '512x512'].every((s) => hasIcon(p, s))), JSON.stringify(surface.icons.map((i) => `${i.purpose}/${i.sizes}`)));
+  ck('iOS home-screen surface: 180×180 apple-touch-icon decodes, capable + title meta, theme-color', !!surface.apple && surface.apple.status === 200 && surface.apple.w === 180 && surface.apple.h === 180 && surface.meta.capable.toLowerCase() === 'yes' && surface.meta.mobile.toLowerCase() === 'yes' && surface.meta.title === m.short_name && surface.meta.themes.length > 0, JSON.stringify({ apple: surface.apple, meta: surface.meta }));
+  const csp = Object.fromEntries(surface.cspText.split(';').map((d) => d.trim().split(/\s+/)).filter((p) => p[0]).map((p) => [p[0], p.slice(1)]));
+  const selfAllows = (...dirs) => (csp[dirs.find((d) => csp[d])] || []).includes("'self'");
+  ck('page CSP lets the browser fetch the manifest and register the service worker', selfAllows('manifest-src', 'default-src') && selfAllows('worker-src', 'child-src', 'script-src', 'default-src'), JSON.stringify({ manifest: csp['manifest-src'], worker: csp['worker-src'] }));
+
+  /* P3. Service worker (only a secure origin can have one) */
+  const sw = JSON.parse(await chrome.ev(`(async () => {
+    const reg = await navigator.serviceWorker.getRegistration();
+    if (!reg) return JSON.stringify({ registered: false });
+    const end = Date.now() + 6000;
+    while ((!reg.active || !navigator.serviceWorker.controller) && Date.now() < end) {
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    return JSON.stringify({ registered: true, scope: reg.scope, state: reg.active && reg.active.state,
+      controller: navigator.serviceWorker.controller && navigator.serviceWorker.controller.scriptURL });
+  })()`));
+  ck('secure origin: service worker registers on first visit, activates and takes the page at scope /travelcat/', sw.registered && sw.scope === `${base}/travelcat/` && sw.state === 'activated' && sw.controller === `${base}/travelcat/sw.js`, JSON.stringify(sw));
+  await chrome.ev(`window.__staleDoc = true`);
+  serverDown = true;
+  let shellOffline = false;
+  let offlineDoc = '';
+  try {
+    await chrome.send('Page.reload');
+    shellOffline = await chrome.waitFor(`!window.__staleDoc && document.title === 'Travel Cat' && !!document.querySelector('#screen-home') && !!document.querySelector('#row-install')`, 8000);
+    offlineDoc = await chrome.ev(`document.title + ' | ' + (document.body ? document.body.innerText.replace(/\\s+/g, ' ').slice(0, 90) : '')`);
+  } finally { serverDown = false; }
+  ck('secure origin: the service worker answers navigations from its fetch handler — with the web server down, a reload still opens the app shell', shellOffline, offlineDoc);
+
+  /* P4. beforeinstallprompt wiring on the secure origin */
+  await fresh(chrome);
+  const bip = await chrome.ev('window.__bip');
+  ck('secure origin: Chrome really fires beforeinstallprompt and the page has caught it (listener in place before load)', bip >= 1 && await chrome.waitFor(`document.querySelector('#install-sub').textContent === 'One tap — right here'`, 3000), `bip=${bip} ${JSON.stringify(await installRow(chrome))}`);
+  const preventedDismiss = await fireBip(chrome, 'dismissed');
+  await chrome.tap('#row-install');
+  const dismissed = JSON.parse(await chrome.ev(`JSON.stringify({ calls: window.__promptCalls,
+    toast: document.querySelector('#toast').hidden ? '' : document.querySelector('#toast').textContent,
+    row: !document.querySelector('#row-install').hidden, sub: document.querySelector('#install-sub').textContent,
+    sheetOpen: !document.querySelector('#sheet-backdrop').hidden })`));
+  ck('install row: one tap calls prompt() exactly once; a dismissed prompt keeps the row for later and never opens the help sheet', preventedDismiss && dismissed.calls === 1 && dismissed.row && !dismissed.sheetOpen && dismissed.sub === 'Install from your browser' && /No problem/.test(dismissed.toast), JSON.stringify(dismissed));
+  const preventedAccept = await fireBip(chrome, 'accepted');
+  await chrome.tap('#row-install');
+  const accepted = JSON.parse(await chrome.ev(`JSON.stringify({ calls: window.__promptCalls, rowHidden: document.querySelector('#row-install').hidden,
+    toast: document.querySelector('#toast').hidden ? '' : document.querySelector('#toast').textContent })`));
+  ck('install row: an accepted prompt hides the row and confirms', preventedAccept && accepted.calls === 1 && accepted.rowHidden && /Installing/.test(accepted.toast), JSON.stringify(accepted));
+  await chrome.ev(`window.dispatchEvent(new Event('appinstalled'))`);
+  ck('appinstalled (an install finished from the browser menu) confirms with a toast and keeps the row hidden', await chrome.ev(`document.querySelector('#row-install').hidden && !document.querySelector('#toast').hidden && document.querySelector('#toast').textContent === 'Travel Cat is on your home screen.'`));
+
+  /* P5. Launched from the home screen. Headless Chrome cannot fake display-mode, so matchMedia is
+   * doubled for that one query, the way iOS and Android report a home-screen launch. */
+  await chrome.send('Page.addScriptToEvaluateOnNewDocument', { source: `(() => {
+    const real = window.matchMedia.bind(window);
+    const listeners = [];
+    window.matchMedia = (q) => {
+      const m = real(q);
+      if (/display-mode:\\s*standalone/.test(q)) {
+        Object.defineProperty(m, 'matches', { get: () => window.__standalone === true });
+        m.addEventListener = (type, fn) => { listeners.push(fn); };
+      }
+      return m;
+    };
+    window.__setStandalone = (on) => { window.__standalone = on; listeners.forEach((fn) => fn({ matches: on })); };
+  })()` });
+  await fresh(chrome);
+  await chrome.ev(`window.__setStandalone(true)`);
+  ck('opened from the home screen (display-mode: standalone) the install row hides itself', await chrome.waitFor(`document.querySelector('#row-install').hidden`, 3000));
+  await chrome.ev(`window.__setStandalone(false)`);
+  ck('back in a browser tab the install row returns', await chrome.waitFor(`!document.querySelector('#row-install').hidden`, 3000));
+
+  /* P6. What each platform is told, per origin (iPhone on plain http — the owner's case) */
+  await setUA(lan, IOS_UA);
+  await fresh(lan);
+  const iosRow = await installRow(lan);
+  ck('iPhone on plain http: the row promises what iOS delivers — an app that opens full screen', !iosRow.hidden && iosRow.label === 'Install app' && iosRow.sub === 'Opens full screen, like an app', JSON.stringify(iosRow));
+  const iosSheet = await sheetText(lan);
+  ck('iPhone on plain http: coach sheet gives Share → Add to Home Screen and the iOS 26 Open as Web App switch, with no https caveat', iosSheet.title === 'Add Travel Cat to your home screen' && /Share/.test(iosSheet.text) && /Add to Home Screen/.test(iosSheet.text) && /Open as Web App/.test(iosSheet.text) && !/https/.test(iosSheet.text), iosSheet.text.slice(0, 220));
+  await lan.send('Emulation.setDeviceMetricsOverride', { width: 320, height: 300, deviceScaleFactor: 2, mobile: true });
+  await sleep(300);
+  const iosFit = JSON.parse(await lan.ev(`(() => { const s = document.querySelector('#sheet'); s.scrollTop = s.scrollHeight;
+    const act = document.querySelector('#sheet-actions .btn-primary').getBoundingClientRect(); const sr = s.getBoundingClientRect();
+    return JSON.stringify({ sw: document.documentElement.scrollWidth, iw: window.innerWidth, ssw: s.scrollWidth, scw: s.clientWidth,
+      actBottom: Math.round(act.bottom), sheetBottom: Math.round(sr.bottom), vh: window.innerHeight }); })()`));
+  ck('iPhone on plain http: install sheet fits 320x300 (no horizontal overflow, Got it reachable)', iosFit.sw <= iosFit.iw + 1 && iosFit.ssw <= iosFit.scw + 1 && iosFit.actBottom <= iosFit.sheetBottom + 1 && iosFit.sheetBottom <= iosFit.vh + 1, JSON.stringify(iosFit));
+  await lan.send('Emulation.setDeviceMetricsOverride', { width: 390, height: 664, deviceScaleFactor: 2, mobile: true });
+  await closeSheet(lan);
+
+  await setUA(chrome, ANDROID_UA);
+  await fresh(chrome);
+  const andRow = await installRow(chrome);
+  ck('Android on a secure origin: Chrome offers the install and the row flips to one-tap', andRow.label === 'Install app' && andRow.sub === 'One tap — right here', JSON.stringify(andRow));
+  await fireBip(chrome, 'dismissed');
+  await chrome.tap('#row-install');      // spends the captured offer on the test double
+  await chrome.waitFor(`document.querySelector('#sheet-backdrop').hidden && document.querySelector('#install-sub').textContent === 'Install from your browser'`, 2500);
+  const andSheet = await sheetText(chrome);
+  ck('Android on a secure origin: coach sheet gives the Install app path to a full-screen app', andSheet.title === 'Install Travel Cat' && /Install app/.test(andSheet.text) && /full screen/.test(andSheet.text) && !/opens Travel Cat in Chrome/.test(andSheet.text), andSheet.text.slice(0, 220));
+  await closeSheet(chrome);
+
+  await setUA(lan, ANDROID_UA);
+  await fresh(lan);
+  const lanRow = await installRow(lan);
+  ck('Android on plain http: the row offers a home-screen shortcut and says it opens in Chrome — never a one-tap install', !lanRow.hidden && lanRow.label === 'Add to Home screen' && lanRow.sub === 'Shortcut — opens in Chrome', JSON.stringify(lanRow));
+  const lanSheet = await sheetText(lan);
+  ck('Android on plain http: coach sheet gives the current Chrome shortcut path and states the limit in plain words', lanSheet.title === 'Add a Travel Cat shortcut' && /Install and create shortcut/.test(lanSheet.text) && /Create shortcut/.test(lanSheet.text) && /opens Travel Cat in Chrome/.test(lanSheet.text) && /https/.test(lanSheet.text) && !/One tap — right here/.test(lanSheet.text), lanSheet.text.slice(0, 260));
+  await closeSheet(lan);
+  await fresh(lan, { walkthrough_done: false });
+  await lan.waitFor(`!document.querySelector('#walkthrough').hidden`, 4000);
+  for (const sel of ['#wt-begin', '#wt-name-next', '#wt-dns-next', '#wt-net-later']) { await lan.ev(`document.querySelector('${sel}').click()`); await sleep(140); }
+  const wt = JSON.parse(await lan.ev(`JSON.stringify({ copy: document.querySelector('#wt-done-copy').textContent,
+    how: document.querySelector('#wt-install-how').innerText.replace(/\\s+/g, ' '), installBtn: !document.querySelector('#wt-install').hidden })`));
+  ck('Android on plain http: walkthrough finish asks for a one-tap home-screen shortcut and shows no install button', /one tap away/.test(wt.copy) && !/opens like an app/.test(wt.copy) && /Create shortcut/.test(wt.how) && wt.installBtn === false, JSON.stringify(wt));
+
+  await setUA(chrome, DESKTOP_UA);
+  const lanErrs = lan.errors.filter((e) => !/Failed to load resource|ERR_EMPTY_RESPONSE|ERR_CONNECTION/.test(e));
+  ck('plain http (non-localhost) origin: no JS exceptions / CSP errors', lanErrs.length === 0, lanErrs.join(' || '));
+  await lan.close();
 } finally {
   const errs = chrome.errors.filter((e) => !/Failed to load resource|ERR_EMPTY_RESPONSE|ERR_CONNECTION/.test(e));
   ck('no JS exceptions / CSP errors', errs.length === 0, errs.join(' || '));

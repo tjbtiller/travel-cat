@@ -3221,6 +3221,12 @@ function openTailscaleVpnConflictSheet(p) {
 /* ---------- install as app ---------- */
 let deferredPrompt = null;
 
+/* What this page can honestly promise. iOS: Add to Home Screen opens full screen, even on
+ * plain http. Elsewhere the real install (Chrome's beforeinstallprompt, its own app window)
+ * needs a secure origin — on plain LAN http a browser offers only a shortcut, and a
+ * shortcut always opens in a browser tab. */
+const canInstallAsApp = () => isIOS() || window.isSecureContext;
+
 function installHow(compact) {
   const wrap = el('div', { class: 'install-how' });
   if (isStandalone()) {
@@ -3232,23 +3238,31 @@ function installHow(compact) {
       el('li', null, 'Tap the ', el('b', null, 'Share'), ' button ', icon('ic-share', 'icon inline-icon'), ' in your browser toolbar.'),
       el('li', null, 'Scroll down and tap ', el('b', null, 'Add to Home Screen'), '.'),
       el('li', null, 'Tap ', el('b', null, 'Add'), ' — Travel Cat’s face appears on your home screen.')));
-    if (!compact) wrap.append(el('p', { class: 'install-note' }, 'Works right now over your own Wi-Fi — no app store needed.'));
+    if (!compact) {
+      wrap.append(el('p', { class: 'install-note' }, 'Works right now over your own Wi-Fi — no app store needed. It opens full screen, like an app.'));
+      wrap.append(el('p', { class: 'install-note muted' }, 'If you see an ', el('b', null, 'Open as Web App'), ' switch, leave it on.'));
+    }
     return wrap;
   }
   if (isAndroid()) {
+    const secure = window.isSecureContext;
     wrap.append(el('ol', { class: 'steps' },
       el('li', null, 'Open your browser menu ', el('b', null, '⋮'), '.'),
-      el('li', null, 'Tap ', el('b', null, 'Add to Home screen'), '.'),
-      el('li', null, 'Confirm ', el('b', null, 'Add'), ' — Travel Cat’s face appears on your home screen.')));
+      el('li', null, 'Tap ', el('b', null, secure ? 'Install app' : 'Install and create shortcut'),
+        ' (older Chrome: ', el('b', null, 'Add to Home screen'), ').'),
+      secure
+        ? el('li', null, 'Confirm ', el('b', null, 'Install'), ' — Travel Cat opens full screen, like an app.')
+        : el('li', null, 'Tap ', el('b', null, 'Create shortcut'), ', then ', el('b', null, 'Add'),
+          ' — Travel Cat’s face appears on your home screen.')));
     if (!compact) {
-      wrap.append(el('p', { class: 'install-note' }, window.isSecureContext
-        ? 'For one-tap install from the browser, open this page on a secure (https) address.'
-        : 'One-tap app install needs a secure (https) address. The home-screen shortcut works today.'));
+      wrap.append(el('p', { class: 'install-note' }, secure
+        ? 'Travel Cat gets its own icon and window, with no browser bars.'
+        : 'The shortcut opens Travel Cat in Chrome. A full-screen app needs a secure (https) address from Travel Cat.'));
     }
     return wrap;
   }
   wrap.append(el('p', { class: 'install-note' }, window.isSecureContext
-    ? 'Use the install icon in your browser’s address bar, or the browser menu → Install.'
+    ? 'Use the install icon in your browser’s address bar, or the browser menu → Cast, save and share → Install page as app.'
     : 'Browsers only offer one-tap app install on secure (https) addresses. Today: browser menu → Cast, save and share → Create shortcut… to pin Travel Cat on your desktop.'));
   if (!compact) {
     wrap.append(el('p', { class: 'install-note muted' }, 'On iPhone, open this page in Safari and tap Share → Add to Home Screen — that works right now.'));
@@ -3259,9 +3273,11 @@ function installHow(compact) {
 function renderInstall() {
   const installed = isStandalone() || U.installed;
   setHidden($('#row-install'), installed);
+  setText($('#install-label'), canInstallAsApp() ? 'Install app' : 'Add to Home screen');
   setText($('#install-sub'), U.installReady ? 'One tap — right here'
-    : isIOS() ? 'Share → Add to Home Screen'
-    : window.isSecureContext ? 'Install from your browser' : 'Add to Home Screen');
+    : isIOS() ? 'Opens full screen, like an app'
+    : window.isSecureContext ? 'Install from your browser'
+    : isAndroid() ? 'Shortcut — opens in Chrome' : 'Pin to your desktop');
   if (U.wtOpen) renderWtDone();
 }
 
@@ -3272,7 +3288,7 @@ function renderWtDone() {
   const fam = S.state.family_name ? `, ${S.state.family_name}` : '';
   setText(copy, standalone
     ? `You’re all set${fam}. Travel Cat is ready whenever you are.`
-    : `One last thing${fam} — put Travel Cat on your home screen so it opens like an app.`);
+    : `One last thing${fam} — put Travel Cat on your home screen ${canInstallAsApp() ? 'so it opens like an app' : 'so it’s one tap away'}.`);
   const how = $('#wt-install-how');
   how.replaceChildren();
   if (!standalone) how.append(installHow(true));
@@ -3284,13 +3300,17 @@ function renderWtDone() {
 }
 
 function openInstallSheet() {
+  const app = canInstallAsApp();
   openSheet({
     type: 'install',
-    title: isIOS() ? 'Add Travel Cat to your home screen' : 'Install Travel Cat',
+    title: !app ? 'Add a Travel Cat shortcut'
+      : isIOS() ? 'Add Travel Cat to your home screen' : 'Install Travel Cat',
     body: [
       el('p', { class: 'sheet-text' }, isIOS()
         ? 'Travel Cat lives on your home screen like a real app — full screen, its own icon, no app store.'
-        : 'Put Travel Cat on your home screen so it opens like an app.'),
+        : app ? 'Put Travel Cat on your home screen so it opens like an app.'
+          : isAndroid() ? 'One tap on your home screen brings you back here in Chrome. A full-screen app needs a secure (https) address from Travel Cat.'
+            : 'The shortcut brings you back here in your browser. A full-screen app needs a secure (https) address from Travel Cat.'),
       installHow(false),
     ],
     actions: [{ label: 'Got it', kind: 'primary', onClick: closeSheet }],

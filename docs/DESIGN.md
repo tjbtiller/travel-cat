@@ -479,8 +479,9 @@ single toggle in Settings (Simple↔Basic free; Advanced requires the slider adm
 and shows a "you can always come back" note).
 
 **Simple (default)** — the whole app for 95% of users (UX pass 2026-12-18):
-- Home: internet status card (state machine §2.3), install-as-app row (`Install app`,
-  hidden once standalone), connection banner + automatic recovery
+- Home: internet status card (state machine §2.3), install row (`Install app` where the
+  browser can really install, else `Add to Home screen`; hidden once standalone),
+  connection banner + automatic recovery
 - Connect to a network (the picker, §3.4 wireframe; in-page password sheet with
   show/hide + validation, no `prompt()`)
 - Settings: Experience level picker, Internet helper (5 DNS profiles), Forget current
@@ -626,11 +627,11 @@ STEP 5 — celebrate
         │   [  Done  ]                 │
         └──────────────────────────────┘
         (Install step: iOS Safari get Share → Add to Home Screen (the classic A2HS
-         card); Chrome/Android gets a one-tap Install via beforeinstallprompt when a
-         secure context is available; otherwise an honest guide sheet with the
-         platform's menu path and the HTTPS caveat. The icon appears — Travel Cat
-         logo. After this, everything lives in the PWA; `#row-install` hides once
-         standalone/installed.)
+         card) — a full-screen app even on plain http. Chrome/Android gets a one-tap
+         Install via beforeinstallprompt only on a secure origin; on the router's plain
+         http it gets the honest Create-shortcut path, which opens in a Chrome tab (§7).
+         The icon appears — Travel Cat logo. After this, everything lives in the PWA;
+         `#row-install` hides once standalone/installed.)
 ```
 
 **Failure-path wireframe (no networks found / wrong PSK / portal):** same card layout,
@@ -648,15 +649,25 @@ single amber note + one retry button; never a red wall of error text. The cat lo
   `id`/`start_url`/`scope` to `/travelcat/` (the path uhttpd actually serves; `/` only
   redirects), `display: standalone` + `display_override`, maskable 192/512 icons
   alongside the any icons, and three screenshots (two narrow, one wide). The home
-  screen has an `Install app` row (`#row-install`, hidden once standalone/installed);
-  the walkthrough finish step includes the install guidance. **iOS Safari on plain
+  screen has an install row (`#row-install`, hidden once standalone/installed); the
+  walkthrough finish step includes the install guidance. **iOS Safari on plain
   http://travel.cat:** Share → "Add to Home Screen" works right now — the
   `apple-mobile-web-app-*` meta tags, opaque `apple-touch-icon` and title give it a
   standalone full-screen app with the Travel Cat icon, no app store. **Chrome/Android
-  native one-tap install** needs a secure context (https or localhost) + service
-  worker for `beforeinstallprompt`; over plain http the row/step detects this and
-  shows the honest fallback (browser menu shortcut steps + the HTTPS caveat), never a
-  dead button. `sw.js` (`travelcat-shell-v4-<build_id>`) caches the static shell
+  over plain http cannot install an app — at all.** Verified 2026-12-19 in Chrome 159
+  (`tools/simulate-web.mjs` §P) and in Chromium's source: Chrome parses this manifest
+  with zero errors, and its install check reports exactly one blocker on a plain-http
+  non-localhost origin — `not-from-secure-origin`. No service worker is required for
+  install (Chrome dropped that rule in 108/112) and none can exist there anyway,
+  since service workers need a secure context. The only thing "Add to home screen →
+  Create shortcut" makes on such an origin is a shortcut, and Chromium forces every
+  shortcut to `display: browser` ("Shortcuts always open in a browser tab") — no
+  manifest member, viewport meta or `apple-mobile-web-app-capable` changes that. So
+  the row and the walkthrough tell each platform the truth: on iPhone "Install app —
+  opens full screen, like an app"; on Android over http "Add to Home screen —
+  shortcut, opens in Chrome" with the current Chrome menu path. The one-tap "Install
+  app" copy appears only once Chrome has really fired `beforeinstallprompt` (a secure
+  origin). `sw.js` (`travelcat-shell-v4-<build_id>`) caches the static shell
   network-first for navigations, cache-first for assets, and bypasses `/cgi-bin/`
   (live state); `build-image.sh` stamps `?v=<build_id>` on `css/app.css` and
   `js/app.js` in index.html and the SW shell list so a phone's heuristic HTTP cache
@@ -666,6 +677,33 @@ single amber note + one retry button; never a red wall of error text. The cat lo
   offline shell cache is a future-TLS nicety; documented, not an oversight).
   `go()` updates history and calls `route()` synchronously, never relying only on
   the hashchange event to open Protection/VPN/Library. v1 remains iPhone-first.
+- **Android install-as-app needs HTTPS (open; design, not built — 2026-12-19).** The one
+  change that makes Chrome offer the real install on a phone is a certificate the phone
+  already trusts. Two ways, both keeping plain http on :80 as the always-working entry:
+  - **A. Per-unit private CA minted at first boot.** Add `uhttpd-https` (the image
+    already carries `libustream-mbedtls`; `listen_https`/`cert`/`key` are already in
+    uhttpd's default config), generate a Travel Cat CA and a leaf with SANs `travel.cat`
+    + LAN IP, serve :443, open 443 on the lan zone; the PWA then coaches the phone
+    through installing the CA. Phone-side cost: Android requires a screen lock and its
+    own installer, then shows a permanent "Network may be monitored" notice and a
+    boot-time warning for as long as the user CA exists; iOS needs a profile plus "full
+    trust". Flash: a few tens of KB if `px5g-mbedtls` can do CA→leaf (to verify);
+    `openssl-util` with `libopenssl` is far larger — check the image budget first. With
+    the CA trusted the origin is secure, so the service worker, `beforeinstallprompt`
+    and "Install app" all apply. Bench work ≈ 1 day plus an owner phone test.
+  - **B. Publicly trusted cert via a domain the owner controls.** `travel.cat` is a
+    local dnsmasq name, not a registrable one, so the HTTPS hostname changes (e.g.
+    `<unit>.travelcat.<owner-domain>`). A wildcard cert is renewed off-device by DNS-01
+    and delivered to units as a signed bundle over the existing OTA/extras https
+    channel (no ACME client and no DNS credential on the unit). Nothing to install on
+    any phone, no warnings, works for iOS too. Cost: a public DNS record, a renewal job
+    on the owner's server, a unit-side install hook, and an expiry state so the PWA
+    only offers https while the cert is valid. Bench work ≈ 2 days.
+  - **Before building either:** on the Pixel, `chrome://flags/#unsafely-treat-insecure-
+    origin-as-secure` + `http://192.168.77.1` (dev-only, per phone) should make Chrome
+    offer "Install app", flip the row to "One tap — right here", and run the real
+    install on a tap. That proves the in-app wiring and the LAN-host install on real
+    hardware before any router-side work.
 - **iOS overlays & keyboard (2026-12-18 fix):** walkthrough and bottom-sheet overlays are
   pinned to `window.visualViewport` height/offsetTop via a live CSSOM `:root` rule
   (`--tc-vvh`/`--tc-vvo`, no inline styles), synced on resize/orientation/visualViewport
@@ -768,3 +806,4 @@ v1 = core spec + speed chip + night mode + PWA reset. Nothing else ships.
 | VPN throughput on 580 MHz | WireGuard is kernel-space but CPU-bound on a single core; expected well below line rate on 5 GHz [UNVERIFIED — measure on unit A with uplink] |
 | Tailscale/AdGuard Home requested | both exceed the 16 MB flash (~33 MB / ~30 MB installed); only USB extroot path, documented in USB-MODES, not shipped/faked |
 | DoH bypasses DNS lock | port 443 cannot be blocked without breaking HTTPS; blocklist blocks known DoH domains, router DNS itself is DoH; documented limit |
+| Android "install as app" over plain LAN http | Not possible in Chrome by design: the origin is not secure, so only "Create shortcut" is offered and it opens in a Chrome tab. The row and walkthrough say so. Real install needs https — §7 (per-unit CA or owner-domain cert; owner decision) |
