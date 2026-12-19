@@ -36,4 +36,4 @@ with the unit's real identity + QR payloads). Two QR codes, one per side of the 
 **No Wi-Fi password exists on the card or in the identity files** (APs are open).
 The WIFI QR payload spec is `WIFI:T:nopass;S:<ssid>;;`; the layout contract here has
 no password field. `identities/unit-*.json` is gitignored and holds only
-SSID/hostname/accent (+ an unbaked root_password suggestion).
+SSID/hostname/accent (no PSK and no root_password).

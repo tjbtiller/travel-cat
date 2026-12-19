@@ -65,7 +65,7 @@ stage_overlay() {
   stamp_version "$dir"
   [ "$unit" = generic ] && return
   install -m 600 "identities/unit-$unit.conf" "$dir/etc/travelcat/unit.conf"
-  # the root_password in identities/ is the owner's private record (FLASH-CHEAT §4), never the image's
+  # identities/ carry no root_password (first-boot root is blank; FLASH-CHEAT §4); strip any legacy field
   jq 'del(.root_password)' "identities/unit-$unit.json" > "$dir/etc/travelcat/unit.json"
   chmod 600 "$dir/etc/travelcat/unit.json"
 }

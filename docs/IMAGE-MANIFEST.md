@@ -52,7 +52,7 @@ Baked OTA stamp and key (unit A; B identical, generic carries the same key + sta
 `keys/ota.pubkey` (sha256 `777c144c35e119f95d23ad6e06c80dde848d94fb67fc80bc198291a568332eaa`,
 fingerprint `80c43204c820806d`); `/etc/config/travelcat` `ota_url` =
 `https://github.com/tjbtiller/travel-cat/releases/download` (matches `tc-ota` `DEFAULT_URL`).
-`unit.json` is the root_password-stripped 152-byte identity; neither `root_password` nor `psk`
+`unit.json` is the identity with no `root_password` field (legacy field stripped defensively); neither `root_password` nor `psk`
 appears anywhere in the image's `/etc/travelcat` or `/etc/config/travelcat`.
 
 Reference files used to build and to flash (`images/upstream/`):
@@ -81,7 +81,7 @@ Image layout (all three): kernel 2,124,003 bytes, squashfs 9,043,596 bytes at by
 - Overlay staged by `tools/build-image.sh`: `files/`, plus `web/` as `/www/travelcat/`, `keys/ota.pubkey`
   as `/etc/travelcat/ota.pubkey`, and a build stamp `/etc/travelcat/version.json` (VERSION, UTC
   build_id, commit; `TC_BUILD_ID` overrides) for every image; per-unit also `identities/unit-<X>.conf`
-  as `/etc/travelcat/unit.conf` and `unit.json` with `root_password` stripped (152 B), mode 0600.
+  as `/etc/travelcat/unit.conf` and `unit.json` (no `root_password` field), mode 0600.
 
 Decisions against the brief, each read from the 25.12.6 package index or the official image, not assumed:
 
@@ -179,8 +179,8 @@ Then `/etc/hotplug.d/ieee80211/20-travelcat-identity` enforces the open AP on th
 stock `10-wifi-detect` creates them — `encryption=none`, any `key` option deleted, `ieee80211w=0` —
 and `/etc/uci-defaults/60-travelcat-identity` applies the uci-only parts
 once (`/travel.cat/` → `192.168.77.1` in dnsmasq, dropbear on LAN only, uhttpd http only) and deletes itself.
-The identity files carry no PSK: `unit.conf` is unit/cat/SSID/hostname only and `unit.json` adds the
-accent plus an unbaked `root_password` suggestion (both 0600).
+The identity files carry no PSK and no `root_password`: `unit.conf` is unit/cat/SSID/hostname only and `unit.json` adds the
+accent (both 0600); root is blank at first boot and set on the bench.
 
 Generic image: no `/etc/travelcat/unit.conf`, so the board.d hook leaves `board.json` alone and the unit
 boots as stock 25.12 (APs disabled, `192.168.1.1`). Armed at flash with its identity tar: `sysupgrade -n -f`.

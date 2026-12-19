@@ -80,7 +80,7 @@ at the walkthrough, never at a blank OpenWrt.
 ship **open** (`encryption=none`, no key, `ieee80211w=0`), not WPA. Users can set a
 Wi-Fi password later. No PSK is generated, stored, or shipped:
 `tools/gen-identity.sh` emits only unit/cat/SSID/
-hostname/accent (+ a `root_password` suggestion that is never baked), the repo carries
+hostname/accent (no PSK and no root_password), the repo carries
 `identities/unit-A.json.example` placeholders only, and the setup card's WIFI QR is the
 no-password ZXing/iOS form `WIFI:T:nopass;S:<ssid>;;` with no password text (see
 setup-card.md).

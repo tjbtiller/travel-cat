@@ -4,6 +4,5 @@
   "cat_name": "PLACEHOLDER-UNIT-B",
   "ssid": "PLACEHOLDER-SSID-B",
   "hostname": "unit-b",
-  "accent": "honey",
-  "root_password": "PLACEHOLDER-GENERATED-AT-FLASH-TIME"
+  "accent": "honey"
 }

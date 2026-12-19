@@ -256,10 +256,9 @@ a new ROM's `/etc/config/firewall` never reaches an upgraded unit. So:
 (Found the same way: `uci add_list` does not dedupe, so the `travel.cat` record would have
 doubled on every upgrade; `60-travelcat-identity` now takes it out first.)
 
-**Also closed:** the staged `unit.json` no longer carries `root_password`. That field is the
-operator's private record from `gen-identity.sh`; it used to be baked into the image (0600, but in
-ROM, and so in anything published). Publishing a release refuses an image without a version
-stamp, and no image carries a password any more.
+**Also closed:** `unit.json` carries no `root_password`, and `gen-identity.sh` no longer generates
+or stores that field; root is blank at first boot and set per unit on the bench. Publishing a
+release refuses an image without a version stamp, and no image carries a password any more.
 
 ## 5. API contract (for the PWA)
 
