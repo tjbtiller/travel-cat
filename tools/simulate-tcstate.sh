@@ -69,6 +69,10 @@ stage() {   # pristine: the image with this repo's files/ overlaid, first-booted
   done
   printf '#!/bin/sh\necho "wifi $*" >> /tc-sim/mock/log\n' > "$B/pristine/tc-sim/shims/wifi"
   chmod 755 "$B/pristine/tc-sim/shims/wifi"
+  printf '#!/bin/sh\n# lighttpd -tt: the config test; $M/lighttpd-broken = a server.modules .so is not in the image\necho "lighttpd $*" >> /tc-sim/mock/log\n[ -f /tc-sim/mock/lighttpd-broken ] && exit 1\nexit 0\n' > "$B/pristine/tc-sim/shims/lighttpd"
+  chmod 755 "$B/pristine/tc-sim/shims/lighttpd"
+  printf '#!/bin/sh\n# pidof: the daemons the init shim started ($M/pids/<name>); the real one cannot see them under qemu\necho "pidof $*" >> /tc-sim/mock/log\nfound=0; for n in "$@"; do [ -f "/tc-sim/mock/pids/$n" ] && { echo "$n"; found=1; }; done\n[ "$found" = 1 ]\n' > "$B/pristine/tc-sim/shims/pidof"
+  chmod 755 "$B/pristine/tc-sim/shims/pidof"
   cat > "$B/pristine/tc-sim/guest.sh" <<'EOF'
 #!/bin/sh
 # What procd hands a booting system (tmpfs runtime dirs), a console, then the engine exactly as
@@ -98,7 +102,23 @@ EOF
 M=/tc-sim/mock
 name=$1; shift
 echo "$name $*" >> "$M/log"
-case $name in
+	case ${1:-} in
+	start)   # a real init leaves a daemon behind (sleep under the daemon's name); a lighttpd whose
+		# modules are missing ($M/lighttpd-broken) never gets one
+		d=$name
+		case $name in minidlna) d=minidlnad ;; ksmbd) d=ksmbd.mountd ;; esac
+		if [ "$name" = lighttpd ] && [ -f "$M/lighttpd-broken" ]; then
+			echo "lighttpd: plugins failed to load" >> "$M/log"
+		else
+			mkdir -p "$M/pids"; : > "$M/pids/$d"   # the daemon, as the pidof shim sees it (qemu renames real ones)
+		fi
+		[ "$name" = minidlna ] && [ -f "$M/leak-marker" ] && { ( sleep 1; rm -f /var/run/travelcat/media.svc/minidlna ) & } ;;
+	stop)
+		d=$name
+		case $name in minidlna) d=minidlnad ;; ksmbd) d=ksmbd.mountd ;; esac
+		rm -f "$M/pids/$d" ;;
+	esac
+	case $name in
 dnsmasq)
 	echo "dnsmasq-conf noresolv=$(uci -q get dhcp.@dnsmasq[0].noresolv) server=$(uci -q get dhcp.@dnsmasq[0].server)" >> "$M/log" ;;
 https-dns-proxy)
@@ -156,6 +176,9 @@ while [ $# -gt 0 ]; do
 done
 echo "curl $url" >> "$M/log"
 case $url in
+*:8081/dav/*)   # the WebDAV endpoint: only a live lighttpd answers it
+	{ pidof lighttpd >/dev/null 2>&1 && [ ! -f "$M/webdav-dead" ]; } || exit 7   # $M/webdav-dead = a process that serves nothing
+	code=207 loc='' body='' ;;
 *captive.apple.com*)
 	case "$(cat "$M/captive" 2>/dev/null)" in
 	ok) code=200 loc='' body='<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>' ;;
@@ -368,7 +391,12 @@ EOF
 M=/tc-sim/mock
 echo "mount $*" >> "$M/log"
 [ -f "$M/mount-fail" ] && exit 1
-case "$*" in *jffs2*) exit 1 ;; esac
+if [ "$1" = -t ] && [ "$2" = jffs2 ]; then   # internal rootfs_data: its contents are the host's $M/internal-upper
+	[ -d "$M/internal-upper" ] || exit 1
+	for a in "$@"; do target=$a; done
+	rm -rf "$target"; mkdir -p "$target"; cp -a "$M/internal-upper/." "$target/"
+	exit 0
+fi
 if [ -f "$M/slow-mount" ]; then sleep "$(cat "$M/slow-mount" 2>/dev/null || echo 3)"; fi
 # record /srv/media mounts so the media probe sees them (the sandbox root persists the files)
 target="" src=""
@@ -388,7 +416,17 @@ EOF
 M=/tc-sim/mock
 echo "umount $*" >> "$M/log"
 [ -f "$M/umount-fail" ] && exit 1
+last=''; for a in "$@"; do last=$a; done
+	if [ "$last" = /mnt/tc-internal ]; then   # what the next boot would find on the internal flash
+		rm -rf "$M/internal-after"; mkdir -p "$M/internal-after"; cp -a /mnt/tc-internal/. "$M/internal-after/"
+		rm -rf /mnt/tc-internal
+	fi
 for a in "$@"; do
+	if [ "$a" = /srv/media ]; then   # EBUSY while any library daemon still holds the stick
+		for d in minidlnad lighttpd ksmbd.mountd wsdd2; do
+			if pidof "$d" >/dev/null 2>&1; then echo "umount: /srv/media busy ($d)" >> "$M/log"; exit 1; fi
+		done
+	fi
 	if [ "$a" = /srv/media ] && [ -f /tc-sim/mounts ]; then
 		grep -v ' /srv/media ' /tc-sim/mounts > /tc-sim/mounts.n 2>/dev/null || true
 		mv -f /tc-sim/mounts.n /tc-sim/mounts
@@ -582,6 +620,7 @@ reset_world() {   # a pristine device: fresh rootfs, empty tmpfs, defaults, LED 
   rm -rf "$B/root" "$B/tmp" "$B/mock" "$B/leds" "$B/noleds"
   cp -a "$B/pristine" "$B/root"
   mkdir -p "$B/root/tc-sim/sys/block" "$B/root/overlay/upper/etc/travelcat"
+  printf 'mtd0: 000a0000 00010000 "boot"\nmtd6: 00300000 00ea0000 "rootfs"\nmtd6: 00300000 00ea0000 "rootfs_data"\n' > "$B/root/tc-sim/mtd"
   echo overlay-marker > "$B/root/overlay/upper/etc/travelcat/overlay-marker"
   printf '/dev/mtdblock4 /overlay jffs2 rw,noatime 0 0\noverlayfs:/overlay / overlayfs rw,noatime,lowerdir=/rom,upperdir=/overlay/upper 0 0\n' > "$B/root/tc-sim/mounts"
   mkdir -p "$B/tmp/run/travelcat/cmd" "$B/mock/ubus" "$B/noleds" "$WHITE"
@@ -597,7 +636,7 @@ boot_box() {   # a device on the bench: the image's own userland, sealed, with a
     --setenv PATH /tc-sim/shims:/usr/sbin:/usr/bin:/sbin:/bin --setenv LC_ALL C \
     ${CONSOLE_ONLY:+--setenv TC_SIM_CONSOLE_ONLY 1} \
     --setenv TC_TICK "$TICK" --setenv TC_PROBE_EVERY "$PROBE_EVERY" --setenv TC_DOH_EVERY "$DOH_EVERY" --setenv TC_SCAN_CACHE "$SCAN_CACHE" --setenv TC_JOIN_TIMEOUT "$JOIN_TIMEOUT" --setenv TC_VPN_TIMEOUT "$VPN_TIMEOUT" --setenv TC_TAILSCALE_TIMEOUT "$TAILSCALE_TIMEOUT" --setenv TC_OVERLAY_REBOOT_AFTER "$OVERLAY_WAIT" \
-    --setenv TC_SIM_SYSFS /tc-sim/sys --setenv TC_SIM_MOUNTS /tc-sim/mounts \
+    --setenv TC_SIM_SYSFS /tc-sim/sys --setenv TC_SIM_MOUNTS /tc-sim/mounts --setenv TC_SIM_MTD /tc-sim/mtd \
     --chdir / \
     /bin/sh /tc-sim/guest.sh > "$B/engine.out" 2>&1 &
   ENGINE_PID=$!
@@ -1492,9 +1531,18 @@ scenario_storage() {   # USB extroot detection, safety gates, format worker, sta
   printf 'travelcat-extroot\n' > "$MOCK/block-label-sda1"
   at_state "the configured stick returns → reboot_required" 6 '.storage.extroot.state == "reboot_required"'
 
+  console lab '/usr/bin/tc-storage detect >/tmp/detect.out 2>&1; echo "rc=$? label=$(sed -n "s/^label=//p" /tmp/detect.out) uuid=$(sed -n "s/^uuid=//p" /tmp/detect.out) unbound=$(grep -c "parameter not set" /tmp/detect.out)"'
+  ck "tc-storage detect exits 0 with label/uuid (no unbound st_label)" "$OUT" "rc=0 label=travelcat-extroot uuid=11111111-2222-3333-4444-555555555555 unbound=0"
+
   free_kb 60000000
   overlay_extroot
   at_state "active extroot reports state active + free bytes" 6 '.storage.extroot.active == true and .storage.extroot.configured == true and .storage.extroot.state == "active" and .storage.extroot.free == 61440000000'
+  # the internal flash the next boot reads: 25.12 rootfs_data = upper/ + work/, still carrying the extroot
+  rm -rf "$MOCK/internal-upper" "$MOCK/internal-after"
+  mkdir -p "$MOCK/internal-upper/upper/etc/config" "$MOCK/internal-upper/work"
+  printf "config mount 'extroot'\n\toption target '/overlay'\n\toption enabled '1'\n\nconfig mount 'media'\n\toption target '/srv/media'\n\toption label 'travelcat-media'\n" > "$MOCK/internal-upper/upper/etc/config/fstab"
+  printf "config travelcat 'config'\n\toption storage_enabled '1'\n" > "$MOCK/internal-upper/upper/etc/config/travelcat"
+  ck "internal-flash fixture carries the extroot entry + storage_enabled" "$(grep -c "config mount 'extroot'" "$MOCK/internal-upper/upper/etc/config/fstab")/$(grep -c "storage_enabled '1'" "$MOCK/internal-upper/upper/etc/config/travelcat")" "1/1"
 
   rm -f "$B/tmp/run/travelcat/admin.token"
   cgi d1 storage.disable '{}'
@@ -1502,6 +1550,15 @@ scenario_storage() {   # USB extroot detection, safety gates, format worker, sta
   at_state "disable on active stick → reboot_required pending restart" 10 '.storage.extroot.active == true and .storage.extroot.configured == false and .storage.extroot.state == "reboot_required"'
   console f2 'echo "mounts=$(uci -q show fstab | grep -c "=mount$") extroot=$(uci -q show fstab | grep -c "^fstab.extroot=mount$") media=$(uci -q get fstab.media.target) flag=$(uci -q get travelcat.config.storage_enabled)"'
   ck "disable removed the extroot mount entry and storage_enabled; baked media mount stays" "$OUT" "mounts=1 extroot=0 media=/srv/media flag="
+  ck "disable reached the internal flash too (upper/etc/config): extroot + storage_enabled gone, media mount kept, storage-state.json written" "$(grep -c "config mount" "$MOCK/internal-after/upper/etc/config/fstab" 2>/dev/null)/$(grep -c "travelcat-media" "$MOCK/internal-after/upper/etc/config/fstab" 2>/dev/null)/$(grep -c 'storage_enabled' "$MOCK/internal-after/upper/etc/config/travelcat" 2>/dev/null)/$(jq -c . "$MOCK/internal-after/upper/etc/travelcat/storage-state.json" 2>/dev/null)" "1/1/0/{\"schema\":1,\"storage_enabled\":false,\"library_enabled\":false}"
+  ck "the internal copy was unmounted afterwards" "$([ -d "$B/root/mnt/tc-internal" ] && echo left || echo gone)" gone
+  # the older layout (etc/ at the rootfs_data mount root) is synced the same way
+  rm -rf "$MOCK/internal-upper" "$MOCK/internal-after"; mkdir -p "$MOCK/internal-upper/etc/config"
+  printf "config mount 'extroot'\n\toption target '/overlay'\n\toption enabled '1'\n\nconfig mount 'media'\n\toption target '/srv/media'\n\toption label 'travelcat-media'\n" > "$MOCK/internal-upper/etc/config/fstab"
+  printf "config travelcat 'config'\n\toption storage_enabled '1'\n" > "$MOCK/internal-upper/etc/config/travelcat"
+  console isync '. /usr/lib/travelcat/storage.sh; storage_sync_internal_disable; c=/tc-sim/mock/internal-after/etc; echo "rc=$? mounts=$(grep -c "config mount" $c/config/fstab) extroot=$(grep -c extroot $c/config/fstab) flag=$(grep -c storage_enabled $c/config/travelcat) state=$([ -s $c/travelcat/storage-state.json ] && echo 1 || echo 0)"'
+  ck "legacy rootfs_data (no upper/): extroot + storage_enabled dropped there too, media mount + state file kept" "$OUT" "rc=0 mounts=1 extroot=0 flag=0 state=1"
+  rm -rf "$MOCK/internal-upper" "$MOCK/internal-after"
   overlay_internal; rm -f "$B/tmp/run/travelcat/storage.pending_disable"
   at_state "after restart to internal overlay the stick is an offer again" 6 '.storage.extroot.active == false and .storage.extroot.configured == false and .storage.extroot.state == "offer"'
 }
@@ -1973,12 +2030,34 @@ scenario_library() {   # Library MVP: offer/format/active/upload/index/missing/r
   stick_on; printf 'travelcat-media\n' > "$MOCK/block-label-sda1"; media_mount_on
   at_state "reinsert → active again (no reboot)" 10 '.storage.library.mode == "active" and .storage.library.services.smb == true and .storage.library.services.webdav == true and .storage.library.services.dlna == true'
 
+  # WebDAV is "running" only when it really serves: modules missing (bench session 15) / endpoint dead
+  touch "$MOCK/lighttpd-broken"
+  console wd0 '/usr/bin/tc-media stop; /usr/bin/tc-media sync; echo rc=$?'
+  at_state "lighttpd whose modules do not load is never reported as webdav" 8 '.storage.library.services.webdav == false and .storage.library.services.smb == true'
+  has "…and says why" 1 grep -q 'tc-media service not started: lighttpd config does not load' "$LOG"
+  rm -f "$MOCK/lighttpd-broken"; touch "$MOCK/webdav-dead"; touch "$MOCK/leak-marker"
+  console wd1 '/usr/bin/tc-media stop; /usr/bin/tc-media sync; echo rc=$?'
+  has "…the config test asked lighttpd itself (lighttpd -tt)" 1 grep -q '^lighttpd -tt' "$LOG"
+  at_state "lighttpd that starts but does not serve /dav is not webdav either" 8 '.storage.library.services.webdav == false'
+  has "…and the endpoint probe was made" 1 grep -q 'tc-media service not serving: lighttpd' "$LOG"
+  rm -f "$MOCK/webdav-dead"
+  console wd2 '/usr/bin/tc-media stop; /usr/bin/tc-media sync; echo rc=$?'
+  at_state "a serving lighttpd is webdav again" 8 '.storage.library.services.webdav == true and .storage.library.services.dlna == true'
+  has "…after asking the DAV endpoint itself" 1 grep -q '^curl http://192.168.77.1:8081/dav/$' "$LOG"
+
+  # eject: minidlna holds files.db on the stick (umount = EBUSY while it lives); a daemon alive without
+  # its marker still has to go first
+  console leak 'sleep 2; echo "marker=$([ -f /var/run/travelcat/media.svc/minidlna ] && echo yes || echo no) alive=$(pidof minidlnad >/dev/null 2>&1 && echo yes || echo no)"'
+  ck "minidlna runs without its marker (the leak fixture)" "$OUT" "marker=no alive=yes"
   rm -f "$B/tmp/run/travelcat/admin.token"
   cgi e1 library.disable '{}'
   ck "library.disable queued without admin" "$OUT" '{"ok":true,"queued":true}'
   at_state "disable unmounts and pauses; files stay" 10 '.storage.library.mode == "paused" and .storage.library.mounted == false and .storage.library.configured == false and .storage.library.services.smb == false'
   ck "disable kept library media + index on the stick" "$(cat "$B/root/srv/media/Files/note.txt" 2>/dev/null)/$(jq -r '.counts.photos' "$B/root/srv/media/.travelcat/library.json" 2>/dev/null)" "hello/3"
   ck "disable left fstab media mount and cleared library_enabled" "$(grep -c "option label 'travelcat-media'" "$B/root/etc/config/fstab")/$(grep -c "option library_enabled '1'" "$B/root/etc/config/travelcat" || true)" "1/0"
+  console daemons 'echo "daemons=$(for d in minidlnad lighttpd ksmbd.mountd wsdd2; do pidof $d; done | wc -l | tr -d " ") busy=$(grep -c "umount: /srv/media busy" /tc-sim/mock/log)"'
+  ck "eject stopped the marker-less minidlna before umount: no busy attempt, no daemon left" "$OUT/$(grep '^minidlna \(start\|stop\)$' "$LOG" | tail -n 1)" "daemons=0 busy=0/minidlna stop"
+  rm -f "$MOCK/leak-marker"
   cgi e2 library.enable '{"device":"sda","confirm":"erase","size":64000000000}'
   ck "re-preparing a stick still requires the admin switch" "$OUT" '{"error":"admin","hint":"flip the side switch (60s)"}'
   ck "re-prepare refusal erased nothing" "$(cat "$B/root/srv/media/Files/note.txt" 2>/dev/null)" "hello"

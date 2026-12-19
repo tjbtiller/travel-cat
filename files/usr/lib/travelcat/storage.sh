@@ -9,6 +9,7 @@
 #   TC_SIM_SYSFS   alternate /sys root (expects $TC_SIM_SYSFS/block/sd*)
 #   TC_SIM_MOUNTS  alternate /proc/mounts file
 #   TC_SIM_FSTAB   alternate /etc/config/fstab file
+#   TC_SIM_MTD     alternate /proc/mtd file
 
 STORAGE_LABEL=travelcat-extroot
 STORAGE_MIN_SECTORS=2097152     # 1 GiB (512-byte sectors)
@@ -260,16 +261,19 @@ storage_probe() {
 	fi
 
 	# a mounted partition of this disk (anything other than its own active /overlay extroot)
-	st_mounted=0
+	st_mounted=0 st_library_stick=0 lib_mounted=0
 	if [ "$st_present" = 1 ] && [ -r "$mounts" ]; then
 		while read -r src mp fstype rest; do
 			case "$src" in
 			"/dev/$st_device"|"/dev/$st_device"[0-9]*)
 				if [ "$ov_active" = 1 ] && [ "$mp" = /overlay ] && [ "$src" = "$ov_dev" ]; then continue; fi
+				if [ "$mp" = "${TC_MEDIA_ROOT:-/srv/media}" ]; then lib_mounted=1; continue; fi
 				dev_mounted=1 ;;
 			esac
 		done < "$mounts"
 		st_mounted=$dev_mounted
+		# the Library stick (Layout A) is mounted on purpose: not "in use", nothing to offer
+		[ "$dev_mounted" = 0 ] && [ "$lib_mounted" = 1 ] && st_library_stick=1
 	fi
 
 	# --- configured? (user flag, active overlay, or an explicit uuid entry) ---
@@ -284,7 +288,7 @@ storage_probe() {
 	elif [ "$fb_has" = 1 ] && [ -n "$fb_uuid" ]; then st_configured=1
 	fi
 
-	st_fstab_uuid=$fb_uuid st_fstab_label=${fb_label:-$STORAGE_LABEL}
+	st_fstab_uuid=$fb_uuid st_label=${fb_label:-$STORAGE_LABEL}
 
 	# does the inserted stick look like the configured extroot? (read-only block info)
 	if [ "$st_present" = 1 ] && [ "$ov_active" = 0 ] && [ "$st_configured" = 1 ]; then
@@ -339,6 +343,7 @@ storage_probe() {
 	   [ "$st_storage_error" = "That USB stick is in use — unmount it first." ]; then
 		st_status_error_valid=0
 	fi
+	if [ "$st_configured" = 0 ] && [ "$st_library_stick" = 1 ]; then st_status_error_valid=0; fi
 
 	st_extras_busy="" st_ts_status="" st_ts_auth_url="" st_ts_connected=0
 	st_ts_error="" st_ts_install_busy=0 st_ts_connect_busy=0
@@ -404,15 +409,17 @@ storage_probe() {
 		elif [ "$st_configured" = 1 ]; then
 			if [ "$st_present" = 1 ] && [ "$st_stick_match" = 1 ]; then st_state=reboot_required
 			else st_state=missing; fi
-		elif [ "$st_status_error_valid" = 1 ]; then
-			st_state=error st_error=$st_storage_error
-		elif [ "$st_present" = 1 ]; then
-			if [ "$st_mounted" = 1 ]; then
-				st_state=error st_error="That USB stick is in use — unmount it first."
-			elif [ "$st_size" -lt $((STORAGE_MIN_SECTORS * 512)) ]; then
-				st_state=error st_error="That USB stick is too small — use a stick of at least 1 GB."
-			else st_state=offer; fi
-		fi
+	elif [ "$st_library_stick" = 1 ]; then
+		:   # none: the stick is the Library's, shown under storage.library
+	elif [ "$st_status_error_valid" = 1 ]; then
+		st_state=error st_error=$st_storage_error
+	elif [ "$st_present" = 1 ]; then
+		if [ "$st_mounted" = 1 ]; then
+			st_state=error st_error="That USB stick is in use — unmount it first."
+		elif [ "$st_size" -lt $((STORAGE_MIN_SECTORS * 512)) ]; then
+			st_state=error st_error="That USB stick is too small — use a stick of at least 1 GB."
+		else st_state=offer; fi
+	fi
 	fi
 }
 
@@ -527,30 +534,37 @@ storage_fstab_write_disable() {
 # When extroot is active, the running /etc/config lives on the USB upper; the next preinit
 # reads /etc/config/fstab from the internal rootfs_data jffs2. Best-effort sync of that copy.
 storage_sync_internal_disable() {
-	local mtdnum src
+	local mtdnum src base
 	local mnt=/mnt/tc-internal
-	awk '/"rootfs_data"/ { gsub(/"/, "", $0); print $1 }' /proc/mtd 2>/dev/null |
+	awk '/"rootfs_data"/ { gsub(/"/, "", $0); print $1 }' "${TC_SIM_MTD:-/proc/mtd}" 2>/dev/null |
 		sed -n 's/^mtd\([0-9][0-9]*\):$/\1/p' | head -n 1 | {
 		read -r mtdnum || true
 		[ -n "$mtdnum" ] || { storage_log "storage: internal rootfs_data not found; disable applied to running overlay only"; exit 0; }
 		src="/dev/mtdblock$mtdnum"
-		[ -e "$src" ] || { storage_log "storage: $src missing; disable applied to running overlay only"; exit 0; }
 		mkdir -p "$mnt"
 		if ! mount -t jffs2 "$src" "$mnt" 2>/dev/null; then
 			storage_log "storage: could not mount internal overlay for disable"
 			exit 0
 		fi
-		if [ -d "$mnt/etc/config" ]; then
-			STORAGE_CONFDIR="$mnt/etc/config" storage_fstab_write_disable
-			STORAGE_CONFDIR="$mnt/etc/config" storage_uci -q delete travelcat.config.storage_enabled
-			STORAGE_CONFDIR="$mnt/etc/config" storage_uci -q delete travelcat.config.storage_extras 2>/dev/null || true
-			STORAGE_CONFDIR="$mnt/etc/config" storage_uci commit travelcat 2>/dev/null || true
-			chmod 0644 "$mnt/etc/config/travelcat" 2>/dev/null || true
+		# rootfs_data is either the upper itself (etc/ at the mount root) or holds upper/ + work/
+		# (OpenWrt 25.12 fstools, as the running /overlay does): the config dir is wherever uci files are
+		base=""
+		if [ -d "$mnt/upper/etc/config" ]; then base=$mnt/upper
+		elif [ -d "$mnt/etc/config" ]; then base=$mnt
 		fi
-		if [ -s /etc/travelcat/storage-state.json ]; then
-			mkdir -p "$mnt/etc/travelcat" 2>/dev/null || true
-			cp -f /etc/travelcat/storage-state.json "$mnt/etc/travelcat/storage-state.json" 2>/dev/null &&
-				chmod 0600 "$mnt/etc/travelcat/storage-state.json" 2>/dev/null || true
+		if [ -n "$base" ]; then
+			STORAGE_CONFDIR="$base/etc/config" storage_fstab_write_disable
+			STORAGE_CONFDIR="$base/etc/config" storage_uci -q delete travelcat.config.storage_enabled
+			STORAGE_CONFDIR="$base/etc/config" storage_uci -q delete travelcat.config.storage_extras 2>/dev/null || true
+			STORAGE_CONFDIR="$base/etc/config" storage_uci commit travelcat 2>/dev/null || true
+			chmod 0644 "$base/etc/config/travelcat" 2>/dev/null || true
+		else
+			storage_log "storage: internal overlay has no etc/config; uci flags not synced"
+		fi
+		if [ -n "$base" ] && [ -s /etc/travelcat/storage-state.json ]; then
+			mkdir -p "$base/etc/travelcat" 2>/dev/null || true
+			cp -f /etc/travelcat/storage-state.json "$base/etc/travelcat/storage-state.json" 2>/dev/null &&
+				chmod 0600 "$base/etc/travelcat/storage-state.json" 2>/dev/null || true
 		fi
 		sync
 		umount "$mnt" 2>/dev/null || true

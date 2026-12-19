@@ -35,7 +35,9 @@ PROFILE=cudy_tr1200-v1
 # Library MVP (docs/EXTRAS-STORAGE-MUSIC.md): SMB (ksmbd+wsdd2), WebDAV/Range HTTP
 # (lighttpd + webdav_min), DLNA (minidlna + libffmpeg-mini pinned so the virtual
 # libffmpeg cannot pull libffmpeg-full). All baked into ROM, started only by tc-media.
-PACKAGES="travelmate https-dns-proxy jq curl uhttpd uhttpd-mod-ubus luci luci-app-travelmate luci-app-https-dns-proxy wireguard-tools kmod-wireguard block-mount e2fsprogs kmod-usb-storage kmod-usb-storage-uas kmod-fs-ext4 kmod-tun sfdisk ksmbd-server kmod-fs-ksmbd wsdd2 lighttpd lighttpd-mod-webdav_min minidlna libffmpeg-mini-any"
+# lighttpd-mod-auth + -authn_file: the generated conf loads mod_auth/mod_authn_file (WebDAV writes
+# need the family password); without them lighttpd refuses to start at all (bench session 15).
+PACKAGES="travelmate https-dns-proxy jq curl uhttpd uhttpd-mod-ubus luci luci-app-travelmate luci-app-https-dns-proxy wireguard-tools kmod-wireguard block-mount e2fsprogs kmod-usb-storage kmod-usb-storage-uas kmod-fs-ext4 kmod-tun sfdisk ksmbd-server kmod-fs-ksmbd wsdd2 lighttpd lighttpd-mod-auth lighttpd-mod-authn_file lighttpd-mod-webdav_min minidlna libffmpeg-mini-any"
 
 BASE="https://downloads.openwrt.org/releases/$OPENWRT/targets/$TARGET"
 IB_FILE="openwrt-imagebuilder-$OPENWRT-ramips-mt76x8.Linux-x86_64.tar.zst"

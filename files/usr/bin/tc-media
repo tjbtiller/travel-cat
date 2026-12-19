@@ -262,21 +262,56 @@ ensure_dirs() {
 # ---- service lifecycle --------------------------------------------------------------------------------
 svc_marker() { printf '%s/media.svc/%s' "$RUN" "$1"; }
 svc_running() { [ -f "$(svc_marker "$1")" ]; }
+svc_daemon() {   # the process name init's start leaves behind
+	case "$1" in minidlna) echo minidlnad ;; ksmbd) echo ksmbd.mountd ;; *) echo "$1" ;; esac
+}
+svc_alive() { pidof "$(svc_daemon "$1")" >/dev/null 2>&1; }
+lighttpd_config_ok() {   # 0 when lighttpd can load the generated config (every server.modules .so present)
+	lighttpd -tt -f /etc/lighttpd/lighttpd.conf >/dev/null 2>&1
+}
+webdav_answers() {   # 0 when the DAV endpoint itself answers on :8081
+	local code
+	code=$(curl -s -o /dev/null -m 2 -X PROPFIND -w '%{http_code}' "http://$(lan_ip):8081/dav/" 2>/dev/null || true)
+	case "$code" in 2*) return 0 ;; *) return 1 ;; esac
+}
 svc_start() {   # $1 name, $2 init script name (default same)
 	local m; m=$(svc_marker "$1")
 	[ -f "$m" ] && return 0
+	case "$1" in
+	lighttpd)
+		# init's rc says nothing about a config whose modules did not load: never mark it running
+		lighttpd_config_ok || { log "service not started: lighttpd config does not load (missing lighttpd module)"; return 1; } ;;
+	esac
 	mkdir -p "$RUN/media.svc"
 	/etc/init.d/"${2:-$1}" start >/dev/null 2>&1 || true
 	: > "$m"
 	log "service started: $1"
 }
 svc_stop() {
-	local m; m=$(svc_marker "$1")
-	if [ -f "$m" ]; then
-		/etc/init.d/"${2:-$1}" stop >/dev/null 2>&1 || true
-		rm -f "$m"
-		log "service stopped: $1"
-	fi
+	local m n=0; m=$(svc_marker "$1")
+	# marker or live daemon: a daemon started without its marker (or outliving it) still holds the stick
+	if [ ! -f "$m" ] && ! svc_alive "$1"; then return 0; fi
+	/etc/init.d/"${2:-$1}" stop >/dev/null 2>&1 || true
+	rm -f "$m"
+	# let the daemon close its files on the stick (minidlna's db) before anything unmounts it
+	while svc_alive "$1" && [ "$n" -lt 30 ]; do sleep 0.2; n=$((n + 1)); done
+	log "service stopped: $1"
+}
+svc_verify_lighttpd() {   # the marker means "serving": drop it when the endpoint never came up
+	local n=0
+	svc_running lighttpd || return 0
+	while ! webdav_answers && [ "$n" -lt 4 ]; do sleep 0.5; n=$((n + 1)); done
+	webdav_answers && return 0
+	rm -f "$(svc_marker lighttpd)"
+	log "service not serving: lighttpd (WebDAV endpoint did not answer on port 8081)"
+}
+umount_library() {   # 0 when /srv/media is unmounted; services already stopped, inodes flush async
+	local n=0 root; root=$(media_root)
+	while ! umount "$root" >/dev/null 2>&1; do
+		[ "$n" -lt 30 ] || return 1
+		sleep 0.2; n=$((n + 1))
+	done
+	return 0
 }
 
 stop_services() {
@@ -348,6 +383,7 @@ cmd_sync() {
 		write_lighttpd_config; case $? in 0) lc=1 ;; esac
 		write_minidlna_config; case $? in 0) mc=1 ;; esac
 		start_services "$kc" "$lc" "$mc"
+		svc_verify_lighttpd
 	else
 		stop_services
 	fi
@@ -469,7 +505,7 @@ cmd_eject() {
 	local root
 	root=$(media_root)
 	if open_root; then
-		umount "$root" >/dev/null 2>&1 || { log "library: unmount failed"; release_lock; return 1; }
+		umount_library || { log "library: unmount failed"; release_lock; return 1; }
 	fi
 	uci -q set travelcat.config.library_enabled=0
 	uci -q commit travelcat 2>/dev/null || true
