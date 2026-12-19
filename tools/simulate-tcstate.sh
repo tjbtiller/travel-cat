@@ -1577,45 +1577,69 @@ scenario_storage_safety() {   # mounted/system/small disks and formatter failure
   ck "worker lock is gone after retry" "$([ -d "$B/tmp/run/travelcat/storage.lock" ] && echo yes || echo no)" no
 }
 
-scenario_storage_overlay() {   # extroot yanked: live read-only overlay_error + grace watchdog + sda→sdb rename window
+scenario_storage_yank() {   # extroot yanked: live read-only storage.degraded + idle-gated grace reboot + safety gate + sda→sdb rename window
   boot_engine
   cgi o0 state '{}' GET
-  ck "GET state storage defaults carry overlay_error=false" "$(echo "$OUT" | jq -r .storage.overlay_error)" false
+  ck "GET state storage defaults carry degraded=false" "$(echo "$OUT" | jq -r .storage.degraded)" false
+
+  # safety: an active overlay with no configured extroot (no storage_enabled, no state file, no fstab entry) never trips it
+  overlay_extroot
+  stick_off
+  sleep $((OVERLAY_WAIT + 1))
+  ck "unconfigured overlay is never degraded" "$(sval '.storage.degraded')" false
+  ck "unconfigured overlay never reboots" "$(grep -c '^reboot$' "$LOG" || true)" 0
+  overlay_internal
   stick_on
+  sleep 1
+
   touch "$B/tmp/run/travelcat/admin.token"
   cgi o1 storage.enable '{"device":"sda","confirm":"erase","size":64000000000}'
-  ck "storage.enable queued for overlay watchdog scenario" "$OUT" '{"ok":true,"queued":true}'
+  ck "storage.enable queued for storage_yank scenario" "$OUT" '{"ok":true,"queued":true}'
   at_state "format finishes → reboot_required" 15 '.storage.extroot.state == "reboot_required" and .storage.extroot.configured == true'
   overlay_extroot
-  at_state "healthy active extroot has overlay_error false" 8 '.storage.extroot.active == true and .storage.overlay_error == false'
+  at_state "healthy active extroot has degraded false" 8 '.storage.extroot.active == true and .storage.degraded == false'
   sleep $((OVERLAY_WAIT + 1))
   ck "healthy active extroot never triggers the watchdog" "$(grep -c '^reboot$' "$LOG" || true)" 0
 
-  # transient rename-like glitch shorter than grace: sysfs disappears then returns; error clears, no reboot
+  # transient glitch shorter than grace: sysfs disappears then returns; degraded clears, no reboot
   stick_off
-  at_state "extroot backing device gone → storage.overlay_error true" 6 '.storage.overlay_error == true'
+  at_state "extroot backing device gone → storage.degraded true" 6 '.storage.degraded == true'
   sleep 1
   stick_on
-  at_state "backing device returns within grace → overlay_error clears" 6 '.storage.overlay_error == false'
+  at_state "backing device returns within grace → degraded clears" 6 '.storage.degraded == false'
   sleep $((OVERLAY_WAIT + 1))
   ck "brief overlay glitch did not reboot" "$(grep -c '^reboot$' "$LOG" || true)" 0
-  has "watchdog logs the overlay loss and grace" 3 grep -q 'overlay error: USB extroot backing device gone' "$LOG"
+  has "watchdog logs the degraded loss and grace" 3 grep -q 'storage degraded: USB extroot backing device gone' "$LOG"
 
-  # yank lasting past grace: watchdog restarts to recover (sim reboot shim logs and returns)
+  # idle yank lasting past grace: watchdog restarts to recover (sim reboot shim logs and returns)
+  rm -f "$B/tmp/run/travelcat/ui/active"
   stick_off
-  at_state "yanked active extroot stays flagged" 6 '.storage.overlay_error == true'
-  has "overlay watchdog reboots after the grace" $((OVERLAY_WAIT + 6)) grep -q '^reboot$' "$LOG"
-  has "overlay watchdog logs the recovery reason" 3 grep -q 'overlay gone for' "$LOG"
+  at_state "yanked active extroot stays degraded" 6 '.storage.degraded == true'
+  has "idle watchdog reboots after the grace" $((OVERLAY_WAIT + 6)) grep -q '^reboot$' "$LOG"
+  has "watchdog logs the idle recovery reason" 3 grep -q 'storage degraded for .* user idle: restarting to recover' "$LOG"
 
-  # reinsert under a new device letter (sda→sdb), same uuid/label: matched, no overlay_error, no reboot loop
+  # active user (tc-api state poll touches ui/active): banner state stays, no reboot until idle
+  stick_on
+  at_state "stick returns → degraded clears" 6 '.storage.degraded == false'
+  : > "$LOG"
+  mkdir -p "$B/tmp/run/travelcat/ui"
+  : > "$B/tmp/run/travelcat/ui/active"
+  stick_off
+  at_state "yank with user active stays degraded" 6 '.storage.degraded == true'
+  sleep $((OVERLAY_WAIT + 2))
+  ck "active user: keeps degraded banner and defers reboot" "$(sval '.storage.degraded')/$(grep -c '^reboot$' "$LOG" || true)" "true/0"
+  rm -f "$B/tmp/run/travelcat/ui/active"
+  has "once idle, the deferred restart happens" $((OVERLAY_WAIT + 6)) grep -q '^reboot$' "$LOG"
+
+  # reinsert under a new device letter (sda→sdb), same uuid/label: matched, no degraded, no reboot loop
   overlay_internal
-  at_state "back on internal overlay → overlay_error false" 6 '.storage.overlay_error == false'
+  at_state "back on internal overlay → degraded false" 6 '.storage.degraded == false'
   stick_on
   printf '%s\n' '11111111-2222-3333-4444-555555555555' > "$MOCK/block-uuid-sdb1"
   printf '%s\n' 'travelcat-extroot' > "$MOCK/block-label-sdb1"
   mv "$B/root/tc-sim/sys/block/sda" "$B/root/tc-sim/sys/block/sdb"
   : > "$LOG"
-  at_state "reinserted as sdb with same label/uuid → reboot_required, not overlay_error" 8 '.storage.device == "sdb" and .storage.extroot.configured == true and .storage.extroot.state == "reboot_required" and .storage.overlay_error == false'
+  at_state "reinserted as sdb with same label/uuid → reboot_required, not degraded" 8 '.storage.device == "sdb" and .storage.extroot.configured == true and .storage.extroot.state == "reboot_required" and .storage.degraded == false'
   sleep $((OVERLAY_WAIT + 1))
   ck "renamed stick (sda→sdb) did not trigger the watchdog" "$(grep -c '^reboot$' "$LOG" || true)" 0
 }
@@ -2146,7 +2170,7 @@ scenario_extras_channel() {   # the private signed extras channel (tc-extras): t
 }
 
 # ---- main -------------------------------------------------------------------------------------------------
-SCENARIOS=(walk adopt dns portal_dance degraded actions led update init api generic restart drain connect trust vpn vpn_timeout wifi_password admin storage storage_resume storage_safety storage_overlay extras extras_channel library storage_race storage_lock)
+SCENARIOS=(walk adopt dns portal_dance degraded actions led update init api generic restart drain connect trust vpn vpn_timeout wifi_password admin storage storage_resume storage_safety storage_yank extras extras_channel library storage_race storage_lock)
 if [[ ${1:-} == list ]]; then printf '%s\n' "${SCENARIOS[@]}"; exit 0; fi
 if [[ ${1:-} == bench ]]; then   # bench '<command>' — one command on a fresh device (engine off), for writing scenarios
   [[ $# -eq 2 ]] || { echo "usage: $0 bench '<command>'" >&2; exit 2; }

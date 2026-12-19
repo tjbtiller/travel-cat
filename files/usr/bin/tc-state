@@ -18,6 +18,7 @@
 # BusyBox on this image sleeps in whole seconds only, which is why the blink patterns run in ucode.
 
 RUN=/var/run/travelcat
+UI=$RUN/ui/active                    # touched by tc-api (unprivileged) on every state read (same marker tc-ota uses)
 SPOOL=$RUN/cmd
 STATE=$RUN/state.json
 NETWORKS=$RUN/networks.json
@@ -25,7 +26,8 @@ TOKEN=$RUN/admin.token
 
 TICK=${TC_TICK:-2}                  # seconds between passes; state.json is rewritten every pass
 JOIN_TIMEOUT=${TC_JOIN_TIMEOUT:-40} # seconds a user-requested join may take before fallback to travelmate
-OVERLAY_REBOOT_AFTER=${TC_OVERLAY_REBOOT_AFTER:-60}  # extroot yanked: grace before self-heal reboot
+OVERLAY_REBOOT_AFTER=${TC_OVERLAY_REBOOT_AFTER:-90}  # extroot yanked: grace before self-heal reboot
+OVERLAY_UI_IDLE=${TC_OVERLAY_UI_IDLE:-900}           # app used in the last 15 min: keep banner, wait for idle before restarting
 DNS_TICK=${TC_DNS_TICK:-1}          # DNS worker loop (its own process: proxy/dnsmasq restarts take ~15 s)
 PROBE_EVERY=${TC_PROBE_EVERY:-60}   # captive probe while ASSOCIATED/ONLINE; every pass while PORTAL
 DOH_EVERY=${TC_DOH_EVERY:-60}       # DoH watchdog while ONLINE
@@ -83,6 +85,12 @@ media_sync_sig=""
 
 log() { logger -t tc-state "$*"; }
 now() { read -r UP _ < /proc/uptime; UP=${UP%%.*}; }
+# Same UI-idle law as tc-ota (its UI_IDLE): the app touches $UI on each state read, so a user
+# with the PWA open is never rebooted out from under them; the banner tells them to restart.
+ui_quiet() {
+	[ -e "$UI" ] || return 0
+	[ $(( $(date +%s) - $(date -r "$UI" +%s 2>/dev/null || echo 0) )) -ge "$OVERLAY_UI_IDLE" ]
+}
 
 # ---- DNS profiles (DESIGN §3) ---------------------------------------------------------------------------
 # name -> DoH endpoint | plain servers. 'router' has no entry: it means DHCP-learned DNS.
@@ -860,18 +868,18 @@ act_reboot() {   # nothing of ours runs long enough to be worth protecting — e
 	soft_reboot
 }
 
-overlay_watchdog() {   # extroot device gone (yank / rename): restart after a grace so the cat self-heals
+overlay_watchdog() {   # extroot device gone (yank / rename): restart after a grace once no user is active
 	local waited
-	if [ "${st_overlay_error:-0}" = 1 ] && [ "${st_format_busy:-0}" != 1 ] \
-	   && [ "${storage_spawned:-0}" != 1 ] \
+	if [ "${st_overlay_degraded:-0}" = 1 ] && [ "${st_overlay_armed:-0}" = 1 ] \
+	   && [ "${st_format_busy:-0}" != 1 ] && [ "${storage_spawned:-0}" != 1 ] \
 	   && ! tc_lock_live "$RUN/storage.lock" && ! tc_lock_live "$RUN/extras.lock"; then
 		[ "$overlay_bad_since" -gt 0 ] || {
 			overlay_bad_since=$UP
-			log "overlay error: USB extroot backing device gone; waiting ${OVERLAY_REBOOT_AFTER}s before restart"
+			log "storage degraded: USB extroot backing device gone; waiting ${OVERLAY_REBOOT_AFTER}s before restart"
 		}
 		waited=$((UP - overlay_bad_since))
-		if [ "$waited" -ge "$OVERLAY_REBOOT_AFTER" ]; then
-			log "overlay gone for ${waited}s: restarting to recover"
+		if [ "$waited" -ge "$OVERLAY_REBOOT_AFTER" ] && ui_quiet; then
+			log "storage degraded for ${waited}s and user idle: restarting to recover"
 			overlay_bad_since=$UP
 			soft_reboot
 		fi

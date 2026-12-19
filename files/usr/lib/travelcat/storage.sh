@@ -181,9 +181,9 @@ storage_status_stale() {   # $1 = ts; 0 when older than STORAGE_STATUS_MAX_AGE (
 storage_probe() {
 	local sysblock mounts fstab devdir name removable devpath size model line
 	local src mp fstype rest dev_mounted=0
-	local ov_active=0 ov_dev="" ov_fstype="" ov_whole="" ov_err=0
+	local ov_active=0 ov_dev="" ov_fstype="" ov_whole="" ov_armed=0 ov_err=0
 	local fb_has=0 fb_uuid="" fb_label="" fb_device=""
-	local flag enabled_cfg ts_flag ts_enabled_cfg
+	local flag enabled_cfg ts_flag ts_enabled_cfg state_file state_se=0
 	local binfo buuid blabel match=0
 	local st_status_file extras_status_file
 	local df_out avail
@@ -205,21 +205,6 @@ storage_probe() {
 			esac
 		done < "$mounts"
 	fi
-	# A live extroot mount whose backing USB disk disappeared from sysfs is the half-dead
-	# yank state: /overlay still appears mounted, but every write fails and /etc (dropbear keys,
-	# uci) is unreadable. Read-only sysfs check only — never depends on a write test, and never
-	# matches a device letter: after sda→sdb re-enumeration the old mount is still dead until a
-	# reboot, so the error must stay true (the configured label/uuid is matched elsewhere).
-	if [ "$ov_active" = 1 ]; then
-		ov_whole=${ov_dev##*/}
-		ov_whole=${ov_whole%%[0-9]*}
-		if ! storage_device_ok "$ov_whole" || [ ! -d "$sysblock/$ov_whole" ]; then
-			ov_err=1
-		fi
-	fi
-	st_overlay_error=$ov_err
-	st_overlay_active=$ov_active st_overlay_dev=$ov_dev st_overlay_fstype=$ov_fstype
-
 	storage_read_fstab
 	fb_has=$FB_HAS fb_uuid=$FB_UUID fb_label=$FB_LABEL fb_device=$FB_DEVICE
 
@@ -228,6 +213,26 @@ storage_probe() {
 		flag=$(uci -q get travelcat.config.storage_enabled 2>/dev/null || true)
 	fi
 	case "$flag" in 1) ;; *) flag=0 ;; esac
+	# A live extroot mount whose backing USB disk disappeared from sysfs is the half-dead
+	# yank state: /overlay still appears mounted, but every write fails and /etc (dropbear keys,
+	# uci) is unreadable. Read-only sysfs existence check only (no write test) — cheap enough
+	# for every tick. Gated on extroot actually being configured (uci storage_enabled=1, or
+	# storage-state.json carrying storage_enabled:true — not the baked fstab label fallback)
+	# so a first-boot/factory unit never trips it. Never
+	# matches a device letter: after sda→sdb re-enumeration the old mount is still dead until a
+	# reboot, so the degraded state must stay true (the configured label/uuid is matched elsewhere).
+	state_file=$(storage_state_file)
+	if [ -s "$state_file" ] && grep -Eq '"storage_enabled"[[:space:]]*:[[:space:]]*true' "$state_file" 2>/dev/null; then state_se=1; fi
+	if [ "$flag" = 1 ] || [ "$state_se" = 1 ]; then ov_armed=1; fi
+	if [ "$ov_active" = 1 ] && [ "$ov_armed" = 1 ]; then
+		ov_whole=${ov_dev##*/}
+		ov_whole=${ov_whole%%[0-9]*}
+		if ! storage_device_ok "$ov_whole" || [ ! -d "$sysblock/$ov_whole" ]; then
+			ov_err=1
+		fi
+	fi
+	st_overlay_degraded=$ov_err
+	st_overlay_active=$ov_active st_overlay_armed=$ov_armed st_overlay_dev=$ov_dev st_overlay_fstype=$ov_fstype
 	ts_flag=${tailscale_enabled-}
 	if [ -z "$ts_flag" ]; then
 		ts_flag=$(uci -q get travelcat.config.tailscale 2>/dev/null || true)
@@ -566,7 +571,7 @@ storage_publish_into() {
 		json_add_null model
 		json_add_int size 0
 	fi
-	json_add_boolean overlay_error "${st_overlay_error:-0}"
+	json_add_boolean degraded "${st_overlay_degraded:-0}"
 	json_add_object extroot
 	json_add_boolean configured "$st_configured"
 	json_add_boolean active "$st_overlay_active"
