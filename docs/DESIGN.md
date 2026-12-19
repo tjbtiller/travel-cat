@@ -447,8 +447,12 @@ Full design, schema, contract and procedures: `docs/OTA.md`.*
   running one, never one this cat rolled back from; the board matches; size and sha256 as
   signed; `sysupgrade -T` (the image's own validator). `sysupgrade` then runs **keeping the
   configuration** — never `-n`, never `-F`: cat name, joined networks and their keys, every
-  setting survive (the keep list is exactly `/etc/config/travelcat` and
-  `/etc/travelcat/ota-state.json`; identity and stamp live in ROM).
+  setting survive (the keep list in `files/lib/upgrade/keep.d/travelcat` is the cat's
+  own state — `/etc/config/travelcat`, `/etc/travelcat/ota-state.json`, the per-unit
+  identity `/etc/travelcat/unit.conf` and `/etc/travelcat/unit.json`,
+  `/etc/travelcat/storage-state.json`, `/etc/travelcat/extras-state.json` and
+  `/etc/travelcat/library.auth`; `version.json`, `ota.pubkey` and the blocklist
+  fallback must come from the new ROM).
 - **Never mid-trip, never surprising.** The nightly pass waits for a synced clock, runs in the
   quiet hour (default 03:00 local, a minute of its own plus 0–9 random minutes), and skips a
   cat whose walkthrough is unfinished, one whose user is in a captive portal or has the app
