@@ -304,6 +304,26 @@ hint. Never a modal: an update available is a row, not an interruption. The lega
 `update.check` / `update.install` ops (package list via `apk`) are superseded — nothing to
 upgrade on a frozen release feed — and should go when this row lands.
 
+### 5.1 Installed extras bundles
+
+A bundle the extras channel installed (`tc-extras`: `usr/lib/travelcat/extras/<name>/`, with its own
+`etc/travelcat/extras/<name>/` and `www/travelcat/extras/<name>/` beside it) is *installed* only when
+both its record in `/etc/travelcat/extras-state.json` and its directory under `usr/lib` are there.
+The firmware knows no bundle by name; what an installed one may hook into is the same for all of
+them (`/usr/lib/travelcat/extras-hook.sh`, sourced by `tc-api` and `tc-state`):
+
+| Request | What the firmware does |
+|---|---|
+| `POST ?op=<name>.<op>` | queued for `tc-state` like any write op. The engine hands the spool file to `<id>_engine_action <op> <spool-file>`, which the bundle defines in `engine.sh`. Exit status 75 = "ask again next pass", as for the engine's own actions. |
+| `?op=extras/<name>/cgi/<script>[/path]` | `exec`'s `usr/lib/travelcat/extras/<name>/cgi/<script>` (a plain executable file, never a link) with `PATH_INFO=/path`, `TC_EXTRA_NAME`, `TC_EXTRA_OP`, the `QUERY_STRING` as it came and the POST body on stdin. The script writes the whole response, headers first. Anything else — unknown name, not installed, no such script, a path that climbs or carries anything but URL path characters — is `Status: 404`. |
+| `engine.sh` | sourced into the engine's own shell at every start (boot, `tc-state restart`) and again whenever `tc-extras` installs, removes or restores a bundle (it keeps a counter in `/var/run/travelcat/extras.gen`; the engine compares it every pass). Definitions only: shell options and `IFS` are put back after it, a file that does not parse is skipped with a log line, and a bundle that fails to load never stops the engine. |
+| `admin-ops` | optional, one op or CGI script name per line: these need the 60 s side-switch grant. `tc-api` refuses them without it and `tc-state` asks again before the action runs, so no bundle gets around the admin law (DESIGN §4). |
+
+`<name>` matches `^[a-z][a-z0-9-]*$` (32 characters at most, and never `extras`); `<op>` is
+`^[a-z0-9._-]+$`, and so is `<script>` (a file name). `<id>` is the name with every `-` as `_`. The firmware's
+own ops always win: a bundle cannot shadow one. The engine's `extras.*` ops (install, remove, …)
+are the firmware's and not a bundle's.
+
 ## 6. Host side — building, signing, publishing, watching
 
 | Tool | Does |

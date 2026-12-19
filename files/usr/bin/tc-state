@@ -82,6 +82,9 @@ media_sync_sig=""
 . /usr/lib/travelcat/storage.sh
 # shellcheck source=/dev/null
 . /usr/lib/travelcat/media.sh
+# installed extras bundles: their engine.sh and ops (extras-hook.sh, docs/OTA.md §5.1)
+# shellcheck source=/dev/null
+[ -r /usr/lib/travelcat/extras-hook.sh ] && . /usr/lib/travelcat/extras-hook.sh
 
 log() { logger -t tc-state "$*"; }
 now() { read -r UP _ < /proc/uptime; UP=${UP%%.*}; }
@@ -1332,6 +1335,7 @@ act_ota_auto() {   # the auto-update switch (PWA): persists in uci
 drain_actions() {
 	local f op rc
 	storage_spawned=0
+	command -v extras_engine_sync >/dev/null 2>&1 && extras_engine_sync
 	# Conflict-clearing ops first: the PWA posts vpn.disconnect before extras.install
 	# when turning off a VPN to add Tailscale. Spool names are second-granular, so a
 	# same-second pair could otherwise be consumed in either order and the extras
@@ -1348,7 +1352,7 @@ drain_actions() {
 		[ -f "$f" ] || continue
 		op=${f##*/}; op=${op#*-*-}; op=${op%.json}   # <ts>-<pid>-<op>.json, named by tc-api
 		case $op in
-		*[!a-z.]*) op="?" ;;
+		*[!a-z0-9._-]*) op="?" ;;   # a bundle's ops are <name>.<word> and reach the default branch below
 		esac
 		rc=0
 		case $op in
@@ -1395,12 +1399,62 @@ drain_actions() {
 		vpn.connect) act_vpn_connect "$f" ;;
 		vpn.disconnect) act_vpn_disconnect "$f" ;;
 		vpn.forget) act_vpn_forget "$f" ;;
-		*) log "action refused: unknown op '$op'" ;;
+		*) extras_engine_action "$op" "$f"
+		   case $? in 1) log "action refused: unknown op '$op'" ;; 75) rc=75 ;; esac ;;
 		esac
 		# rc=75 means "temporarily unable to start" (live lock): leave the action in the
 		# spool so the next pass retries it instead of silently dropping it.
 		[ "$rc" = 75 ] || rm -f "$f"
 	done
+}
+
+# ---- installed extras bundles (extras-hook.sh) --------------------------------------------------------
+extras_gen=not-read-yet   # the channel client's counter in $RUN/extras.gen: what it last installed, removed or restored
+extras_engine_sync() {   # every pass, before the actions drain: load what is installed when that changed (the first
+	local gen               # pass of every engine start is one — a boot and a restart alike)
+	gen=$(cat "$RUN/extras.gen" 2>/dev/null) || gen=0
+	[ "$gen" = "$extras_gen" ] && return 0
+	extras_gen=$gen
+	extras_engine_load
+}
+extras_engine_load() {   # source every installed bundle's engine.sh into this shell: definitions the action
+	local names n f id loaded=0   # dispatch calls by name. A bundle's file may not take the engine down with it:
+	set -- $-                  # its shell options come back as they were ($1), and one that does not parse is skipped
+	names=$(extras_installed_names 2>/dev/null) || names=
+	[ -n "$names" ] || return 0
+	for n in $names; do
+		f=$EXTRAS_LIB/$n/engine.sh
+		{ [ -f "$f" ] && [ ! -L "$f" ]; } || continue
+		if ! sh -n "$f" 2>/dev/null; then
+			log "extras: $n engine.sh does not parse - not loaded"
+			continue
+		fi
+		id=${n//-/_}
+		set +e; set +u; set -f   # a definition file needs no globbing, and nothing in it may end the engine
+		EXTRAS_LOADING=$n
+		if ! . "$f"; then log "extras: $n engine.sh failed to load"; fi
+		EXTRAS_LOADING=
+		case $1 in *e*) set -e ;; *) set +e ;; esac
+		case $1 in *u*) set -u ;; *) set +u ;; esac
+		case $1 in *f*) set -f ;; *) set +f ;; esac
+		IFS=' 	
+'
+		command -v "${id}_engine_action" >/dev/null 2>&1 && loaded=$((loaded + 1))
+	done
+	[ "$loaded" -gt 0 ] && log "extras: $loaded engine action(s) loaded"
+	return 0
+}
+extras_engine_action() {   # $1 = <name>.<op>, $2 = the spool file. The bundle's own exit status when it answered;
+	local name=${1%%.*} fn    # 1 = no installed bundle by that name, and the caller says "unknown op"
+	extra_installed "$name" || return 1
+	fn=${name//-/_}_engine_action
+	if extra_admin_op "$name" "$1" && ! admin_granted; then
+		log "action refused: $1 without an admin grant"
+	elif command -v "$fn" >/dev/null 2>&1; then
+		"$fn" "$1" "$2"   # 75 = try again next pass, exactly as the engine's own actions say it
+	else
+		log "action refused: extras '$1' has no engine action"
+	fi
 }
 
 # ---- the state machine (DESIGN §2.3) -------------------------------------------------------------------

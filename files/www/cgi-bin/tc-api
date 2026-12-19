@@ -15,6 +15,9 @@
 set -eu
 # shellcheck source=/dev/null
 [ -r /usr/lib/travelcat/media.sh ] && . /usr/lib/travelcat/media.sh
+# installed extras bundles: their own CGI and ops (extras-hook.sh)
+# shellcheck source=/dev/null
+[ -r /usr/lib/travelcat/extras-hook.sh ] && . /usr/lib/travelcat/extras-hook.sh
 
 RUN=/var/run/travelcat
 STATE=$RUN/state.json
@@ -197,6 +200,42 @@ urldecode() {
   printf '%b' "$v"
 }
 
+extras_404() {   # no such bundle, or it has no such script: the bundle's CGI is the only thing that
+  printf 'Status: 404 Not Found\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n\r\n{"error":"unknown extra"}'   # answers for it, so this is the hook's one reply of its own
+}
+extras_request() {   # $1 = op. 0 = answered; 1 = not a bundle's request. Two shapes, both only for an
+  local name sub script rest h          # installed bundle (tc-extras' record AND its files on disk)
+  case "$1" in
+  extras%2[fF]*) set -- "$(printf '%s' "$1" | sed 's/%2[Ff]/\//g')" ;;   # as a browser encodes a slash
+  esac
+  case "$1" in
+  extras/*/cgi/*)
+    name=${1#extras/}; name=${name%%/*}
+    script=${1#extras/"$name"/cgi/}; rest=
+    case "$script" in */*) rest=/${script#*/}; script=${script%%/*} ;; esac
+    extras_name_ok "$name" && extras_word_ok "$script" && extra_path_ok "$rest" || { extras_404; return 0; }
+    extra_installed "$name" || { extras_404; return 0; }
+    h=$EXTRAS_LIB/$name/cgi/$script   # the bundle's own file, executable: never a link out of it
+    { [ -f "$h" ] && [ -x "$h" ] && [ ! -L "$h" ]; } || { extras_404; return 0; }
+    if extra_admin_op "$name" "$script" && ! admin_granted; then
+      emit '{"error":"admin","hint":"flip the side switch (60s)"}'; return 0
+    fi
+    # the request goes on untouched: QUERY_STRING as it came, the POST body still on stdin, PATH_INFO
+    # the path behind the script name. The script writes the whole response, headers first.
+    export PATH_INFO=$rest TC_EXTRA_NAME=$name TC_EXTRA_OP=$script
+    exec "$h" ;;
+  *.*)   # <name>.<op>: queued for the engine like any write op, which hands it to the bundle
+    name=${1%%.*}; sub=${1#*.}
+    extra_installed "$name" && extras_word_ok "$sub" || return 1
+    if extra_admin_op "$name" "$1" && ! admin_granted; then
+      emit '{"error":"admin","hint":"flip the side switch (60s)"}'; return 0
+    fi
+    enqueue "$1" && emit '{"ok":true,"queued":true}' ;;
+  *) return 1 ;;
+  esac
+  return 0
+}
+
 case "$op" in
   admin.request)
     if admin_granted; then emit '{"granted":true}'
@@ -377,6 +416,7 @@ case "$op" in
   dns.set|network.join|network.forget|network.trust.set|network.scan|portal.check|update.check|walkthrough.done|rename|led.set|reboot|ota.check|ota.auto|extras.check|blocklist.update|vpn.mullvad.setup|vpn.connect|vpn.disconnect|vpn.forget)
     enqueue "$op" && emit '{"ok":true,"queued":true}' ;;
   *)
-    emit '{"error":"unknown op"}' ;;
+    # an installed extras bundle's own op or CGI (extras-hook.sh); anything else is unknown
+    if ! extras_request "$op"; then emit '{"error":"unknown op"}'; fi ;;
 esac
 exit 0

@@ -293,8 +293,14 @@ install_one() {   # $1 = name, $2 = entries json (verified), $3 = channel base. 
 	unpack "$n" "$WORK/$n.tgz" || return 1
 	st_set '.installed[$n] = {version: $ver, sha256: $sha, installed: '"$(now)"'} | .problem = null' \
 	       --arg n "$n" --arg sha "$sha" --arg ver "$ver" || true
+	extras_bump   # after the record: the engine loads what the record says is installed
 	log "added $n $ver"
 	RC=ok
+}
+
+extras_bump() {   # the engine loads every installed bundle's engine.sh anew when this counter moves
+	mkdir -p "$RUN"
+	echo $(( $(num "$(cat "$RUN/extras.gen" 2>/dev/null)") + 1 )) > "$RUN/extras.gen.tmp" && mv -f "$RUN/extras.gen.tmp" "$RUN/extras.gen"
 }
 
 # ---- the commands ----------------------------------------------------------------------------------------
@@ -355,6 +361,7 @@ cmd_remove() {
 	publish removing
 	for root in $ROOTS; do rm -rf "/$root/$n" "/$root/.$n.new" "/$root/.$n.prev"; done
 	st_set 'del(.installed[$n])' --arg n "$n" || true
+	extras_bump
 	RC=ok; record_action remove "$n"
 }
 cmd_cron() {   # the nightly line: an hour AFTER the firmware's quiet hour (a firmware update removes every extra), a minute of the cat's own

@@ -2138,6 +2138,7 @@ scenario_extras_channel() {   # the private signed extras channel (tc-extras): t
   cgi i5 extras.install '{"name":"demo","confirm":true}'
   ck "grant + confirm: queued" "$OUT" '{"ok":true,"queued":true}'
   has "installed under the extra's own three directories" 30 bash -c "test -f '$B/root/usr/lib/travelcat/extras/demo/run.sh' && test -f '$B/root/etc/travelcat/extras/demo/settings.conf' && test -f '$B/root/www/travelcat/extras/demo/app.css'"
+  has "…and the engine is told the set of bundles changed" 1 test -f "$RUNH/extras.gen"
   ck "…the bytes and the modes the bundle carries" "$(tr '\n' ' ' < "$B/root/usr/lib/travelcat/extras/demo/run.sh")$(stat -c %a "$B/root/usr/lib/travelcat/extras/demo/run.sh")/$(stat -c %a "$B/root/etc/travelcat/extras/demo/settings.conf")" "#!/bin/sh . /usr/lib/travelcat/extras/demo/lib.sh demo_run 755/644"
   ck "no staging leftovers" "$(find "$B/root/usr/lib/travelcat/extras" "$B/root/etc/travelcat/extras" "$B/root/www/travelcat/extras" -maxdepth 1 -name '.*' 2>/dev/null | wc -l)" 0
   has "the status: installed, the action ok, nothing to warn about" 10 jq -e '.available[0].installed and .available[0].update == false and .installed[0].missing == false and .installed[0].version == "1.0.0" and .action.op == "install" and .action.status == "ok" and .problem == null and .busy == null' "$RUNH/extras-channel.json"
@@ -2279,8 +2280,104 @@ scenario_extras_channel() {   # the private signed extras channel (tc-extras): t
   stop_engine
 }
 
+retry_busy_twice() { [[ $(grep -c '^demo.retry 9$' "$A") == 2 && $(spool_count) == 1 ]]; }   # asked twice, still waiting
+scenario_extras_hooks() {   # installed extras bundles: the CGI dispatch and the engine hook (extras-hook.sh)
+  local X=$B/root/usr/lib/travelcat/extras A=$RUNH/demo.actions q
+  reset_world
+  # bundles as the channel client leaves them, and records the disk does not back
+  mkdir -p "$X/demo/cgi" "$X/broken" "$X/failing" "$X/orphan/cgi"
+  cat > "$X/demo/engine.sh" <<'EOF'
+#!/bin/sh
+# definitions only, as the hook asks. The engine's shell is not this file's to keep: it may switch
+# options and change IFS while it loads, and the engine must find its own back.
+set -e; set -f; IFS=:
+demo_engine_action() {
+	echo "$1 $(jsonfilter -i "$2" -e '@.body.value' 2>/dev/null)" >> /var/run/travelcat/demo.actions
+	[ "$1" != demo.retry ] || {
+		n=$(cat /var/run/travelcat/demo.tries 2>/dev/null || echo 0); echo $((n + 1)) > /var/run/travelcat/demo.tries
+		[ "$n" -ge 2 ] || return 75   # busy twice: the engine must keep the action and ask again
+	}
+}
+EOF
+  printf '#!/bin/sh\nthis is not shell (((\n' > "$X/broken/engine.sh"   # does not parse
+  printf '#!/bin/sh\nfalse\n' > "$X/failing/engine.sh"                  # parses, fails as it loads
+  printf 'demo.admin.set\ndemo.locked\nlocked\n' > "$X/demo/admin-ops"
+  printf '#!/bin/sh\nprintf "Status: 201 Created\\r\\nContent-Type: text/plain\\r\\n\\r\\n"\nprintf "name=%%s op=%%s path=[%%s] qs=[%%s] self=%%s\\n" "$TC_EXTRA_NAME" "$TC_EXTRA_OP" "$PATH_INFO" "$QUERY_STRING" "$0"\ncat\n' > "$X/demo/cgi/echo"
+  cp "$X/demo/cgi/echo" "$X/demo/cgi/locked"; cp "$X/demo/cgi/echo" "$X/demo/cgi/noexec"; cp "$X/demo/cgi/echo" "$X/orphan/cgi/echo"
+  cp "$X/demo/cgi/echo" "$B/echo.outside"; ln -sfn "$B/echo.outside" "$X/demo/cgi/link"
+  chmod 755 "$X/demo/cgi/echo" "$X/demo/cgi/locked" "$X/orphan/cgi/echo"; chmod 644 "$X/demo/cgi/noexec"
+  jq -n '{schema:1, installed:{demo:{version:"1.0.0"}, broken:{version:"1"}, failing:{version:"1"}, gone:{version:"1"}}, seen:null, seen_at:null, last_check:null, outcome:null, problem:null, action:null}' > "$B/root/etc/travelcat/extras-state.json"
+  boot_engine; online
+  console s1 'rm -f /var/run/travelcat/admin.token; ls /usr/lib/travelcat/extras; jq -c ".installed|keys" /etc/travelcat/extras-state.json'
+  ck "the box has the bundles and their record" "$(echo "$OUT" | tr '\n' ' ')" 'broken demo failing orphan ["broken","demo","failing","gone"] '
+
+  # ---- the CGI dispatch: what tc-api hands a bundle's own CGI ----
+  console q1 'printf "post body\n" | REQUEST_METHOD=POST QUERY_STRING="op=extras/demo/cgi/echo/a/b%20c.txt&x=1" /www/cgi-bin/tc-api'
+  ck "an installed bundle's CGI is exec'd as itself: name, script, PATH_INFO, the whole query, its own path, the body" "$(echo "$OUT" | tr -d '\r\n')" 'Status: 201 CreatedContent-Type: text/plainname=demo op=echo path=[/a/b%20c.txt] qs=[op=extras/demo/cgi/echo/a/b%20c.txt&x=1] self=/usr/lib/travelcat/extras/demo/cgi/echopost body'
+  console q2 'REQUEST_METHOD=GET QUERY_STRING=op=extras%2Fdemo%2Fcgi%2Fecho /www/cgi-bin/tc-api'
+  ck "…a browser-encoded slash is the same request; no path behind the script is an empty one" "$(echo "$OUT" | tr -d '\r\n')" 'Status: 201 CreatedContent-Type: text/plainname=demo op=echo path=[] qs=[op=extras%2Fdemo%2Fcgi%2Fecho] self=/usr/lib/travelcat/extras/demo/cgi/echo'
+  for q in extras/nope/cgi/echo extras/gone/cgi/echo extras/orphan/cgi/echo extras/extras/x/cgi/echo extras/Demo/cgi/echo extras/de-mo/cgi/echo 'extras/demo/cgi/../echo' 'extras/demo/cgi/echo/../../etc/passwd' 'extras/demo/cgi/echo//x' 'extras/demo/cgi/echo/`id`' 'extras/demo/cgi/echo/$(id)' 'extras/demo/cgi/e;cho' 'extras/demo/cgi/' 'extras/demo/cgi/noexec' 'extras/demo/cgi/link' "extras/demo/cgi/echo/$(printf 'a%.0s' {1..600})"; do
+    console qx "REQUEST_METHOD=GET QUERY_STRING=$(shq "op=$q") /www/cgi-bin/tc-api"
+    ck "404: $q" "$(echo "$OUT" | tr -d '\r\n')" 'Status: 404 Not FoundContent-Type: application/jsonCache-Control: no-store{"error":"unknown extra"}'
+  done
+  console q0 'REQUEST_METHOD=GET QUERY_STRING=op=extras/demo/cgi /www/cgi-bin/tc-api; REQUEST_METHOD=GET QUERY_STRING=op=extras/demo/echo /www/cgi-bin/tc-api'
+  ck "no script named: not a bundle request at all" "$(echo "$OUT" | grep -c '{"error":"unknown op"}')" 2
+  console q3 'REQUEST_METHOD=POST QUERY_STRING=op=extras/demo/cgi/locked /www/cgi-bin/tc-api'
+  ck "a CGI the bundle marks admin needs the side switch" "$(echo "$OUT" | tail -n 1)" '{"error":"admin","hint":"flip the side switch (60s)"}'
+  console q4 'touch /var/run/travelcat/admin.token; REQUEST_METHOD=POST QUERY_STRING=op=extras/demo/cgi/locked /www/cgi-bin/tc-api'
+  ck "…and runs under a grant" "$(echo "$OUT" | sed -n 1p | tr -d '\r')" 'Status: 201 Created'
+  console q5 'rm -f /var/run/travelcat/admin.token; printf "{\"value\":1}" | REQUEST_METHOD=POST QUERY_STRING=op=demo.ping /www/cgi-bin/tc-api'
+  ck "a bundle's op is queued for the engine like any write op" "$(echo "$OUT" | tail -n 1)" '{"ok":true,"queued":true}'
+  console q6 ': | REQUEST_METHOD=POST QUERY_STRING=op=demo.admin.set /www/cgi-bin/tc-api; echo; : | REQUEST_METHOD=POST QUERY_STRING=op=demo.ping2 /www/cgi-bin/tc-api; echo; : | REQUEST_METHOD=POST QUERY_STRING=op=nope.ping /www/cgi-bin/tc-api; echo; : | REQUEST_METHOD=POST QUERY_STRING=op=gone.ping /www/cgi-bin/tc-api'
+  ck "its admin op is gated, its other ops queue, and no record means no op" "$(echo "$OUT" | grep -E '^\{' | tr '\n' ' ')" '{"error":"admin","hint":"flip the side switch (60s)"} {"ok":true,"queued":true} {"error":"unknown op"} {"error":"unknown op"} '
+  has "the running engine hands the queued op to the bundle" 6 grep -q '^demo.ping 1$' "$A"
+
+  # ---- the engine: boot with bad bundles beside a good one, the handoff, the admin law ----
+  has "it logs what it loaded" 4 grep -q 'extras: 1 engine action(s) loaded' "$LOG"
+  has "…a bundle whose engine.sh does not parse is skipped, and said so" 4 grep -q 'extras: broken engine.sh does not parse - not loaded' "$LOG"
+  has "…one that fails as it loads is logged, and the engine is up regardless" 4 grep -q 'extras: failing engine.sh failed to load' "$LOG"
+  at_state "ONLINE, the admin lock shut" 4 '.state == "ONLINE" and .admin.unlocked == false'
+  : > "$A"
+  drop_action demo.ping '{"value":42}'
+  drop_action demo.admin.set '{"value":1}'
+  drop_action gone.ping '{}'
+  has "the engine hands a bundle's op to its action: op and spool file" 6 grep -q '^demo.ping 42$' "$A"
+  has "…its admin op is refused by the engine without a grant" 4 grep -q 'action refused: demo.admin.set without an admin grant' "$LOG"
+  has "…a record the disk does not back is an unknown op" 4 grep -q "action refused: unknown op 'gone.ping'" "$LOG"
+  has "…the spool is consumed" 6 spool_empties
+  ck "…the refused op never reached the bundle" "$(grep -c 'admin.set' "$A")" 0
+  drop_action demo.admin.set '{"value":7}'
+  console g1 'sleep 1.5; touch /var/run/travelcat/admin.token'
+  has "under a grant the same op runs" 6 grep -q '^demo.admin.set 7$' "$A"
+  has "…and is consumed" 6 spool_empties
+  console g2 'rm -f /var/run/travelcat/admin.token'
+  drop_action demo.retry '{"value":9}'
+  has "an action that answers 75 stays in the spool: the engine asks again" 6 retry_busy_twice
+  has "…until it answers, and then it is consumed" 8 spool_empties
+  ck "…three passes in all, the last one consumed it" "$(grep -c '^demo.retry 9$' "$A")" 3
+  at_state "still ONLINE after all of it, the lock shut again" 4 '.state == "ONLINE" and .admin.unlocked == false'
+
+  # ---- a bundle that arrives and leaves while the engine runs: loaded again, no restart ----
+  mkdir -p "$X/late"
+  printf '#!/bin/sh\nlate_engine_action() { echo "late $1" >> /var/run/travelcat/demo.actions; }\n' > "$X/late/engine.sh"
+  drop_action late.ping '{}'
+  has "not installed yet: an unknown op" 4 grep -q "action refused: unknown op 'late.ping'" "$LOG"
+  console l1 'f=/etc/travelcat/extras-state.json; jq --arg v 1 ".installed.late = {version:\$v}" $f > $f.tmp && mv -f $f.tmp $f; echo 5 > /var/run/travelcat/extras.gen'
+  drop_action late.ping '{}'
+  has "installed: the engine loads it and its op runs" 6 grep -q '^late late.ping$' "$A"
+  console l2 'f=/etc/travelcat/extras-state.json; jq "del(.installed.late)" $f > $f.tmp && mv -f $f.tmp $f; echo 6 > /var/run/travelcat/extras.gen'
+  sleep 2
+  drop_action late.ping '{}'
+  has "removed: its action is gone with it, though the function is still in memory" 6 bash -c "test \"\$(grep -c '^late late.ping\$' '$A')\" = 1 && [[ \$(grep -c \"action refused: unknown op 'late.ping'\" '$LOG') == 2 ]]"
+  console l3 ': | REQUEST_METHOD=POST QUERY_STRING=op=late.ping /www/cgi-bin/tc-api'
+  ck "…and tc-api no longer queues for it" "$(echo "$OUT" | tail -n 1)" '{"error":"unknown op"}'
+  stop_engine; boot_engine
+  has "a restart loads what is installed at that moment: one bundle with an action" 40 count_reaches 'extras: 1 engine action(s) loaded' 3
+  ck "…and the bundle that left while the engine ran is no longer loaded" "$(grep -c 'extras: 2 engine action(s) loaded' "$LOG")" 1
+  ck "…and only what is installed: the one that left while the engine ran is not asked for" "$(grep -c "action refused: unknown op 'late.ping'" "$LOG")" 2
+}
 # ---- main -------------------------------------------------------------------------------------------------
-SCENARIOS=(walk adopt dns portal_dance degraded actions led update init api generic restart drain connect trust vpn vpn_timeout wifi_password admin storage storage_resume storage_safety storage_yank extras extras_channel library storage_race storage_lock)
+SCENARIOS=(walk adopt dns portal_dance degraded actions led update init api generic restart drain connect trust vpn vpn_timeout wifi_password admin storage storage_resume storage_safety storage_yank extras extras_channel extras_hooks library storage_race storage_lock)
 if [[ ${1:-} == list ]]; then printf '%s\n' "${SCENARIOS[@]}"; exit 0; fi
 if [[ ${1:-} == bench ]]; then   # bench '<command>' — one command on a fresh device (engine off), for writing scenarios
   [[ $# -eq 2 ]] || { echo "usage: $0 bench '<command>'" >&2; exit 2; }
