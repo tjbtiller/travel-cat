@@ -39,8 +39,7 @@ untracked `identities/unit-{A,B}.{conf,json}` files at build time and are not re
 built unit-A/unit-B images bake those configured identities, while the PWA's fallback and the web
 manifest labels stay generic (unit-B is the generic `Unit B express` / Travel Cat identity). Sim
 proofs on this build: firstboot **387 pass, 0 fail** (five keep-list checks and six root-posture checks green in every boot; generic boots the public identity, + its identity-tar and no-identity cases),
-tcstate **776 checks / 29 scenarios**, web **247/247**; OTA **165 pass, 0 fail** (`keep_identity` included); e2e selftest **50/0** was last run on build `202612190453` and not re-run for this one
-(the selftest still stages the prior baseline; restage pending for this baseline). Re-run with
+tcstate **776 checks / 29 scenarios**, web **247/247**; OTA **165 pass, 0 fail** (`keep_identity` included); e2e selftest **50/0** on build `202612190956` (restaged: baseline `202612190956` / candidate `202612190957`, `BASE_COMMIT` `772a85d`, baseline A sha `62cf06cd02c33581…`, candidate A sha `f450510a92a75ef0…`, size 11,206,931). Re-run with
 `tools/simulate-firstboot.sh all` (≈95 s), `tools/simulate-tcstate.sh`
 (≈13 min), `tools/simulate-ota.sh` (≈4 min) and `node tools/simulate-web.mjs` (≈60 s). Bench card:
 `FLASH-CHEAT.md`.
@@ -550,6 +549,6 @@ tools/build-image.sh all         # ImageBuilder (downloaded + sha256-checked on 
 tools/simulate-firstboot.sh all  # the proof in §5: 387 pass
 tools/simulate-tcstate.sh        # the engine + extroot/Tailscale/Library/extras channel + extras hooks, on the image's own userland: 776 checks / 29 scenarios
 tools/simulate-ota.sh            # updater on the image's own userland against a mock channel: 165 pass
-tools/e2e/selftest-abort.sh      # OTA bench harness self-test (no hardware): 50 pass (prior baseline 202612182232 / candidate 202612182233; restage pending for 202612190956)
+tools/e2e/selftest-abort.sh      # OTA bench harness self-test (no hardware): 50 pass (baseline 202612190956 / candidate 202612190957)
 node tools/simulate-web.mjs      # PWA onboarding/protection/VPN/admin/AP password/storage/Tailscale/Library/music/ux fixes (headless Chrome + CDP): 247 checks
 ```
