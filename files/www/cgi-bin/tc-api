@@ -106,6 +106,39 @@ if [ "$op" = "library.index" ]; then
   exit 0
 fi
 
+if [ "$op" = "library.playlist.list" ]; then
+  root=$(media_root 2>/dev/null || echo /srv/media)
+  pl="$root/.travelcat/playlists.json"
+  body='{}'
+  if media_mounted_at_root 2>/dev/null && [ -s "$pl" ]; then
+    body=$(jq -c 'if type == "object" then with_entries(select(.value | type == "array")) else {} end' "$pl" 2>/dev/null || true)
+    [ -n "$body" ] || body='{}'
+  fi
+  emit "$body"
+  exit 0
+fi
+
+if [ "$op" = "library.playlist.load" ]; then
+  qs=${QUERY_STRING:-}
+  raw=$(printf '%s' "$qs" | sed -n 's/.*[?&]name=\([^&]*\).*/\1/p')
+  [ -n "$raw" ] || raw=$(printf '%s' "$qs" | sed -n 's/^name=\([^&]*\).*/\1/p')
+  raw=$(printf '%s' "$raw" | sed 's/+/ /g; s/%\([0-9A-Fa-f][0-9A-Fa-f]\)/\\x\1/g')
+  name=$(printf '%b' "$raw")
+  if [ -n "$name" ] && ! media_name_ok "$name"; then
+    emit '{"error":"library","hint":"That playlist name isn’t valid."}'
+    exit 0
+  fi
+  root=$(media_root 2>/dev/null || echo /srv/media)
+  pl="$root/.travelcat/playlists.json"
+  body=''
+  if [ -n "$name" ] && media_mounted_at_root 2>/dev/null && [ -s "$pl" ]; then
+    body=$(jq -c --arg name "$name" 'if type == "object" and (.[$name] | type) == "array" then .[$name] else empty end' "$pl" 2>/dev/null || true)
+  fi
+  [ -n "$body" ] || { emit '{"error":"missing","hint":"That playlist isn’t on the Library."}'; exit 0; }
+  emit "$body"
+  exit 0
+fi
+
 # ---- everything below is a write op: enqueue for tc-state ----
 umask 077   # a join carries a PSK: the spool file stays unreadable until tc-state consumes it
 mkdir -p "$SPOOL"

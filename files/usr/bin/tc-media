@@ -13,6 +13,8 @@
 #   commit-upload <dir> <name> <tmp> <size>
 #   mkdir <dir> | rename <path> <name> | move <path> <dir> | delete <path>
 #   playlist-save <name> <tracks-json> | playlist-delete <name>
+#   playlist-list                       print the playlists object as JSON
+#   playlist-load <name>                print the named playlist's tracks array as JSON
 #
 # Destructive paths revalidate the live disk (USB + removable, unmounted, >=1 GiB,
 # confirm=erase, size match).  Temp uploads always live on the stick (.travelcat/tmp),
@@ -802,6 +804,30 @@ cmd_playlist_delete() {
 	exit 0
 }
 
+cmd_playlist_list() {
+	local root pl
+	root=$(media_root)
+	open_root || { printf '{}\n'; exit 1; }
+	pl="$root/.travelcat/playlists.json"
+	if [ -s "$pl" ]; then
+		jq -c 'if type == "object" then with_entries(select(.value | type == "array")) else {} end' "$pl" 2>/dev/null || printf '{}\n'
+	else
+		printf '{}\n'
+	fi
+	exit 0
+}
+
+cmd_playlist_load() {
+	local name=${1:-} root pl
+	root=$(media_root)
+	media_name_ok "$name" || { log "playlist refused: bad name"; exit 1; }
+	open_root || { log "playlist refused: not mounted"; exit 1; }
+	pl="$root/.travelcat/playlists.json"
+	[ -s "$pl" ] || { log "playlist refused: missing"; exit 1; }
+	jq -ce --arg name "$name" 'if type == "object" and (.[$name] | type) == "array" then .[$name] else error("missing") end' "$pl" 2>/dev/null || { log "playlist refused: missing"; exit 1; }
+	exit 0
+}
+
 cmd_detect() {
 	storage_probe
 	media_probe
@@ -831,7 +857,9 @@ move) cmd_move "$@" ;;
 delete) cmd_delete "$@" ;;
 playlist-save) cmd_playlist_save "$@" ;;
 playlist-delete) cmd_playlist_delete "$@" ;;
+playlist-list) cmd_playlist_list ;;
+playlist-load) cmd_playlist_load "${1:-}" ;;
 *)
-	echo "usage: tc-media detect|sync|stop|eject|rescan|format <sdX> --confirm erase [--size B] [--password-stdin]|set-password --stdin|upload <dir> <name> <src>|commit-upload <dir> <name> <tmp> <size>|mkdir <dir>|rename <path> <name>|move <path> <dir>|delete <path>|playlist-save <name> <tracks-json>|playlist-delete <name>" >&2
+	echo "usage: tc-media detect|sync|stop|eject|rescan|format <sdX> --confirm erase [--size B] [--password-stdin]|set-password --stdin|upload <dir> <name> <src>|commit-upload <dir> <name> <tmp> <size>|mkdir <dir>|rename <path> <name>|move <path> <dir>|delete <path>|playlist-save <name> <tracks-json>|playlist-delete <name>|playlist-list|playlist-load <name>" >&2
 	exit 2 ;;
 esac

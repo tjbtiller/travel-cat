@@ -123,7 +123,8 @@ const dev = {
   extrasAuthUrl: 'https://login.tailscale.com/a/sim-login',
   libraryEnablePosts: 0, libraryDisablePosts: 0, libraryPasswordPosts: 0, libraryDlnaPosts: 0,
   libraryUploadPosts: 0, libraryMkdirPosts: 0, libraryRenamePosts: 0, libraryMovePosts: 0,
-  libraryDeletePosts: 0, libraryPlaylistPosts: 0,
+  libraryDeletePosts: 0, libraryPlaylistPosts: 0, libraryPlaylistListGets: 0, libraryPlaylistLoadGets: 0,
+  lastPlaylistLoadName: '',
   libraryDelayMs: 500, libraryEnableError: '', libraryUploadError: '',
   libNewPassword: 'tc-sim-4f2a-9b1c', libToken: '', libIndex: emptyIndex(),
   lastLibraryEnable: null, lastLibraryPassword: '',
@@ -153,7 +154,8 @@ function resetDev(over = {}) {
     extrasAuthUrl: 'https://login.tailscale.com/a/sim-login',
     libraryEnablePosts: 0, libraryDisablePosts: 0, libraryPasswordPosts: 0, libraryDlnaPosts: 0,
     libraryUploadPosts: 0, libraryMkdirPosts: 0, libraryRenamePosts: 0, libraryMovePosts: 0,
-    libraryDeletePosts: 0, libraryPlaylistPosts: 0,
+    libraryDeletePosts: 0, libraryPlaylistPosts: 0, libraryPlaylistListGets: 0, libraryPlaylistLoadGets: 0,
+    lastPlaylistLoadName: '',
     libraryDelayMs: 500, libraryEnableError: '', libraryUploadError: '',
     libNewPassword: 'tc-sim-4f2a-9b1c', libToken: '', libIndex: emptyIndex(),
     lastLibraryEnable: null, lastLibraryPassword: '',
@@ -218,6 +220,21 @@ const server = http.createServer((req, res) => {
     if (req.method === 'GET' && op === 'library.index') {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       res.end(JSON.stringify(dev.libIndex || emptyIndex()));
+      return;
+    }
+    if (req.method === 'GET' && op === 'library.playlist.list') {
+      dev.libraryPlaylistListGets++;
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify((dev.libIndex && dev.libIndex.playlists) || {}));
+      return;
+    }
+    if (req.method === 'GET' && op === 'library.playlist.load') {
+      dev.libraryPlaylistLoadGets++;
+      const name = String(u.searchParams.get('name') || '');
+      dev.lastPlaylistLoadName = name;
+      const map = (dev.libIndex && dev.libIndex.playlists) || {};
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify(Array.isArray(map[name]) ? map[name] : { error: 'missing' }));
       return;
     }
     if (req.method === 'POST' && op === 'library.upload') {
@@ -1715,6 +1732,11 @@ try {
   await chrome.ev(`document.querySelector('#lib-tab-music').click()`);
   ck('Music tab: folder albums with folder cover art + all songs + playlists', await chrome.waitFor(`document.querySelectorAll('#lib-panel-music .album-card').length === 2 && document.querySelectorAll('#lib-panel-music .track-row').length >= 4 && document.querySelector('#lib-panel-music').innerText.includes('Road Trip')`, 4000), await chrome.ev(`document.querySelector('#lib-panel-music').innerText.slice(0,300)`));
   ck('album cover art comes from Cover.jpg in the album folder', await chrome.ev(`(() => { const im = document.querySelector('#lib-panel-music .album-art img'); return !!im && im.getAttribute('src').includes('Music/Album%20One/Cover.jpg'); })()`));
+  ck('each album card has Play all in folder and Queue folder actions', await chrome.ev(`(() => { const cards = [...document.querySelectorAll('#lib-panel-music .album-card')]; return cards.length === 2 && cards.every((c) => { const p = c.querySelector('.album-play-all'); const q = c.querySelector('.album-queue'); return p && p.textContent === 'Play all in folder' && q && q.textContent === 'Queue folder'; }); })()`), await chrome.ev(`document.querySelector('#lib-panel-music .album-shelf').innerText`));
+  await chrome.ev(`document.querySelector('#lib-panel-music .album-queue[aria-label="Queue folder Album One"]').click()`);
+  ck('Queue folder appends the album paused and persists queue+idx', await chrome.waitFor(`!document.querySelector('#mini-player').hidden && document.querySelector('#mp-title').textContent === '01 First' && document.querySelector('#mp-play').getAttribute('aria-label') === 'Play' && (() => { const p = JSON.parse(localStorage.getItem('tc-player') || 'null'); return p && p.queue.length === 2 && p.idx === 0; })()`, 2500) && await chrome.ev(`U.player.playing === false && U.player.queue.length === 2 && U.player.queue[0].p === 'Music/Album One/01 First.mp3'`), await chrome.ev(`localStorage.getItem('tc-player')`));
+  await chrome.ev(`document.querySelector('#lib-panel-music .album-play-all[aria-label="Play all in folder Album Two"]').click()`);
+  ck('Play all in folder replaces the queue with that folder and starts it', await chrome.waitFor(`document.querySelector('#mp-title').textContent === '01 Third' && document.querySelector('#mp-sub').textContent === 'Music/Album Two' && document.querySelector('#lib-audio').getAttribute('src').includes('Music/Album%20Two/01%20Third.flac') && (() => { const p = JSON.parse(localStorage.getItem('tc-player') || 'null'); return p && p.queue.length === 1 && p.idx === 0; })()`, 2500) && await chrome.ev(`U.player.playing === true && U.player.queue.length === 1`), await chrome.ev(`document.querySelector('#mini-player').innerText + ' / ' + localStorage.getItem('tc-player')`));
   await chrome.ev(`document.querySelector('#lib-panel-music .track-main').click()`);
   ck('song tap plays queue: mini-player appears with title/sub and audio src', await chrome.waitFor(`!document.querySelector('#mini-player').hidden && document.querySelector('#mp-title').textContent === '01 First' && document.querySelector('#mp-sub').textContent === 'Music/Album One' && document.querySelector('#lib-audio').getAttribute('src').includes('Music/Album%20One/01%20First.mp3')`, 2500), await chrome.ev(`document.querySelector('#mini-player').innerText + ' / ' + document.querySelector('#lib-audio').getAttribute('src')`));
   const msTitle = await chrome.ev(`(('mediaSession' in navigator) && navigator.mediaSession.metadata) ? navigator.mediaSession.metadata.title : ''`);
@@ -1725,6 +1747,15 @@ try {
   const plSaved = await chrome.waitFor(`document.querySelector('#sheet-backdrop').hidden`, 4000);
   ck('saving a playlist posts tracks JSON and refreshes the index', plSaved && dev.libraryPlaylistPosts === 1 && Array.isArray(dev.libIndex.playlists.Favorites) && dev.libIndex.playlists.Favorites.length === 3, JSON.stringify({ posts: dev.libraryPlaylistPosts, pl: dev.libIndex.playlists.Favorites }));
   await chrome.waitFor(`document.querySelector('#lib-panel-music').innerText.includes('Favorites')`, 3000);
+  await chrome.ev(`document.querySelector('#mp-open').click()`);
+  const plPickerReady = await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-title').textContent === 'Now playing' && !!document.querySelector('#lib-now-playlist') && !!document.querySelector('#lib-now-playlist-load') && [...document.querySelectorAll('#lib-now-playlist option')].map((o) => o.value).includes('Road Trip') && [...document.querySelectorAll('#lib-now-playlist option')].map((o) => o.value).includes('Favorites')`, 3000);
+  for (let i = 0; i < 20 && dev.libraryPlaylistListGets < 1; i++) await sleep(50);
+  ck('Now playing sheet lists playlists from library.playlist.list', plPickerReady && dev.libraryPlaylistListGets >= 1, JSON.stringify({ gets: dev.libraryPlaylistListGets, options: await chrome.ev(`[...document.querySelectorAll('#lib-now-playlist option')].map((o) => o.value).join(',')`) }));
+  await chrome.ev(`(() => { const s = document.querySelector('#lib-now-playlist'); s.value = 'Road Trip'; s.dispatchEvent(new Event('change', { bubbles: true })); document.querySelector('#lib-now-playlist-load').click(); })()`);
+  ck('picking a playlist loads its tracks via library.playlist.load and plays them', await chrome.waitFor(`document.querySelector('#sheet-backdrop').hidden && document.querySelector('#mp-title').textContent === '01 First' && (() => { const p = JSON.parse(localStorage.getItem('tc-player') || 'null'); return p && p.queue.length === 2 && p.idx === 0; })()`, 3000) && dev.libraryPlaylistLoadGets === 1 && dev.lastPlaylistLoadName === 'Road Trip' && await chrome.ev(`U.player.queue.length === 2 && U.player.queue[1].p === 'Music/Album Two/01 Third.flac'`), JSON.stringify({ gets: dev.libraryPlaylistLoadGets, name: dev.lastPlaylistLoadName, q: await chrome.ev(`U.player.queue.map((e) => e.p).join('|')`) }));
+  await chrome.goto('/travelcat/#library/music');
+  await chrome.waitFor(`!document.querySelector('#screen-library').hidden && document.querySelectorAll('#lib-panel-music .album-card').length === 2`, 4000);
+  ck('mini-player queue+idx survives page reload and restores paused', await chrome.waitFor(`!document.querySelector('#mini-player').hidden && document.querySelector('#mp-title').textContent === '01 First' && document.querySelector('#mp-play').getAttribute('aria-label') === 'Play' && document.querySelector('#lib-audio').getAttribute('src').includes('Music/Album%20One/01%20First.mp3')`, 3000) && await chrome.ev(`U.player.playing === false && U.player.queue.length === 2 && U.player.idx === 0`), await chrome.ev(`document.querySelector('#mini-player').innerText + ' / ' + document.querySelector('#mp-play').getAttribute('aria-label')`));
   ck('music search filters the index', await chrome.ev(`(() => { const i = document.querySelector('#lib-music-search'); i.value = 'Third'; i.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`) && await chrome.waitFor(`document.querySelectorAll('#lib-panel-music .track-main:not(.playlist-play)').length === 1 && document.querySelector('#lib-panel-music').innerText.includes('Third')`, 2500), await chrome.ev(`document.querySelector('#lib-panel-music').innerText.slice(0,200)`));
   await shot('library-music.png');
 
