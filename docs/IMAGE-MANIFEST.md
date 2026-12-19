@@ -5,31 +5,38 @@ Built 2026-12-14, no hardware. Everything listed here is gitignored and regenera
 after the engine landed on main; **rebuilt 2026-12-18 for the open-Wi-Fi default** (APs
 `encryption=none`, no key, `ieee80211w=0`; no PSK generated or shipped; QR
 `WIFI:T:nopass;S:<ssid>;;` — DESIGN §1), then through the same-day UX, iOS-overlay, onboarding/uplink
-reliability, net-protect/net-contract, OTA and Wi-Fi-password/admin-gate passes. **Final 2026-12-18
-gift candidate build (`feat/open-wifi` @ `3bd0c40`: `ef3d828` merge of `fix/offline-scan` @ `f333e35`
-on top of `e955e81` Mullvad merge/lock fix, plus `3bd0c40` merge of `feat/library-mvp` @ `3a0edd5c`
-on the `d8e2adb` extroot+OTA-health candidate; `VERSION 1.0.0`, build_id `202612182232`, image stamp
-commit `3bd0c40`; the OTA-schema test fix and this manifest refresh are committed after the build
-stamp, so images do not embed those commits) merges everything:** net-protect hardening + Hagezi DNS
+reliability, net-protect/net-contract, OTA and Wi-Fi-password/admin-gate passes. **Gift-final build
+2026-12-19 (`feat/open-wifi` @ `748f0b7`: `0baab02` merge of `feat/ux-pass` @ `f50d819`; cherry-picked
+tc-extras client `578071d` + store-URL/https/uci fix `6562c59` + mode fix `748f0b7`; on top of the
+`3bd0c40` library/offline-scan/lock/Mullvad candidate and scrubbed identities `9962a6a`; `VERSION
+1.0.0`, build_id `202612190038`, image stamp commit `748f0b7`; this manifest refresh is committed
+after the build stamp, so images do not embed it) merges everything:** net-protect hardening + Hagezi DNS
 blocklist/saved-network trust + Mullvad/WireGuard VPN, net-contract status/timeout/import request-id
 fields, Protection/VPN/trust PWA screens, AP Wi-Fi password set/clear with the physical admin gate,
 the autonomous signed OTA updater with channel URL `tjbtiller/travel-cat` (`tc-ota health` on real
 netifd wireless shape), USB extroot + Tailscale (`block-mount`, `e2fsprogs`, `kmod-usb-storage`,
 `kmod-usb-storage-uas`, `kmod-fs-ext4`, `kmod-tun`, `sfdisk`, `/etc/config/fstab` option (a),
 `tc-storage`/`storage.sh` with atomic cmdline-checked locks + requeue, `storage.*`/`extras.*` ops,
-PWA Extra storage/Tailscale screens), and the Library MVP: baked SMB/WebDAV/DLNA services
-(`ksmbd-server` + `kmod-fs-ksmbd`, `wsdd2`, `lighttpd` + `lighttpd-mod-webdav_min`, `minidlna` +
-`libffmpeg-mini`), `tc-media`/`media.sh`, `library.*` state+ops, `/srv/media` + `travelcat-media`
-fstab, PWA Library tab, plus the offline on-demand Wi-Fi scan model (no periodic picker scans) and
-the mt7615e 5 GHz VHT20 cap.
+PWA Extra storage/Tailscale screens), the Library MVP (baked SMB/WebDAV/DLNA services
+`ksmbd-server` + `kmod-fs-ksmbd`, `wsdd2`, `lighttpd` + `lighttpd-mod-webdav_min`, `minidlna` +
+`libffmpeg-mini`; `tc-media`/`media.sh`, `library.*` state+ops, `/srv/media` + `travelcat-media`
+fstab, PWA Library tab), the offline on-demand Wi-Fi scan model (no periodic picker scans), the
+mt7615e 5 GHz VHT20 cap, the **stale-shell/UX fix** (build-stamped asset URLs/SW cache, synchronous
+`pushState` navigation, per-saved-network trust chips, right=on LED switch with single-tap guard),
+the **extras channel client** (`tc-extras`, `extras.*` ops, init/hotplug/cron, baked
+`travelcat.extras.url` `https://store.tyler-browning.com/travelcat/extras`, https pinned,
+manifest no-cache, version-named immutable payloads; live-channel unit check in BUILD-PLAN), and
+the identity scrub (unit-A owner gift identity; unit-B generic `Unit B express` / Travel Cat /
+`unit-b`; no `root_password` field in either identity).
 
 **Sanitized source:** public docs and code carry neutral strings (the PWA fallback name is
 "Travel Cat", identity examples use placeholders). The gift units' real names come only from the
 untracked `identities/unit-{A,B}.{conf,json}` files at build time and are not reproduced here; the
 built unit-A/unit-B images bake those configured identities, while the PWA's fallback and the web
-manifest labels stay generic. Sim proofs on this build: firstboot **253 pass**, tcstate **605 checks /
-25 scenarios**, OTA **150 pass**, web **227/227**; e2e selftest **50/0** against baseline
-202612182232 / candidate 202612182233 (restaged 2026-12-18). Re-run with `tools/simulate-firstboot.sh all`
+manifest labels stay generic (unit-B is the generic `Unit B express` / Travel Cat identity). Sim
+proofs on this build: firstboot **261 pass**, tcstate **668 checks / 26 scenarios**, OTA **151 pass**,
+web **238/238**; e2e selftest **50/0** against prior baseline 202612182232 / candidate 202612182233
+(restage pending for this baseline). Re-run with `tools/simulate-firstboot.sh all`
 (≈40 s), `tools/simulate-tcstate.sh` (≈5 min), `tools/simulate-ota.sh` (≈4 min) and
 `node tools/simulate-web.mjs` (≈60 s). Bench card: `FLASH-CHEAT.md`.
 
@@ -37,18 +44,19 @@ manifest labels stay generic. Sim proofs on this build: firstboot **253 pass**, 
 
 | File | Bytes | sha256 | What it is |
 |---|---|---|---|
-| `travelcat-25.12.6-unit-A-sysupgrade.bin` | 11206931 | `afa693941be4e888c63d6f1ada592929a34153d6e08b84d46260ea306c1d483e` | **Unit A** — configured per-unit identity in ROM (untracked `identities/unit-A`), open AP, OTA key + version stamp, extroot/Tailscale + Library MVP + offline-scan/VHT20 + OTA AP-health fix, re-arms after any reset |
-| `travelcat-25.12.6-unit-B-sysupgrade.bin` | 11206931 | `75dd844898596e7214bfb244427bb24741a0ab478149b86e5d3ef081519b9f21` | **Unit B** — configured per-unit identity in ROM (`identities/unit-B`), same |
-| `travelcat-25.12.6-unit-generic-sysupgrade.bin` | 11206931 | `cd34aa929f51d771a77472cd181d20690bc6f28c07d217923d7507d43705e863` | No identity (stock behaviour). Fallback only (still carries OTA key + version stamp + stock net config) |
+| `travelcat-25.12.6-unit-A-sysupgrade.bin` | 11206931 | `b46123aa480c34f7c2f82592592e2a6e2a431d750a7028be4916832f31550057` | **Unit A** — owner gift identity in ROM (untracked `identities/unit-A`), open AP, OTA key + version stamp, extroot/Tailscale + Library + offline-scan/VHT20 + ux fix + extras client + OTA AP-health fix, re-arms after any reset |
+| `travelcat-25.12.6-unit-B-sysupgrade.bin` | 11206931 | `d63752688498357fc77ba6bfd92b882614cf0e75be02cc05ff10c85fd50d5892` | **Unit B** — generic public identity in ROM (`identities/unit-B`: `Unit B express` / Travel Cat / `unit-b`, no root_password), same |
+| `travelcat-25.12.6-unit-generic-sysupgrade.bin` | 11206931 | `c14d3b629f5542736f33ee57ade6dd2a36acafc68cf3d98990b87826d8248222` | No identity (stock behaviour). Fallback only (still carries OTA key + version stamp + stock net config) |
 | `travelcat-identity-A.tar.gz` | 281 | `334338b43adb54673299dd83312908cb16a9b60d37c778532311f3bd246e7aa4` | Identity for `sysupgrade -f` onto the generic image (no PSK, no root_password) |
-| `travelcat-identity-B.tar.gz` | 278 | `3d1079003cc1da1fb558d9d7dfa65db64488aa7bd1cdcba2d52d67d3bb34208c` | same |
+| `travelcat-identity-B.tar.gz` | 288 | `ab8fcb10df6cb64d55841f46d6747fc9132217cb56b5f8dbcedbf98ce3236839` | same (generic Unit-B identity) |
 | `travelcat-25.12.6-unit-{A,B,generic}-sysupgrade.manifest` | 6798 | `ce5c7dc272ce7ff3c9a1732ce4b891b61c84278267cf8ffaa81cba32a03bd8da` | Full package list, 221 packages, identical for all three |
-| `SHA256SUMS` | 851 | | machine-checkable copy of the above |
+| `SHA256SUMS` | 851 | `4e65a500b8df6e4f5779a9dd2971c0330464735676c168e3c6b1d3aa66beab67` | machine-checkable copy of the above |
 
-Baked OTA stamp and key (unit A; B identical, generic carries the same key + stamp but no identity):
-`/etc/travelcat/version.json` = `{"product":"travel-cat","version":"1.0.0","build_id":202612182232,
-"commit":"3bd0c40","openwrt":"25.12.6","target":"ramips/mt76x8","profile":"cudy_tr1200-v1",
-"date":"2026-12-18T22:32:40Z"}` (221 B); `/etc/travelcat/ota.pubkey` byte-identical to
+Baked OTA stamp and key (unit A; B/generic carry the same build_id/commit but no shared identity):
+`/etc/travelcat/version.json` = `{"product":"travel-cat","version":"1.0.0","build_id":202612190038,
+"commit":"748f0b7","openwrt":"25.12.6","target":"ramips/mt76x8","profile":"cudy_tr1200-v1",
+"date":"2026-12-19T00:38:14Z"}` (221 B; B stamp date `00:38:46Z`, generic `00:39:17Z`);
+`/etc/travelcat/ota.pubkey` byte-identical to
 `keys/ota.pubkey` (sha256 `777c144c35e119f95d23ad6e06c80dde848d94fb67fc80bc198291a568332eaa`,
 fingerprint `80c43204c820806d`); `/etc/config/travelcat` `ota_url` =
 `https://github.com/tjbtiller/travel-cat/releases/download` (matches `tc-ota` `DEFAULT_URL`).
@@ -68,9 +76,10 @@ There is **no factory image** for this device: the ImageBuilder emits only `squa
 (`make info`: profile `cudy_tr1200-v1`, SupportedDevices `cudy,tr1200-v1 R46`). Stock firmware accepts only
 Cudy-signed files, hence Cudy's own intermediate image for hop 1.
 
-Image layout (all three): kernel 2,124,003 bytes, squashfs 9,043,596 bytes at byte 2,124,003, padding to
-0xab0000, then the JSON metadata (`"version":"25.12.6"`, `"revision":"r33311-981c978eff"`,
-`"board":"cudy_tr1200-v1"`). 10.69 MiB (11,206,931 B) of a 15.5 MiB firmware partition — about 4.8 MiB left for settings and packages.
+Image layout (all three): kernel 2,124,003 bytes, squashfs at byte 2,124,003 — **9,049,756** (A),
+**9,049,764** (B), **9,049,616** (generic) bytes — padding to 0xab0000, then the JSON metadata
+(`"version":"25.12.6"`, `"revision":"r33311-981c978eff"`, `"board":"cudy_tr1200-v1"`). 10.69 MiB
+(11,206,931 B) of a 15.5 MiB firmware partition — about 4.8 MiB left for settings and packages.
 
 ## 2. Recipe
 
@@ -112,14 +121,17 @@ generic image has none):
   lrwxrwxrwx  root/root      28  /etc/rc.d/S10travelcat-identity -> ../init.d/travelcat-identity
   -rwxr-xr-x  root/root     895  /etc/init.d/tc-ota
   lrwxrwxrwx  root/root      17  /etc/rc.d/S11tc-ota -> ../init.d/tc-ota
+  -rwxr-xr-x  root/root     681  /etc/init.d/tc-extras
+  lrwxrwxrwx  root/root      19  /etc/rc.d/S12tc-extras -> ../init.d/tc-extras
   lrwxrwxrwx  root/root      25  /etc/rc.d/S20https-dns-proxy -> ../init.d/https-dns-proxy
   lrwxrwxrwx  root/root      20  /etc/rc.d/S25travelmate -> ../init.d/travelmate
   lrwxrwxrwx  root/root      16  /etc/rc.d/S50uhttpd -> ../init.d/uhttpd
   -rw-r--r--  root/root      98  /etc/crontabs/root
   -rwxr-xr-x  root/root     592  /etc/hotplug.d/ntp/30-travelcat-ota
+  -rwxr-xr-x  root/root     702  /etc/hotplug.d/ntp/35-travelcat-extras
   -rwxr-xr-x  root/root     615  /etc/rc.button/mode
   -rwxr-xr-x  root/root     420  /etc/init.d/tc-media
-  -rw-r--r--  root/root    1439  /etc/config/travelcat
+  -rw-r--r--  root/root    2044  /etc/config/travelcat
   -rw-r--r--  root/root     954  /etc/config/fstab
   -rwxr-xr-x  root/root    1282  /etc/uci-defaults/60-travelcat-identity
   -rwxr-xr-x  root/root    5794  /etc/uci-defaults/61-travelcat-net
@@ -127,13 +139,14 @@ generic image has none):
   -rwxr-xr-x  root/root    1885  /etc/uci-defaults/70-travelcat-migrate
   -rwxr-xr-x  root/root    5547  /usr/bin/tc-blocklist
   -rwxr-xr-x  root/root   23431  /usr/bin/tc-ota
-  -rwxr-xr-x  root/root   63047  /usr/bin/tc-state
+  -rwxr-xr-x  root/root   64599  /usr/bin/tc-state
   -rwxr-xr-x  root/root   16789  /usr/bin/tc-storage
   -rwxr-xr-x  root/root   29333  /usr/bin/tc-media
+  -rwxr-xr-x  root/root   19744  /usr/bin/tc-extras
   -rwxr-xr-x  root/root   28182  /usr/lib/travelcat/vpn.sh
   -rwxr-xr-x  root/root   18621  /usr/lib/travelcat/storage.sh
   -rwxr-xr-x  root/root   15273  /usr/lib/travelcat/media.sh
-  -rw-r--r--  root/root     721  /lib/upgrade/keep.d/travelcat
+  -rw-r--r--  root/root    1046  /lib/upgrade/keep.d/travelcat
   -rw-r--r--  root/root   81533  /etc/travelcat/blocklist-fallback.domains.gz
   -rw-r--r--  root/root     110  /etc/travelcat/ota.pubkey
   -rw-r--r--  root/root     221  /etc/travelcat/version.json
@@ -142,13 +155,13 @@ generic image has none):
   -rw-r--r--  root/root     182  /www/index.html
   -rwxr-xr-x  root/root     732  /etc/init.d/tc-state
   lrwxrwxrwx root/root       18  /etc/rc.d/S97tc-state -> ../init.d/tc-state
-  -rwxr-xr-x  root/root   18758  /www/cgi-bin/tc-api
+  -rwxr-xr-x  root/root   20288  /www/cgi-bin/tc-api
   lrwxrwxrwx root/root      12  /www/luci -> cgi-bin/luci
-  -rw-r--r--  root/root   29610  /www/travelcat/index.html
+  -rw-r--r--  root/root   29640  /www/travelcat/index.html
   -rw-r--r--  root/root    1596  /www/travelcat/manifest.webmanifest
-  -rw-r--r--  root/root    2106  /www/travelcat/sw.js
-  -rw-r--r--  root/root   41000  /www/travelcat/css/app.css
-  -rw-r--r--  root/root  224467  /www/travelcat/js/app.js
+  -rw-r--r--  root/root    2167  /www/travelcat/sw.js
+  -rw-r--r--  root/root   41022  /www/travelcat/css/app.css
+  -rw-r--r--  root/root  225713  /www/travelcat/js/app.js
   -rw-r--r--  root/root   25566  /www/travelcat/icons/qr-shared.svg
   -rw-r--r--  root/root   16650  /www/travelcat/icons/icon-512.png
   -rw-r--r--  root/root    6097  /www/travelcat/icons/icon-192.png
@@ -164,7 +177,11 @@ generic image has none):
 Baked package init scripts for the Library live in `/etc/init.d/{ksmbd,lighttpd,minidlna,wsdd2}`
 (package-created; their `/etc/rc.d` boot links are removed on first boot by
 `62-travelcat-library`, and `tc-media` owns starting/stopping them only when `/srv/media` is
-mounted). `/srv/media` is created empty by `stage_overlay`.
+mounted). `/srv/media` is created empty by `stage_overlay`. `/etc/init.d/tc-extras` is enabled at
+S12 for the extras channel's status/cron; `/usr/bin/tc-extras` fetches only https (pinned curl
+protocol/redirect) and verifies the signed manifest before any action. Unit B's identity files are
+81 B (`unit.conf`) / 155 B (`unit.json`, generic `Unit B express` / Travel Cat / `unit-b`); neither
+carries `root_password`.
 
 ## 4. How identity lands (per-unit = no injection step at flash)
 
@@ -185,7 +202,7 @@ accent (both 0600); root is blank at first boot and set on the bench.
 Generic image: no `/etc/travelcat/unit.conf`, so the board.d hook leaves `board.json` alone and the unit
 boots as stock 25.12 (APs disabled, `192.168.1.1`). Armed at flash with its identity tar: `sysupgrade -n -f`.
 
-## 5. Proven headless — `tools/simulate-firstboot.sh all`: **253 pass, 0 fail**
+## 5. Proven headless — `tools/simulate-firstboot.sh all`: **261 pass, 0 fail**
 
 The image's squashfs is extracted into a bubblewrap sandbox and its own MIPS binaries run under qemu-user:
 `board_detect` → `config_generate`, the real `wifi-detect.uc` + `mac80211.uc` with a canned radio inventory,
@@ -194,13 +211,13 @@ the real `hotplug-call` chain, `uci_apply_defaults` lifted verbatim from the ima
 
 | Case | Result |
 |---|---|
-| unit-A first boot | 63/63 — configured Unit-A identity from untracked `identities/unit-A` applied (hostname + SSID as baked; not listed in public docs), LAN `192.168.77.1/24`, both APs `none` / no key option / enabled / `ieee80211w=0` / country `US`, travel.cat record, dropbear on lan, uhttpd http only, applier consumed, firewall offload/DNS-lock/VPN-zone/61-net hardened, dnsmasq cache 4096, DTIM 3, 70 schema stamp `2`, extroot tools/kmods/fstab + storage defaults, library media fstab `travelcat-media → /srv/media`, services baked with boot links removed, clean stickless `/srv/media` (no library action) |
-| unit-B first boot | 63/63 — same with configured Unit-B identity |
-| generic first boot | 54/54 — stays stock: board.json untouched, APs `OpenWrt`/`none`/**disabled**, `192.168.1.1/24`, no travel.cat, dropbear unbound, net hardening + 70 migrator consumed, extroot/library packages/fstab present |
-| generic + identity-A tar (`sysupgrade -f`) | 63/63 — identity from the overlay, same result as unit-A |
+| unit-A first boot | 65/65 — owner gift identity from untracked `identities/unit-A` applied (hostname + SSID as baked; not listed in public docs), LAN `192.168.77.1/24`, both APs `none` / no key option / enabled / `ieee80211w=0` / country `US`, travel.cat record, dropbear on lan, uhttpd http only, applier consumed, firewall offload/DNS-lock/VPN-zone/61-net hardened, dnsmasq cache 4096, DTIM 3, 70 schema stamp `2`, extroot tools/kmods/fstab + storage defaults, library media fstab `travelcat-media → /srv/media`, services baked with boot links removed, clean stickless `/srv/media`, tc-extras init S12 + `travelcat.extras.url` baked, keep list library.auth + extras-state |
+| unit-B first boot | 65/65 — same with generic public `identities/unit-B` (`Unit B express` / Travel Cat / `unit-b`, no root_password) |
+| generic first boot | 56/56 — stays stock: board.json untouched, APs `OpenWrt`/`none`/**disabled**, `192.168.1.1/24`, no travel.cat, dropbear unbound, net hardening + 70 migrator consumed, extroot/library/extras packages/fstab present |
+| generic + identity-A tar (`sysupgrade -f`) | 65/65 — identity from the overlay, same result as unit-A |
 | unit-A second boot (fresh tmpfs) | 6/6 — durable `walkthrough_done` in `/etc/config/travelcat`, one engine boot pass publishes `state.json`, `tc-api` reads it true, appliers consumed/nothing left to do |
 | sysupgrade validator | 4/4 — the **official 25.12.6** `/usr/libexec/validate_firmware_image` (board `cudy,tr1200-v1`): `valid/forceable = true/true` for unit-A, unit-B, generic, and the official image as control. Hop 3 needs no force |
-| http, image's own uhttpd | `/` 200 → `/travelcat/`, `/travelcat/` 200 (29,610 B, iOS meta present), `js/app.js` 200, icon 200, `cgi-bin/tc-api?op=state` 200 (complete state JSON whose `cat` is the baked Unit-A identity's cat name), `/luci/` 200. PWA in the image: manifest pins `start_url`/`scope` `/travelcat/` with generic "Travel Cat" labels, maskable 192/512 icons, 3 screenshots; `js/app.js` carries `visualViewport`, `tc-wt-pending`, `failed_id`/`request_id`/`vpn.import`/`network.trust.set`/`blocklist.update`, `wifi.password.set`/`clear`, `admin.request`, Extra storage/Tailscale screens (`storage.enable`/`disable`, `extras.install`/`connect`/`disconnect`/`remove`), and the Library screens (`library.*` ops, Shared QR); `tc-state` carries `joining`/`dns_worker`/`dnsmasq restart`/trust-blocklist-VPN/OTA hooks/Wi-Fi password + physical admin gate + storage probe/worker ops + library/media ops; `tc-api` is the one-jq cached-state reader with storage/library defaults/validation |
+| http, image's own uhttpd | `/` 200 → `/travelcat/`, `/travelcat/` 200 (29,640 B, iOS meta present; shell assets stamped `?v=202612190038`, SW cache `travelcat-shell-v4-202612190038`), `js/app.js` 200, icon 200, `cgi-bin/tc-api?op=state` 200 (complete state JSON whose `cat` is the baked Unit-A identity's cat name), `/luci/` 200. PWA in the image: manifest pins `start_url`/`scope` `/travelcat/` with generic "Travel Cat" labels, maskable 192/512 icons, 3 screenshots; `js/app.js` carries `visualViewport`, `tc-wt-pending`, `failed_id`/`request_id`/`vpn.import`/`network.trust.set`/`blocklist.update`, `wifi.password.set`/`clear`, `admin.request`, Extra storage/Tailscale screens (`storage.enable`/`disable`, `extras.install`/`connect`/`disconnect`/`remove`), Library screens (`library.*` ops, Shared QR), and stale-shell/navigation/trust-chip/LED fixes; `tc-state` carries `joining`/`dns_worker`/`dnsmasq restart`/trust-blocklist-VPN/OTA hooks/Wi-Fi password + physical admin gate + storage probe/worker ops + library/media ops + `extras_channel`; `tc-api` is the one-jq cached-state reader with storage/library defaults/validation and `extras_channel` |
 
 Also proven by the same run:
 
@@ -228,8 +245,8 @@ Also proven by the same run:
   on unit A). Walkthrough persistence stays durable in uci (`walkthrough_done=1`) while the PWA keeps
   a `tc-wt-pending` localStorage marker and retries until the state confirms; the first-boot simulator's
   reboot case now runs one engine pass before reading `tc-api` because the API serves cached
-  `state.json` only. `node tools/simulate-web.mjs`: **227/227** on the gift-final build (113 in that
-  pass + 48 storage/Tailscale UI + 2 real-engine contract-state checks + 64 Library UI checks; onboarding bounce/lag, join retry,
+  `state.json` only. `node tools/simulate-web.mjs`: **238/238** on the gift-final build (previous 227 +
+  11 stale-shell asset-stamp/cache, pushState nav, saved-network trust-chip and LED-switch checks; onboarding bounce/lag, join retry,
   1.5 s foreground poll, Online ~2.5 s, Protection/blocklist trust, VPN import/failed_id/mullvad
   sheets, Wi-Fi password set/clear/link-drop pending, admin grant/Advanced/update gating,
   a11y/overflow/320x300).
@@ -241,7 +258,7 @@ Also proven by the same run:
   (`/etc/rc.button/mode`, `state.admin`), and autonomous signed OTA (`/usr/bin/tc-ota`,
   `/etc/init.d/tc-ota` at `S11tc-ota`, NTP hotplug, crontab line, `keys/ota.pubkey` fingerprint
   `80c43204c820806d`, schema-1 migrator, `ota_url` = `tjbtiller/travel-cat` releases).
-  `simulate-ota.sh` **150 pass, 0 fail** on a local mock channel; the live GitHub channel must be
+  `simulate-ota.sh` **151 pass, 0 fail** on a local mock channel; the live GitHub channel must be
   public for devices (docs/OTA.md §6–8). Sanitized source means public code/docs hold no gift-unit
   names; the PWA fallback is "Travel Cat" and the web manifest labels are generic, while the
   built unit-A/unit-B images display their configured cat name from the untracked identity state.
@@ -260,9 +277,9 @@ Also proven by the same run:
   boot reconnect. Cross-layer fixes: same-tick `vpn.disconnect` before `extras.install`, PWA waits
   for async `extras.remove` before `vpn.connect`, install-vs-connect state settlement, Tailscale
   error-text mapping. Contract details and bench-pending items: `docs/EXTROOT-TAILSCALE.md` §8.
-  `tools/simulate-tcstate.sh`: **605 checks / 25 scenarios, 0 fail** (`storage` 40, `storage_safety`
-  13, `extras` 39, `library` 81, `storage_race` 12, `storage_lock` 28); `node tools/simulate-web.mjs`: **227/227**; `tools/simulate-firstboot.sh all`:
-  **253 pass**.
+  `tools/simulate-tcstate.sh`: **668 checks / 26 scenarios, 0 fail** (`storage` 40, `storage_safety`
+  13, `extras` 39, `extras_channel` 63, `library` 81, `storage_race` 12, `storage_lock` 28); `node tools/simulate-web.mjs`: **238/238**; `tools/simulate-firstboot.sh all`:
+  **261 pass**.
 - **OTA handoff fix (`3c34405` + `e7cae02`, tree `e7cae02`):** a non-zero `sysupgrade -v` exit is
   not a refusal — procd takes a hand-off by stopping services (ubusd included, killing the call)
   and exec'ing `/sbin/upgraded` as pid 1. `tc-ota flash()` now asks the box after a non-zero
@@ -272,7 +289,7 @@ Also proven by the same run:
   pass). `simulate-ota.sh` adds the `handoff` scenario and the real-netifd AP-health cases (**150
   pass, 0 fail**); bench E2E harness self-test `tools/e2e/selftest-abort.sh` **50/0**. An image built
   before this needs a cable flash of this build before OTA can update itself (docs/OTA.md §6/§9).
-- **OTA AP health + harness fix (`4c639ef`, merged via `2fbc667`, build_id `202612182019`, carried into final `202612182232`):** real
+- **OTA AP health + harness fix (`4c639ef`, merged via `2fbc667`, build_id `202612182019`, carried into final `202612190038`):** real
   hardware OTA booted the new build but post-boot health failed on `ok ap` because `network.wireless
   status` in netifd 25.12.6 has no `up` key on interfaces (only the radio is `up`). `tc-ota health`
   now checks a radio `up` plus an enabled `config.mode == "ap"` interface (not disabled, and interface
@@ -282,10 +299,11 @@ Also proven by the same run:
   `reachable()` (`nc`, HTTP/curl fallback, not `/dev/tcp` alone), reboot confirmed via ssh/uptime,
   install recognises a flash already landed or under way, and the unreachable message's got/want order
   is fixed; `health.sh` and `reflash.sh` ported into `tools/e2e/`. Combined final build verified:
-  `simulate-ota.sh` **150/0** (lock 5, check 26, install 21, handoff 21, gates 14, postboot 24,
-  health 10, keep 12, api 13); earlier OTA-health-stage `tools/e2e/selftest-abort.sh` was **50/0**
-  against baseline 202612182019 / candidate 202612182020, and is restaged for this baseline below.
-- **Gift-final integration (`feat/open-wifi` @ `3bd0c40`, build_id `202612182232`):**
+  `simulate-ota.sh` **151/0** (cron 4, lock 5, check 26, install 21, handoff 21, gates 14, postboot 24,
+  health 10, keep 13, api 13); earlier OTA-health-stage `tools/e2e/selftest-abort.sh` was **50/0**
+  against baseline 202612182019 / candidate 202612182020, and was restaged against baseline
+  202612182232 / candidate 202612182233 below.
+- **Gift-candidate integration (`feat/open-wifi` @ `3bd0c40`, build_id `202612182232`, rolled into final `202612190038`):**
   - `fix/offline-scan` (`f333e35`, merged `ef3d828`): on-demand picker scan model — `tc-state`
     drops the periodic OFFLINE scan (and enter-state scan) entirely; only an explicit `network.scan`
     request runs `scan_now`, with `SCAN_CACHE` (60 s default, `TC_SCAN_CACHE` in tests) reusing
@@ -300,7 +318,7 @@ Also proven by the same run:
     `62-travelcat-library` removing package boot links (tc-media owns services), schema 2 migrator
     (keeps `/etc/travelcat/library.auth`), crontab rescan, PWA Library tab (photos/music/videos/
     files/Shared QR). Firstboot asserts services/fstab/clean `/srv/media`; tcstate `library` 81/81;
-    web 227/227.
+    web 238/238 on the final build.
   - Also carried: `fix/mullvad-curl` (`8dc84f1`; `--data-urlencode "account@..."`) and the
     storage lock lifecycle fix (`256fef9`/`e955e81`: atomic pid-visible lock under flock guard,
     `/proc/<pid>/cmdline` liveness, same-pass/lock-held `storage.enable` requeue, EXIT-only traps
@@ -309,7 +327,21 @@ Also proven by the same run:
     `CAND=202612182233`, `BASE_COMMIT=3bd0c40`; baseline A sha `afa693941be4e888…`, candidate A sha
     `2c6f748da523a7ce…`, size 11,206,931): `tools/e2e/selftest-abort.sh` **50 pass / 0 fail**,
     covering the offline-scan `reachable()` bounded `/dev/tcp` fallback, reflash `-n` message handling,
-    dead-man cron, nightly crond PATH, and install recognising a flash already landed.
+    dead-man cron, nightly crond PATH, and install recognising a flash already landed. (Restage
+    against baseline `202612190038` remains pending.)
+- **Gift-final build 2026-12-19 (`feat/open-wifi` @ `748f0b7`, build_id `202612190038`):**
+  - `feat/ux-pass` (`f50d819`, merge `0baab02`): build-stamped shell asset URLs (`?v=202612190038`)
+    and SW cache `travelcat-shell-v4-202612190038`, synchronous `pushState` routing, per-saved-network
+    Home/Strict trust chips, right=on/left=off LED switch with single-tap pending guard; web **238/238**.
+  - tc-extras client (`578071d` + `6562c59`): `/usr/bin/tc-extras`, init S12 + NTP hotplug + nightly
+    cron, `extras.*` state/ops/API, `travelcat.extras.url = https://store.tyler-browning.com/travelcat/extras`,
+    https-pinned curl/no-cache manifest fetch, version-named immutable payloads
+    (`<name>-<version>.tar.gz`), publisher `rsync --ignore-existing` for payloads; tcstate
+    `extras_channel` **63/63**; live-channel unit check in `docs/BUILD-PLAN.md` and private runbook.
+  - identities (`9962a6a`): unit-A owner gift identity without `root_password`; unit-B generic
+    `Unit B express` / Travel Cat / `unit-b`; both images verified zero `root_password`/zero `psk`;
+    `travelcat-identity-B.tar.gz` 288 B sha `ab8fcb10…`. OTA keep list carries `/etc/travelcat/extras-state.json`
+    and library.auth; `simulate-ota.sh` **151/0** (cron 4, keep 13).
 
 ## 6. Findings that changed the design
 
@@ -369,6 +401,10 @@ Also proven by the same run:
     the `tc-media` rescan/limits behavior (design `docs/EXTRAS-STORAGE-MUSIC.md`).
 11. mt7615e 5 GHz `VHT20` data-plane confirmation + on-demand Wi-Fi scan behavior on unit A's real
     radios/iPhone (no periodic deauth; first picker tap scans; cache freshness), per `FLASH-CHEAT.md`.
+12. Extras channel live check from the unit: fetch `manifest.json` + `manifest.json.sig` over https
+    from `https://store.tyler-browning.com/travelcat/extras/`, verify with `usign -V -p
+    /etc/travelcat/ota.pubkey`, then `tc-extras check` → `outcome:"ok"`, `problem:null`
+    (`docs/BUILD-PLAN.md` Phase 2). Host origin port `8797` (8799 was taken) is bench-debug only.
 
 ## 8. The engine in this image, and what is still missing
 
@@ -379,31 +415,39 @@ and kill switch, and the action spool behind every PWA button — dns.set, netwo
 (on demand only; no periodic picker scan), network.trust.set, blocklist.update, vpn.import /
 mullvad.setup / connect / disconnect / forget, portal.check, update.check / update.install, ota.check /
 ota.install / ota.auto, wifi.password.set / wifi.password.clear, storage.enable / disable,
-extras.install / connect / disconnect / remove, library.enable / disable / password / dlna / scan /
-upload / mkdir / rename / move / delete / playlist.save / playlist.delete, reboot, the walkthrough
+extras.install / connect / disconnect / remove, extras.check (channel), library.enable / disable /
+password / dlna / scan / upload / mkdir / rename / move / delete / playlist.save / playlist.delete,
+reboot, the walkthrough
 flag, rename, tier, night mode. `/etc/rc.button/mode`
 turns the physical side slider into the 60 s `admin.token` grant (`state.admin`); `update.install`,
 manual `ota.install` and Advanced tier require it. On first boot it retires the stock `https-dns-proxy` instances and
 disables that service; `travelmate` is still set up by the first `network.join`. Proven headless by
-`tools/simulate-tcstate.sh` (**605 checks, 25 scenarios, 0 fail**) on this very image (§7,
+`tools/simulate-tcstate.sh` (**668 checks, 26 scenarios, 0 fail**) on this very image (§7,
 `docs/EXTROOT-TAILSCALE.md` §8 and `docs/EXTRAS-STORAGE-MUSIC.md` list what only the bench can show).
 Storage/extras are in the same engine loop (`storage.enable/disable`, `extras.install/connect/
 disconnect/remove`, read-only USB probe, worker status/locks, Tailscale↔WireGuard exclusivity, atomic
 cmdline-checked lock lifecycle with requeue). The Library MVP is in the same engine loop:
 `tc-media`/`media.sh`, `library.*` state+ops, `travelcat-media → /srv/media`, baked SMB/WebDAV/DLNA
-services started only through `tc-media`, schema 2 migrator. The merged **UX pass / net-contract
-PWA + Extra storage/Tailscale + Library PWA** ships in this image: `Install app`
+services started only through `tc-media`, schema 2 migrator. The private extras channel client
+`tc-extras` (+ `extras.*`, init S12/hotplug/cron) verifies the signed manifest against
+`/etc/travelcat/ota.pubkey`, pins https (loopback http only for the bench), sends no-cache for
+manifest/sig, requires version-named immutable payloads, and keeps only `/etc/travelcat/extras-state.json`
+across firmware updates; address `travelcat.extras.url` defaults to
+`https://store.tyler-browning.com/travelcat/extras` and can be flipped via uci. The merged **UX pass /
+net-contract PWA + Extra storage/Tailscale + Library PWA** ships in this image: `Install app`
 row + iOS A2HS over plain http, manifest `start_url`/`scope` `/travelcat/` with maskable icons +
 screenshots, bottom-sheet password prompt with validation, Protection/VPN/trust screens with blocklist
 updated/busy/error, VPN `failed_id`/404 error text and import request-id correlation, honest HTTPS
-fallback for native Chrome install (§7/DESIGN §7). `node tools/simulate-web.mjs`: **227/227** (onboarding
+fallback for native Chrome install (§7/DESIGN §7), build-stamped shell URLs/SW cache (`?v=202612190038`,
+`travelcat-shell-v4-202612190038`), `pushState` sync navigation, saved-network trust chips and the
+right=on LED switch. `node tools/simulate-web.mjs`: **238/238** (onboarding
 reliability, Protection/VPN sheets, trust, Wi-Fi password set/clear/link-drop pending, admin
 slider grant/Advanced/update gating, Extra storage offer/format/missing/active/stop/error sheets,
 Tailscale install/connect/login-URL/remove/conflict flows, engine-state contract checks, Library
-tab photos/music/videos/files/Shared QR + upload/rename/move/delete/playlist sheets,
-a11y/overflow/320x300 fits, CSP/no-JS-errors). The OTA
+tab photos/music/videos/files/Shared QR + upload/rename/move/delete/playlist sheets, stale-shell
+cache-bust/nav/chip/LED regressions, a11y/overflow/320x300 fits, CSP/no-JS-errors). The OTA
 updater `/usr/bin/tc-ota` + `/etc/init.d/tc-ota` (`S11tc-ota`), `tc-blocklist`, `vpn.sh`, and the
-  `61-travelcat-net` hardening uci-defaults all ship; `tools/simulate-ota.sh`: **150 pass, 0 fail**
+  `61-travelcat-net` hardening uci-defaults all ship; `tools/simulate-ota.sh`: **151 pass, 0 fail**
 (local mock channel; signed manifests, keep-config sysupgrade, healthy/rollback paths, API ops).
 
 Still not in it: the speed chip, a PWA reset from the UI (the `reset.armed` scaffold was removed;
@@ -420,9 +464,9 @@ release/rollback run (`docs/OTA.md` §7–8; `FLASH-CHEAT.md`).
 ```sh
 tools/gen-identity.sh            # once; SSIDs/hostnames only (no PSK; gitignored)
 tools/build-image.sh all         # ImageBuilder (downloaded + sha256-checked on first run), three images
-tools/simulate-firstboot.sh all  # the proof in §5: 253 pass
-tools/simulate-tcstate.sh        # the engine + extroot/Tailscale/Library, on the image's own userland: 605 checks / 25 scenarios
-tools/simulate-ota.sh            # updater on the image's own userland against a mock channel: 150 pass
-tools/e2e/selftest-abort.sh      # OTA bench harness self-test (no hardware): 50 pass (restaged baseline 202612182232 / candidate 202612182233)
-node tools/simulate-web.mjs      # PWA onboarding/protection/VPN/admin/AP password/storage/Tailscale/Library (headless Chrome + CDP): 227 checks
+tools/simulate-firstboot.sh all  # the proof in §5: 261 pass
+tools/simulate-tcstate.sh        # the engine + extroot/Tailscale/Library/extras channel, on the image's own userland: 668 checks / 26 scenarios
+tools/simulate-ota.sh            # updater on the image's own userland against a mock channel: 151 pass
+tools/e2e/selftest-abort.sh      # OTA bench harness self-test (no hardware): 50 pass (prior baseline 202612182232 / candidate 202612182233; restage pending for 202612190038)
+node tools/simulate-web.mjs      # PWA onboarding/protection/VPN/admin/AP password/storage/Tailscale/Library/ux fixes (headless Chrome + CDP): 238 checks
 ```
