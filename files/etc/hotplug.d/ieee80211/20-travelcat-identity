@@ -7,7 +7,7 @@
 # 8–63 chars) is left alone so it survives reloads, reboots and OTA keep-config.
 # No-op once the options are in place; nothing to do on a unit without identity.
 [ "${ACTION}" = "add" ] || exit 0
-[ -s /etc/travelcat/unit.conf ] || exit 0
+[ -s /etc/travelcat/unit.conf ] || [ -s /etc/travelcat/identity-override.conf ] || exit 0
 
 changed=0
 for ifc in $(uci show wireless 2>/dev/null | sed -n "s/^wireless\.\([^.=]*\)=wifi-iface.*/\1/p"); do

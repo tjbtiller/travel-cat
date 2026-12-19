@@ -8,10 +8,16 @@
 #              sysupgrade -n -f travelcat-identity-<A|B>.tar.gz <generic image>
 #            NOT reset-proof (the identity lives only in the overlay).
 #
-# Usage: tools/build-image.sh [A|B|generic|all]        default: all
+# Usage: tools/build-image.sh [--public-identity] [--stage-only] [A|B|generic|all]
+#   default target: all. --public-identity (or TC_PUBLIC_IDENTITY=1) bakes the generic public
+#   identity (Travel Cat / Unit A express / unit-a, or B) without touching identities/unit-*.json;
+#   accents are preserved from the local identity. --stage-only builds just build/overlay-<unit>
+#   for inspection/tests (no ImageBuilder run, no images/ changes).
 # Needs: make curl tar zstd jq sha256sum; network for the ImageBuilder + package indexes.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+PUBLIC_IDENTITY=${TC_PUBLIC_IDENTITY:-0}
+STAGE_ONLY=0
 
 OPENWRT=25.12.6
 TARGET=ramips/mt76x8
@@ -51,6 +57,20 @@ ensure_imagebuilder() {
   mv "$IB_DIR.tmp" "$IB_DIR"
 }
 
+public_identity_values() {   # <A|B> -> PI_CAT/PI_SSID/PI_HOST/PI_ACCENT (accent stays from the local identity)
+  local unit=$1 accent=""
+  PI_CAT="Travel Cat"
+  case "$unit" in
+    A) PI_SSID="Unit A express"; PI_HOST="unit-a"; PI_ACCENT="marmalade" ;;
+    B) PI_SSID="Unit B express"; PI_HOST="unit-b"; PI_ACCENT="honey" ;;
+    *) echo "no public identity for unit '$unit'" >&2; return 1 ;;
+  esac
+  if [ -s "identities/unit-$unit.json" ]; then
+    accent=$(jq -r '.accent // empty' "identities/unit-$unit.json" 2>/dev/null || true)
+    [ -z "$accent" ] || PI_ACCENT=$accent
+  fi
+}
+
 # stage_overlay <dir> <A|B|generic>
 stage_overlay() {
   local dir=$1 unit=$2
@@ -68,10 +88,27 @@ stage_overlay() {
   install -m 644 keys/ota.pubkey "$dir/etc/travelcat/ota.pubkey"
   stamp_version "$dir"
   [ "$unit" = generic ] && return
-  install -m 600 "identities/unit-$unit.conf" "$dir/etc/travelcat/unit.conf"
-  # identities/ carry no root_password (first-boot root is blank; FLASH-CHEAT §4); strip any legacy field
-  jq 'del(.root_password)' "identities/unit-$unit.json" > "$dir/etc/travelcat/unit.json"
-  chmod 600 "$dir/etc/travelcat/unit.json"
+  if [ "$PUBLIC_IDENTITY" = 1 ]; then
+    public_identity_values "$unit"
+    # The generic public identity and a plain override file read by the identity hooks
+    # (board.d/90-travelcat-identity + uci-defaults/60-travelcat-identity). Local identities/ stay real.
+    printf "TC_UNIT=%s\nTC_CAT_NAME='%s'\nTC_SSID='%s'\nTC_HOSTNAME='%s'\n" \
+      "$unit" "$PI_CAT" "$PI_SSID" "$PI_HOST" > "$dir/etc/travelcat/unit.conf"
+    {
+      echo "# public-identity build override (read after unit.conf by the identity hooks)"
+      printf "TC_UNIT=%s\nTC_CAT_NAME='%s'\nTC_SSID='%s'\nTC_HOSTNAME='%s'\n" \
+        "$unit" "$PI_CAT" "$PI_SSID" "$PI_HOST"
+    } > "$dir/etc/travelcat/identity-override.conf"
+    jq -n --arg unit "$unit" --arg cat "$PI_CAT" --arg ssid "$PI_SSID" --arg host "$PI_HOST" --arg accent "$PI_ACCENT" \
+      '{travelcat_unit_v1_marker: true, unit: $unit, cat_name: $cat, ssid: $ssid, hostname: $host, accent: $accent}' \
+      > "$dir/etc/travelcat/unit.json"
+    chmod 600 "$dir/etc/travelcat/unit.conf" "$dir/etc/travelcat/unit.json" "$dir/etc/travelcat/identity-override.conf"
+  else
+    install -m 600 "identities/unit-$unit.conf" "$dir/etc/travelcat/unit.conf"
+    # identities/ carry no root_password (first-boot root is blank; FLASH-CHEAT §4); strip any legacy field
+    jq 'del(.root_password)' "identities/unit-$unit.json" > "$dir/etc/travelcat/unit.json"
+    chmod 600 "$dir/etc/travelcat/unit.json"
+  fi
 }
 
 # BUILD_ID orders releases: UTC to the minute, so every image built by one run of this script
@@ -126,12 +163,36 @@ ensure_upstream() {
   ( cd "$OUT/upstream" && sha256sum -c upstream-sha256sums --ignore-missing --quiet )
 }
 
-targets=${1:-all}
+targets=all
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --public-identity) PUBLIC_IDENTITY=1 ;;
+    --stage-only) STAGE_ONLY=1 ;;
+    all|A|B|generic) targets=$1 ;;
+    *) echo "usage: $0 [--public-identity] [--stage-only] [A|B|generic|all]" >&2; exit 2 ;;
+  esac
+  shift
+done
+case "$PUBLIC_IDENTITY" in
+  1|true|TRUE|yes|on) PUBLIC_IDENTITY=1 ;;
+  ''|0|false|FALSE|no|off) PUBLIC_IDENTITY=0 ;;
+  *) echo "TC_PUBLIC_IDENTITY must be 1 or 0" >&2; exit 2 ;;
+esac
 case "$targets" in
   all) list="A B generic" ;;
   A|B|generic) list=$targets ;;
-  *) echo "usage: $0 [A|B|generic|all]" >&2; exit 2 ;;
 esac
+if [ "$STAGE_ONLY" = 1 ]; then
+  for t in $list; do
+    [ "$t" = generic ] || [ "$PUBLIC_IDENTITY" = 1 ] || { [ -s "identities/unit-$t.conf" ] && [ -s "identities/unit-$t.json" ]; } || {
+      echo "identities/unit-$t.{conf,json} missing — run tools/gen-identity.sh first" >&2; exit 1; }
+    [ "$t" = generic ] || [ ! "$PUBLIC_IDENTITY" = 1 ] || [ -s "identities/unit-$t.json" ] || {
+      echo "identities/unit-$t.json missing — public identity needs its accent" >&2; exit 1; }
+    stage_overlay "$BUILD/overlay-$t" "$t"
+    echo "== staged $t -> $BUILD/overlay-$t (public_identity=$PUBLIC_IDENTITY)"
+  done
+  exit 0
+fi
 ensure_imagebuilder
 ensure_upstream
 for t in $list; do build_one "$t"; done

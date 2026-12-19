@@ -13,6 +13,7 @@
 #   tools/simulate-firstboot.sh boot <image.bin> [identity.tar.gz]   first boot of that image
 #   tools/simulate-firstboot.sh validate <image.bin>...              official 25.12.6 sysupgrade validator
 #   tools/simulate-firstboot.sh http <image.bin>                     boot, then serve it with its own uhttpd
+#   tools/simulate-firstboot.sh public-identity                      stage-only normal vs public-identity overlays + boot both
 #   tools/simulate-firstboot.sh all                                  everything, on images/ as built
 # Needs: bwrap qemu-mipsel-static unsquashfs curl jq unshare.
 #
@@ -270,6 +271,77 @@ do_boot() {  # <label> <image> [identity tar, sandbox path]
   run_guest "$WORK/$1/root" "$WORK/guest-boot.sh"
 }
 
+do_identity_profiles() {  # normal vs --public-identity staged overlays (no image rebuild); boot both over unit-A rootfs
+  local srcJson=identities/unit-A.json srcConf=identities/unit-A.conf
+  local before real_ssid accent_src pub ovr pubjson bad=0 prof ovl out
+  echo "== identity build profiles (build-image.sh --stage-only; no image rebuild)"
+  if [ ! -s "$srcJson" ] || [ ! -s "$srcConf" ]; then
+    echo "  FAIL identities/unit-A.{json,conf} missing"; return 1
+  fi
+  before=$(sha256sum "$srcJson" "$srcConf")
+  real_ssid=$(jq -r '.ssid // empty' "$srcJson")
+  accent_src=$(jq -r '.accent // empty' "$srcJson")
+  rm -rf "$WORK/identity" "$WORK/overlay-normal" "$WORK/overlay-public"
+  mkdir -p "$WORK"
+  tools/build-image.sh --stage-only A >/dev/null
+  cp -a build/overlay-A "$WORK/overlay-normal"
+  tools/build-image.sh --public-identity --stage-only A >/dev/null
+  cp -a build/overlay-A "$WORK/overlay-public"
+
+  if cmp -s "$WORK/overlay-normal/etc/travelcat/unit.conf" "$srcConf"; then
+    echo "  PASS normal stage bakes local identity"
+  else echo "  FAIL normal stage unit.conf differs from identities/unit-A.conf"; bad=$((bad+1)); fi
+  if [ ! -e "$WORK/overlay-normal/etc/travelcat/identity-override.conf" ]; then
+    echo "  PASS normal stage has no public override"
+  else echo "  FAIL normal stage unexpectedly has identity-override.conf"; bad=$((bad+1)); fi
+  if diff -q <(jq -S 'del(.root_password)' "$srcJson") <(jq -S . "$WORK/overlay-normal/etc/travelcat/unit.json") >/dev/null; then
+    echo "  PASS normal stage unit.json matches local identity"
+  else echo "  FAIL normal stage unit.json differs from local identity"; bad=$((bad+1)); fi
+
+  pub=$( . "$WORK/overlay-public/etc/travelcat/unit.conf"; printf '%s|%s|%s|%s' "${TC_UNIT:-}" "${TC_CAT_NAME:-}" "${TC_SSID:-}" "${TC_HOSTNAME:-}" )
+  ovr=$( . "$WORK/overlay-public/etc/travelcat/identity-override.conf"; printf '%s|%s|%s|%s' "${TC_UNIT:-}" "${TC_CAT_NAME:-}" "${TC_SSID:-}" "${TC_HOSTNAME:-}" )
+  if [ "$pub" = "A|Travel Cat|Unit A express|unit-a" ] && [ "$ovr" = "A|Travel Cat|Unit A express|unit-a" ]; then
+    echo "  PASS public stage bakes generic unit.conf + identity-override.conf (Travel Cat / Unit A express / unit-a)"
+  else echo "  FAIL public stage identity mismatch: unit.conf=$pub override=$ovr"; bad=$((bad+1)); fi
+  pubjson=$(jq -c '{unit,cat_name,ssid,hostname,accent,root_password:has("root_password")}' "$WORK/overlay-public/etc/travelcat/unit.json")
+  if [ "$pubjson" = "{\"unit\":\"A\",\"cat_name\":\"Travel Cat\",\"ssid\":\"Unit A express\",\"hostname\":\"unit-a\",\"accent\":\"$accent_src\",\"root_password\":false}" ]; then
+    echo "  PASS public stage unit.json is generic with accent preserved"
+  else echo "  FAIL public stage unit.json: $pubjson"; bad=$((bad+1)); fi
+  if ! grep -Fq "$real_ssid" "$WORK/overlay-public/etc/travelcat/unit.conf" "$WORK/overlay-public/etc/travelcat/unit.json" "$WORK/overlay-public/etc/travelcat/identity-override.conf" 2>/dev/null; then
+    echo "  PASS public stage carries no local SSID"
+  else echo "  FAIL public stage still carries the local identity"; bad=$((bad+1)); fi
+  if [ "$(sha256sum "$srcJson" "$srcConf")" = "$before" ]; then
+    echo "  PASS identities/unit-A.{json,conf} untouched by staging"
+  else echo "  FAIL identities/unit-A.* changed"; bad=$((bad+1)); fi
+
+  extract_rootfs "$A" "$WORK/identity/root"
+  for prof in normal public; do
+    ovl=$WORK/overlay-$prof
+    cp -a "$WORK/identity/root" "$WORK/identity/$prof"
+    rm -f "$WORK/identity/$prof/etc/travelcat/identity-override.conf"
+    cp -a "$ovl/." "$WORK/identity/$prof/"
+    guest_boot "" > "$WORK/guest-boot-id-$prof.sh"
+    out=$WORK/identity/boot-$prof.log
+    if run_guest "$WORK/identity/$prof" "$WORK/guest-boot-id-$prof.sh" > "$out" 2>&1; then :; fi
+    if grep -q "RESULT identity (rom): pass=.* fail=0" "$out" && grep -q "PASS state cat name" "$out"; then
+      echo "  PASS $prof-identity overlay first boot checks pass"
+    else
+      echo "  FAIL $prof-identity overlay boot"; grep -E 'FAIL|RESULT' "$out" | head -10 | sed 's/^/      /'; bad=$((bad+1))
+    fi
+    if [ "$prof" = public ]; then
+      if grep -qF "wireless.default_radio0.ssid='Unit A express'" "$out" \
+         && grep -qF "system.@system[0].hostname='unit-a'" "$out"; then
+        echo "  PASS public-identity boot: SSID Unit A express, hostname unit-a"
+      else echo "  FAIL public-identity boot did not show generic SSID/hostname"; bad=$((bad+1)); fi
+    else
+      if grep -qF "wireless.default_radio0.ssid='$real_ssid'" "$out"; then
+        echo "  PASS normal overlay boot uses local identity"
+      else echo "  FAIL normal overlay boot did not use local identity"; bad=$((bad+1)); fi
+    fi
+  done
+  return "$bad"
+}
+
 do_validate() {  # <image>... — inside the OFFICIAL 25.12.6 rootfs: its validator is what hop 3 runs
   local root="$WORK/official/root" binds=() names="" img
   echo "== sysupgrade validator (official 25.12.6 rootfs, board cudy,tr1200-v1)"
@@ -331,12 +403,14 @@ case "${1:-all}" in
   validate) [ $# -ge 2 ] || { echo "usage: $0 validate <image>..." >&2; exit 2; }
            mkdir -p "$WORK"; do_validate "${@:2}" ;;
   http)    mkdir -p "$WORK"; prepare_inputs; do_http "${2:-$A}" ;;
+  public-identity) mkdir -p "$WORK"; prepare_inputs; do_identity_profiles ;;
   all)
     mkdir -p "$WORK"; prepare_inputs
     do_boot unit-A "$A" || BAD=$((BAD+1))
     do_boot unit-B "$B" || BAD=$((BAD+1))
     do_boot generic "$G" || BAD=$((BAD+1))
     do_boot generic-plus-identity-A "$G" /images/travelcat-identity-A.tar.gz || BAD=$((BAD+1))
+    do_identity_profiles || BAD=$((BAD+1))
     echo "== reboot: unit-A"
     guest_reboot > "$WORK/guest-reboot.sh"
     run_guest "$WORK/unit-A/root" "$WORK/guest-reboot.sh" || BAD=$((BAD+1))
@@ -345,6 +419,6 @@ case "${1:-all}" in
     echo "== simulation: $([ "$BAD" -eq 0 ] && echo GREEN || echo "$BAD step(s) FAILED")"
     [ "$BAD" -eq 0 ]
     ;;
-  *) echo "usage: $0 [boot <image> [identity.tar.gz] | validate <image>... | http <image> | all]" >&2; exit 2 ;;
+  *) echo "usage: $0 [boot <image> [identity.tar.gz] | validate <image>... | http <image> | public-identity | all]" >&2; exit 2 ;;
 esac
 fi

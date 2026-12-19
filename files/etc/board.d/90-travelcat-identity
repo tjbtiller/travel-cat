@@ -8,11 +8,14 @@
 # identity file with no flash-partition writes (DESIGN §1.1).
 # Identity = /etc/travelcat/unit.conf (KEY=VALUE, baked per unit by
 # tools/build-image.sh, or injected at flash with `sysupgrade -f`).
+# A public-identity build also stages /etc/travelcat/identity-override.conf
+# (generic Travel Cat identity); it is read after unit.conf and wins.
 # No identity in the image -> leave board.json untouched (generic OpenWrt).
 
 . /lib/functions/uci-defaults.sh
 
 [ -f /etc/travelcat/unit.conf ] && . /etc/travelcat/unit.conf
+[ -f /etc/travelcat/identity-override.conf ] && . /etc/travelcat/identity-override.conf
 [ -n "${TC_SSID:-}" ] || exit 0
 
 board_config_update
