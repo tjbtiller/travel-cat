@@ -440,13 +440,13 @@ cat by a reverse ssh tunnel, signed with the real key, nothing published. Baseli
 `202612182019` → candidate `202612182020` **passed on real hardware**: `outcome: "updated"`,
 post-boot health `ok`, config kept, `ota_url` restored. The AP-health fix (`4c639ef`; `tc-ota
 health` reads netifd's real radio `up` + enabled `config.mode == "ap"` shape) ships in builds
-≥ `202612182019` and is carried into the current final `202612182232`; the earlier
+≥ `202612182019` and is carried into the current final `202612190038`; the earlier
 `202612181802` failure and hand-off/exit-status fixes are closed. `simulate-ota.sh` (**150/0**)
 covers the gates, hand-off agreement, health/rollback and keep-config paths.
 
 **Still owed — regression re-verification, not an open fix.** Restage and rerun the hardware E2E
-against the `202612182232` baseline (candidate `202612182233`); the in-sim
-`selftest-abort.sh` already passes **50/0**. The harness tails the updater's log over ssh during
+against the `202612190038` baseline, candidate at next release (the earlier `202612182232` →
+`202612182233` restage already ran the in-sim `selftest-abort.sh` at **50/0**). The harness tails the updater's log over ssh during
 the attempt (`logs/updater-*.log`; `/var/run/travelcat/ota.log` is tmpfs and gone after a
 reboot) and runs the no-risk `sysupgrade -b -` first (the settings backup a real flash writes
 before anything).
