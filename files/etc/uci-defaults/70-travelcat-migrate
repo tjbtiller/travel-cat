@@ -1,0 +1,38 @@
+#!/bin/sh
+# 70-travelcat-migrate — configuration migrations between Travel Cat releases (docs/OTA.md).
+# An upgrade KEEPS the device's configuration, so a new image never delivers a changed default
+# by itself: whatever a release has to change in EXISTING /etc/config is asserted here, once per
+# release, idempotently. The stamp is travelcat.config.schema: each step moves it one up, and
+# this script deletes itself afterwards (uci-defaults run again after every upgrade, so it is
+# back with the next image). Steps are appended in order and never edited once shipped.
+# Options a release merely ADDS need no step: code reads a missing option as its default.
+. /lib/functions/uci-defaults.sh
+
+schema() { uci -q get travelcat.config.schema || echo 0; }
+set_schema() {   # uci writes committed files 0600; nothing in this one is a secret
+	uci set travelcat.config.schema="$1"
+	uci commit travelcat
+	chmod 0644 /etc/config/travelcat
+}
+
+# schema 1 — the first OTA release. A configuration written by an earlier image has no stamp;
+# the OTA options are read as their defaults when absent, so there is nothing to write.
+[ "$(schema)" -ge 1 ] || set_schema 1
+
+# schema 2 — Library (docs/EXTRAS-STORAGE-MUSIC.md): assert the baked travelcat-media ->
+# /srv/media fstab mount survives a kept old fstab and keep the DLNA default on.
+# Options absent are read as defaults, so this step is idempotent.
+if [ "$(schema)" -lt 2 ]; then
+	if [ -f /etc/config/fstab ] && ! uci -q show fstab 2>/dev/null | grep -q "/srv/media"; then
+		uci -q set fstab.media=mount
+		uci -q set fstab.media.label='travelcat-media'
+		uci -q set fstab.media.target='/srv/media'
+		uci -q set fstab.media.options='noatime'
+		uci -q set fstab.media.enabled='1'
+		uci -q commit fstab
+	fi
+	uci -q get travelcat.config.library_dlna >/dev/null 2>&1 || uci -q set travelcat.config.library_dlna='1'
+	set_schema 2
+fi
+
+exit 0

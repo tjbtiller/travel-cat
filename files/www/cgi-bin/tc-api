@@ -1,0 +1,418 @@
+#!/bin/sh
+# tc-api — the ONLY dynamic endpoint of the PWA (DESIGN §7).
+# GET  ?op=state          -> state.json (tc-state's single truth) + unit info + settings + the
+#                            picker's scan list, as one JSON blob
+# POST ?op=<action>       -> one file in the action spool /var/run/travelcat/cmd/, consumed by
+#                            tc-state alone (BUILD-PLAN phase 4). This CGI changes no system
+#                            state itself: uhttpd runs it unprivileged, so everything that needs
+#                            root — the uci commit behind walkthrough.done included — is the
+#                            engine's, and invalid input is refused there.
+# No install needs the side-switch token: a firmware update or an extra is whatever tc-ota /
+# tc-extras verified the signature of (DESIGN §4). The token (/var/run/travelcat/admin.token, 60s TTL) still
+# stands behind the destructive and privileged ops — storage.enable, library.enable, tier.set to
+# advanced, a bundle's admin ops. An extra from the private extras channel (tc-extras) asks an
+# explicit confirm in the body, and nothing else.
+# LAN-only is enforced by uhttpd binding (uci-defaults), not here. Same-origin;
+# no CORS headers by design.
+set -eu
+# shellcheck source=/dev/null
+[ -r /usr/lib/travelcat/media.sh ] && . /usr/lib/travelcat/media.sh
+# installed extras bundles: their own CGI and ops (extras-hook.sh)
+# shellcheck source=/dev/null
+[ -r /usr/lib/travelcat/extras-hook.sh ] && . /usr/lib/travelcat/extras-hook.sh
+
+RUN=/var/run/travelcat
+STATE=$RUN/state.json
+NETWORKS=$RUN/networks.json
+SPOOL=$RUN/cmd
+TOKEN=$RUN/admin.token
+
+emit() { printf 'Content-Type: application/json\r\nCache-Control: no-store\r\n\r\n%s\n' "$1"; }
+method=$(echo "${REQUEST_METHOD:-GET}" | tr '[:lower:]' '[:upper:]')
+op=$(printf '%s' "${QUERY_STRING:-}" | sed -n 's/.*op=\([^&]*\).*/\1/p' | tr -d '\r')
+
+if [ "$method" != "GET" ] && [ "$method" != "POST" ]; then
+  emit '{"error":"method"}'; exit 0
+fi
+
+if [ "$op" = "state" ]; then
+  # Someone has the app open: the nightly update pass leaves a cat alone for 15 min after this
+  # (docs/OTA.md §3.1). The directory is world-writable once /etc/init.d/tc-ota has run; before
+  # that the touch is inert. Never a dotfile in the spool: the engine's spool stays hidden-file free.
+  touch "$RUN/ui/active" 2>/dev/null || :
+  # One jq reads everything: tc-state's single truth (all settings included), unit identity,
+  # and the picker list. Defaults keep the answer complete before tc-state has written a file.
+  defaults='{"state":"OFFLINE","uplink_ssid":null,"portal_url":null,"dns_profile":"adguard","dns_degraded":false,"uptime":0,"cat":null,"joining":null,"tier":"simple","led_night":false,"family_name":null,"walkthrough_done":false,"wifi_password_set":false,"wifi_password_rev":0,"admin":{"unlocked":false,"seconds_left":0},"uplink_trusted":null,"protection":"paused","saved_networks":[],"blocklist":{"active":false,"source":"off","entries":0,"updated":0,"busy":false,"error":null},"vpn":{"connected":false,"busy":false,"error":null,"active":null,"state":"off","failed_id":null,"action":{"id":null,"type":null,"status":"idle","profile_id":null,"error":null},"profiles":[]},"storage":{"present":false,"device":null,"model":null,"size":0,"degraded":false,"extroot":{"configured":false,"active":false,"state":"none","label":"travelcat-extroot","uuid":null,"free":0,"error":null,"busy":null},"extras":{"tailscale":{"installed":false,"connected":false,"enabled":false,"state":"not_installed","auth_url":null,"error":null},"adguardhome":{"installed":false,"running":false}},"library":{"mode":"none","configured":false,"mounted":false,"device":null,"model":null,"size":0,"total":0,"used":0,"free":0,"files":0,"photos":0,"songs":0,"videos":0,"other":0,"truncated":false,"password_set":false,"dlna":true,"share":"TravelCat","dlna_name":"Travel Cat Library","scan":{"state":"idle","last":0},"services":{"smb":false,"dlna":false,"webdav":false,"smb_addr":"travel.cat","webdav_addr":"http://travel.cat:8081/dav"},"busy":null,"error":null,"upload_error":null}}}'
+  # Cold boot: /var/run is tmpfs, so state.json does not exist until tc-state's first pass.
+  # The durable walkthrough flag is in /etc/config/travelcat; read it without spawning uci.
+  if [ ! -s "$STATE" ] && [ -r /etc/config/travelcat ]; then
+    wt_boot=$(sed -n "s/^[ 	]*option[ 	]*walkthrough_done[ 	]*'\\([^']*\\)'.*/\\1/p" /etc/config/travelcat 2>/dev/null | head -n 1)
+    case "$wt_boot" in 1|true|yes) defaults=${defaults/\"walkthrough_done\":false/\"walkthrough_done\":true} ;; esac
+  fi
+  set -- --argjson d "$defaults"
+  if [ -s "$STATE" ]; then set -- "$@" --slurpfile s "$STATE"; body='($d + $s[0])'
+  else
+    # Before the engine's first publish (the first minute of every boot) the other settings it
+    # republishes are still only in uci. Read them on this slow path alone; the walkthrough flag
+    # above was read without spawning uci.
+    defaults=$(jq -n --argjson d "$defaults" \
+        --arg dns "$(uci -q get travelcat.config.dns_profile || echo adguard)" \
+        --arg tier "$(uci -q get travelcat.config.tier || echo simple)" \
+        --arg family "$(uci -q get travelcat.config.family_name || true)" \
+        --argjson night "$(uci -q get travelcat.config.led_night || echo 0)" \
+        '$d + {dns_profile: $dns, tier: $tier, family_name: (if $family == "" then null else $family end),
+               led_night: ($night == 1)}')
+    set -- --argjson d "$defaults"
+    body='$d'
+  fi
+  if [ -f /etc/travelcat/unit.json ]; then set -- "$@" --slurpfile u /etc/travelcat/unit.json; unit='$u[0]'; else set -- "$@" --argjson u '{}'; unit='$u'; fi
+  if [ -s "$NETWORKS" ]; then set -- "$@" --slurpfile n "$NETWORKS"; nets='$n[0]'; else set -- "$@" --argjson n '[]'; nets='$n'; fi
+  ota=$(cat "$RUN/ota.json" 2>/dev/null || echo null)
+  case "$ota" in \{*) ;; *) ota=null ;; esac
+  set -- "$@" --argjson o "$ota"
+  # the private extras channel's offer (tc-extras): generic fields only — names, versions, sizes
+  xtras=$(cat "$RUN/extras-channel.json" 2>/dev/null || echo null)
+  case "$xtras" in \{*) ;; *) xtras=null ;; esac
+  set -- "$@" --argjson x "$xtras"
+  emit "$(jq -cn "$@" '
+    '"$body"' + {
+      cat: ('"$unit"'.cat_name // '"$body"'.cat),
+      display_name: ('"$unit"'.cat_name // null),
+      hostname: ('"$unit"'.hostname // null)
+    } + {
+      networks: ('"$nets"' // [] | map(. as $x | $x + {
+        current: ($x.ssid == ('"$body"'.uplink_ssid // "")),
+        saved: (('"$body"'.saved_networks // []) | any(.ssid == $x.ssid)),
+        trusted: (('"$body"'.saved_networks // []) | any(.ssid == $x.ssid and .trusted))
+      }))
+    } + {ota: $o, extras_channel: $x}')"
+  exit 0
+fi
+
+if [ "$op" = "library.index" ]; then
+  root=$(media_root 2>/dev/null || echo /srv/media)
+  if ! media_mounted_at_root 2>/dev/null; then
+    emit '{"version":1,"generated_at":0,"counts":{"files":0,"photos":0,"songs":0,"videos":0,"other":0},"truncated":false,"entries":[],"playlists":{}}'
+    exit 0
+  fi
+  idx="$root/.travelcat/library.json"
+  pl="$root/.travelcat/playlists.json"
+  if [ ! -s "$idx" ]; then
+    emit '{"version":1,"generated_at":0,"counts":{"files":0,"photos":0,"songs":0,"videos":0,"other":0},"truncated":false,"entries":[],"playlists":{}}'
+    exit 0
+  fi
+  if [ -s "$pl" ]; then
+    body=$(jq -c --slurpfile p "$pl" '. + {playlists: (($p[0] // {}))}' "$idx" 2>/dev/null || true)
+  else
+    body=$(jq -c '. + {playlists: {}}' "$idx" 2>/dev/null || true)
+  fi
+  [ -n "$body" ] || body='{"version":1,"generated_at":0,"counts":{"files":0,"photos":0,"songs":0,"videos":0,"other":0},"truncated":false,"entries":[],"playlists":{}}'
+  emit "$body"
+  exit 0
+fi
+
+if [ "$op" = "library.playlist.list" ]; then
+  root=$(media_root 2>/dev/null || echo /srv/media)
+  pl="$root/.travelcat/playlists.json"
+  body='{}'
+  if media_mounted_at_root 2>/dev/null && [ -s "$pl" ]; then
+    body=$(jq -c 'if type == "object" then with_entries(select(.value | type == "array")) else {} end' "$pl" 2>/dev/null || true)
+    [ -n "$body" ] || body='{}'
+  fi
+  emit "$body"
+  exit 0
+fi
+
+if [ "$op" = "library.playlist.load" ]; then
+  qs=${QUERY_STRING:-}
+  raw=$(printf '%s' "$qs" | sed -n 's/.*[?&]name=\([^&]*\).*/\1/p')
+  [ -n "$raw" ] || raw=$(printf '%s' "$qs" | sed -n 's/^name=\([^&]*\).*/\1/p')
+  raw=$(printf '%s' "$raw" | sed 's/+/ /g; s/%\([0-9A-Fa-f][0-9A-Fa-f]\)/\\x\1/g')
+  name=$(printf '%b' "$raw")
+  if [ -n "$name" ] && ! media_name_ok "$name"; then
+    emit '{"error":"library","hint":"That playlist name isn’t valid."}'
+    exit 0
+  fi
+  root=$(media_root 2>/dev/null || echo /srv/media)
+  pl="$root/.travelcat/playlists.json"
+  body=''
+  if [ -n "$name" ] && media_mounted_at_root 2>/dev/null && [ -s "$pl" ]; then
+    body=$(jq -c --arg name "$name" 'if type == "object" and (.[$name] | type) == "array" then .[$name] else empty end' "$pl" 2>/dev/null || true)
+  fi
+  [ -n "$body" ] || { emit '{"error":"missing","hint":"That playlist isn’t on the Library."}'; exit 0; }
+  emit "$body"
+  exit 0
+fi
+
+# ---- everything below is a write op: enqueue for tc-state ----
+umask 077   # a join carries a PSK: the spool file stays unreadable until tc-state consumes it
+mkdir -p "$SPOOL"
+
+enqueue_body() {   # $1 = op, $2 = JSON body already read. Written under a hidden name and renamed whole, so
+  local name     # the engine only ever sees complete files. RID is the request id (also returned
+  name="$(date +%s)-$$-$1"   # for vpn.import so the UI can correlate state.vpn.action.id).
+  RID="${name%-"$1"}"
+  printf '{"op":"%s","id":"%s","body":%s,"ts":%s}\n' "$1" "$RID" "$2" "$(date +%s)" > "$SPOOL/.$name.tmp" &&
+    mv -f "$SPOOL/.$name.tmp" "$SPOOL/$name.json"
+}
+
+enqueue() {   # $1 = op, the body is on stdin
+  enqueue_body "$1" "$(cat)"
+}
+
+admin_granted() {   # the token's age is its mtime (BusyBox here has no stat)
+  [ -f "$TOKEN" ] && [ $(( $(date +%s) - $(date -r "$TOKEN" +%s 2>/dev/null || echo 0) )) -le 60 ]
+}
+channel_extra_ok() {   # a well-formed name the last VERIFIED extras manifest offered (tc-extras keeps it on flash)
+  case "$1" in ''|[0-9-]*|*[!a-z0-9_-]*) return 1 ;; esac
+  [ ${#1} -le 32 ] && [ -x /usr/bin/tc-extras ] &&
+    jq -e --arg n "$1" '(.seen // {})[$n] != null' /etc/travelcat/extras-state.json >/dev/null 2>&1
+}
+
+cfg_opt() {   # read one quoted option from /etc/config/travelcat without spawning uci
+  sed -n "s/^[ 	]*option[ 	]*$1[ 	]*'\([^']*\)'.*/\1/p" /etc/config/travelcat 2>/dev/null | head -n 1
+}
+lib_password_set() { [ -n "$(cfg_opt library_password)" ]; }
+lib_auth_ok() {   # Basic family:<password> verified against the stored token hash (no base64 decode needed)
+  local th b64 h
+  th=$(cfg_opt library_token)
+  [ -n "$th" ] || return 0
+  b64=${HTTP_AUTHORIZATION:-}
+  case "$b64" in Basic\ *) b64=${b64#Basic }; b64=${b64# } ;; *) return 1 ;; esac
+  b64=$(printf '%s' "$b64" | tr -d '\r\n')
+  [ -n "$b64" ] || return 1
+  h=$(printf '%s' "$b64" | sha256sum | cut -d' ' -f1)
+  [ "$h" = "$th" ]
+}
+lib_current_ok() {   # $1 = candidate current password
+  local stored
+  stored=$(cfg_opt library_password)
+  [ -n "$stored" ] || return 0
+  [ -n "${1:-}" ] || return 1
+  media_hash_with_salt "$stored" "$1"
+}
+lib_write_ok() {   # write ops: open when no family password is set
+  lib_password_set || return 0
+  lib_auth_ok
+}
+upload_err() { emit "{\"error\":\"library\",\"hint\":\"$1\"}"; }
+urldecode() {
+  local v
+  v=$(printf '%s' "$1" | sed 's/%\([0-9A-Fa-f][0-9A-Fa-f]\)/\\x\1/g')
+  printf '%b' "$v"
+}
+
+extras_404() {   # no such bundle, or it has no such script: the bundle's CGI is the only thing that
+  printf 'Status: 404 Not Found\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n\r\n{"error":"unknown extra"}'   # answers for it, so this is the hook's one reply of its own
+}
+extras_request() {   # $1 = op. 0 = answered; 1 = not a bundle's request. Two shapes, both only for an
+  local name sub script rest h          # installed bundle (tc-extras' record AND its files on disk)
+  case "$1" in
+  extras%2[fF]*) set -- "$(printf '%s' "$1" | sed 's/%2[Ff]/\//g')" ;;   # as a browser encodes a slash
+  esac
+  case "$1" in
+  extras/*/cgi/*)
+    name=${1#extras/}; name=${name%%/*}
+    script=${1#extras/"$name"/cgi/}; rest=
+    case "$script" in */*) rest=/${script#*/}; script=${script%%/*} ;; esac
+    extras_name_ok "$name" && extras_word_ok "$script" && extra_path_ok "$rest" || { extras_404; return 0; }
+    extra_installed "$name" || { extras_404; return 0; }
+    h=$EXTRAS_LIB/$name/cgi/$script   # the bundle's own file, executable: never a link out of it
+    { [ -f "$h" ] && [ -x "$h" ] && [ ! -L "$h" ]; } || { extras_404; return 0; }
+    if extra_admin_op "$name" "$script" && ! admin_granted; then
+      emit '{"error":"admin","hint":"flip the side switch (60s)"}'; return 0
+    fi
+    # the request goes on untouched: QUERY_STRING as it came, the POST body still on stdin, PATH_INFO
+    # the path behind the script name. The script writes the whole response, headers first.
+    export PATH_INFO=$rest TC_EXTRA_NAME=$name TC_EXTRA_OP=$script
+    exec "$h" ;;
+  *.*)   # <name>.<op>: queued for the engine like any write op, which hands it to the bundle
+    name=${1%%.*}; sub=${1#*.}
+    extra_installed "$name" && extras_word_ok "$sub" || return 1
+    if extra_admin_op "$name" "$1" && ! admin_granted; then
+      emit '{"error":"admin","hint":"flip the side switch (60s)"}'; return 0
+    fi
+    enqueue "$1" && emit '{"ok":true,"queued":true}' ;;
+  *) return 1 ;;
+  esac
+  return 0
+}
+
+case "$op" in
+  admin.request)
+    if admin_granted; then emit '{"granted":true}'
+    else emit '{"granted":false,"hint":"flip the side switch (60s)"}'; fi ;;
+  tier.set)
+    raw=$(cat)
+    tier=$(printf '%s' "$raw" | jq -r '.tier // empty' 2>/dev/null || true)
+    if [ "$tier" = advanced ] && ! admin_granted; then
+      emit '{"error":"admin","hint":"flip the side switch (60s)"}'
+    else
+      enqueue_body "$op" "$raw" && emit '{"ok":true,"queued":true}'
+    fi ;;
+  wifi.password.set)
+    raw=$(cat)
+    pw=$(printf '%s' "$raw" | jq -r '.password // empty' 2>/dev/null || true)
+    n=$(printf '%s' "$pw" | wc -c | tr -d ' ')
+    if [ "$n" -lt 8 ] || [ "$n" -gt 63 ] || printf '%s' "$pw" | grep -q '[[:cntrl:]]'; then
+      emit '{"error":"password","hint":"Wi-Fi passwords must be 8–63 printable characters."}'
+    else
+      enqueue_body "$op" "$raw" && emit '{"ok":true,"queued":true}'
+    fi ;;
+  wifi.password.clear)
+    enqueue "$op" && emit '{"ok":true,"queued":true}' ;;
+  library.enable)
+    raw=$(cat)
+    if ! admin_granted; then
+      emit '{"error":"admin","hint":"flip the side switch (60s)"}'
+    else
+      shape=$(printf '%s' "$raw" | jq -r '
+        if type != "object" then "bad"
+        elif ((.device | type) != "string") then "bad"
+        elif ((.confirm | type) != "string") then "bad"
+        elif ((.size | type) != "number") or (.size <= 0) or (.size != (.size | floor)) then "bad"
+        elif (.password != null) and ((.password | type) != "string") then "bad"
+        else "ok" end' 2>/dev/null || echo bad)
+      device=$(printf '%s' "$raw" | jq -r '.device // empty' 2>/dev/null || true)
+      confirm=$(printf '%s' "$raw" | jq -r '.confirm // empty' 2>/dev/null || true)
+      pw=$(printf '%s' "$raw" | jq -r '.password // empty' 2>/dev/null || true)
+      case "$device" in sd[a-z]) dev_ok=1 ;; *) dev_ok=0 ;; esac
+      if [ -n "$pw" ] && ! media_password_valid "$pw"; then shape=bad; fi
+      if [ "$shape" = ok ] && [ "$dev_ok" = 1 ] && [ "$confirm" = erase ]; then
+        if [ -z "$pw" ]; then pw=$(media_gen_password); fi
+        body=$(printf '%s' "$raw" | jq -c --arg pw "$pw" '. + {password:$pw}' 2>/dev/null || true)
+        if [ -n "$body" ] && enqueue_body "$op" "$body"; then
+          emit "$(jq -cn --arg pw "$pw" '{ok:true,queued:true,password:$pw}')"
+        else
+          emit '{"error":"library","hint":"Could not queue library setup - try again."}'
+        fi
+      else
+        emit '{"error":"library","hint":"That USB stick request was not valid - reload and try again."}'
+      fi
+    fi ;;
+  library.disable|library.scan|library.rescan)
+    enqueue "$op" && emit '{"ok":true,"queued":true}' ;;
+  library.password)
+    raw=$(cat)
+    shape=$(printf '%s' "$raw" | jq -r '
+      if type != "object" then "bad"
+      elif ((.password | type) != "string") then "bad"
+      else "ok" end' 2>/dev/null || echo bad)
+    pw=$(printf '%s' "$raw" | jq -r '.password // empty' 2>/dev/null || true)
+    cur=$(printf '%s' "$raw" | jq -r '.current // empty' 2>/dev/null || true)
+    if [ "$shape" != ok ] || ! media_password_valid "$pw"; then
+      emit '{"error":"password","hint":"Family passwords must be 6-63 printable characters."}'
+    elif lib_password_set && ! admin_granted && ! lib_auth_ok && ! lib_current_ok "$cur"; then
+      emit '{"error":"auth","hint":"Enter the current family password or flip the side switch."}'
+    else
+      body=$(printf '%s' "$raw" | jq -c '{password:.password}' 2>/dev/null || true)
+      enqueue_body "$op" "$body" && emit '{"ok":true,"queued":true}'
+    fi ;;
+  library.dlna)
+    raw=$(cat)
+    ok=$(printf '%s' "$raw" | jq -r 'if type == "object" and ((.enabled | type) == "boolean") then "ok" else "bad" end' 2>/dev/null || echo bad)
+    if [ "$ok" = ok ]; then
+      body=$(printf '%s' "$raw" | jq -c '{enabled:.enabled}' 2>/dev/null)
+      enqueue_body "$op" "$body" && emit '{"ok":true,"queued":true}'
+    else
+      emit '{"error":"library","hint":"That DLNA request was not valid."}'
+    fi ;;
+  library.mkdir|library.rename|library.move|library.delete|library.playlist.save|library.playlist.delete)
+    raw=$(cat)
+    if ! lib_write_ok; then
+      emit '{"error":"auth","hint":"Enter the family password to change the library."}'
+    else
+      enqueue_body "$op" "$raw" && emit '{"ok":true,"queued":true}'
+    fi ;;
+  library.upload)
+    # Streams raw bytes to /srv/media/.travelcat/tmp (on the stick, never tmpfs),
+    # enforces 4 GiB/file, 256 MB free reserve and the 20k index cap before accepting.
+    if ! lib_write_ok; then
+      emit '{"error":"auth","hint":"Enter the family password to add files."}'
+      exit 0
+    fi
+    len=${CONTENT_LENGTH:-}
+    case "$len" in ''|*[!0-9]*) emit '{"error":"library","hint":"That upload had no size."}'; exit 0 ;; esac
+    qs=${QUERY_STRING:-}
+    qdir=$(printf '%s' "$qs" | sed -n 's/.*[?&]dir=\([^&]*\).*/\1/p'); [ -n "$qdir" ] || qdir=$(printf '%s' "$qs" | sed -n 's/^dir=\([^&]*\).*/\1/p')
+    qname=$(printf '%s' "$qs" | sed -n 's/.*[?&]name=\([^&]*\).*/\1/p'); [ -n "$qname" ] || qname=$(printf '%s' "$qs" | sed -n 's/^name=\([^&]*\).*/\1/p')
+    qdir=$(urldecode "$qdir"); qname=$(urldecode "$qname")
+    root=$(media_root 2>/dev/null || echo /srv/media)
+    if ! media_size_le "$len" 4294967296; then emit '{"error":"library","hint":"Files can be up to 4 GB."}'; exit 0; fi
+    if ! media_mounted_at_root 2>/dev/null; then emit '{"error":"library","hint":"Library is not ready right now."}'; exit 0; fi
+    if ! media_relpath_dir_ok "$qdir"; then emit '{"error":"library","hint":"That folder is not available."}'; exit 0; fi
+    if ! media_name_ok "$qname"; then emit '{"error":"library","hint":"That file name is not valid."}'; exit 0; fi
+    cnt=$(media_index_count 2>/dev/null || echo 0)
+    if [ "$cnt" -ge 20000 ]; then emit '{"error":"library","hint":"Library is full (20,000 files)."}'; exit 0; fi
+    free=$(media_free_bytes 2>/dev/null || echo 0)
+    if ! media_free_covers "$free" "$len" 268435456; then emit '{"error":"library","hint":"Storage full - delete something to make room."}'; exit 0; fi
+    tdir="$root/.travelcat/tmp"
+    [ -d "$tdir" ] || { emit '{"error":"library","hint":"Library is not ready right now."}'; exit 0; }
+    tmpbase="upload.$$.$(head -c 4 /dev/urandom 2>/dev/null | hexdump -v -e '/1 "%02x"' 2>/dev/null | tr -d ' \n')"
+    case "$tmpbase" in upload.*.*) ;; *) tmpbase="upload.$$.tmp" ;; esac
+    tmp="$tdir/$tmpbase"
+    if ! cat > "$tmp" 2>/dev/null; then rm -f "$tmp"; emit '{"error":"library","hint":"Could not save the file."}'; exit 0; fi
+    actual=$(wc -c < "$tmp" 2>/dev/null | tr -d ' ')
+    if [ "$actual" != "$len" ] || [ "$actual" -gt 4294967296 ]; then
+      rm -f "$tmp"; emit '{"error":"library","hint":"That upload was incomplete."}'; exit 0
+    fi
+    body=$(jq -cn --arg dir "$qdir" --arg name "$qname" --arg tmp "$tmpbase" --argjson size "$actual" '{dir:$dir,name:$name,tmp:$tmp,size:$size}' 2>/dev/null || true)
+    if [ -n "$body" ] && enqueue_body "$op" "$body"; then
+      emit '{"ok":true,"queued":true}'
+    else
+      rm -f "$tmp"; emit '{"error":"library","hint":"Could not queue the upload."}'
+    fi ;;
+  storage.enable)
+    raw=$(cat)
+    if ! admin_granted; then
+      emit '{"error":"admin","hint":"flip the side switch (60s)"}'
+    else
+      # image jq 1.8 aborts on qemu when test() reads stdin: shape-check without test(),
+      # then validate device/confirm in shell.
+      shape=$(printf '%s' "$raw" | jq -r '
+        if type != "object" then "bad"
+        elif ((.device | type) != "string") then "bad"
+        elif ((.confirm | type) != "string") then "bad"
+        elif ((.size | type) != "number") or (.size <= 0) or (.size != (.size | floor)) then "bad"
+        elif (.extras != null) and (((.extras | type) != "array") or ((.extras | map(select(. != "tailscale")) | length) != 0)) then "bad"
+        else "ok" end' 2>/dev/null || echo bad)
+      device=$(printf '%s' "$raw" | jq -r '.device // empty' 2>/dev/null || true)
+      confirm=$(printf '%s' "$raw" | jq -r '.confirm // empty' 2>/dev/null || true)
+      case "$device" in sd[a-z]) dev_ok=1 ;; *) dev_ok=0 ;; esac
+      if [ "$shape" = ok ] && [ "$dev_ok" = 1 ] && [ "$confirm" = erase ]; then
+        enqueue_body "$op" "$raw" && emit '{"ok":true,"queued":true}'
+      else
+        emit '{"error":"storage","hint":"That USB stick request was not valid — reload and try again."}'
+      fi
+    fi ;;
+  storage.disable)
+    enqueue "$op" && emit '{"ok":true,"queued":true}' ;;
+  extras.install|extras.remove|extras.connect|extras.disconnect)
+    raw=$(cat)
+    name=$(printf '%s' "$raw" | jq -r 'if type == "object" and (.name | type) == "string" then .name else empty end' 2>/dev/null || true)
+    case "$name" in
+    tailscale)
+      enqueue_body "$op" "$raw" && emit '{"ok":true,"queued":true}' ;;
+    *)
+      # any other extra comes from the private signed channel (tc-extras). Adding one asks an
+      # explicit confirm and no side-switch grant — what may be added is what tc-extras verified
+      # the signatures of; removing one needs neither.
+      if channel_extra_ok "$name" && [ "$op" = extras.install ]; then
+        confirm=$(printf '%s' "$raw" | jq -r '.confirm // empty' 2>/dev/null || true)
+        if [ "$confirm" != true ]; then emit '{"error":"extras","hint":"Confirm to add this extra."}'
+        else enqueue_body "$op" "$raw" && emit '{"ok":true,"queued":true}'; fi
+      elif channel_extra_ok "$name" && [ "$op" = extras.remove ]; then
+        enqueue_body "$op" "$raw" && emit '{"ok":true,"queued":true}'
+      else
+        emit '{"error":"extras","hint":"Unknown extra."}'
+      fi ;;
+    esac ;;
+  vpn.import)
+    enqueue "$op" && emit "{\"ok\":true,\"queued\":true,\"request_id\":\"$RID\"}" ;;
+  dns.set|network.join|network.forget|network.trust.set|network.scan|portal.check|walkthrough.done|rename|led.set|reboot|ota.check|ota.install|ota.auto|extras.check|blocklist.update|vpn.mullvad.setup|vpn.connect|vpn.disconnect|vpn.forget)
+    enqueue "$op" && emit '{"ok":true,"queued":true}' ;;
+  *)
+    # an installed extras bundle's own op or CGI (extras-hook.sh); anything else is unknown
+    if ! extras_request "$op"; then emit '{"error":"unknown op"}'; fi ;;
+esac
+exit 0

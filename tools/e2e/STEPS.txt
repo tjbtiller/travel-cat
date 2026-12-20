@@ -1,0 +1,91 @@
+Bench OTA end-to-end on unit A — the sequence (the scripts under this directory)
+
+Two copies of these scripts exist and are the same files: this one (the bench itself, untracked:
+STATE.env, channel/ and e2e/ state live here) and the one in the repo (tools/e2e), which looks
+for the bench in <checkout>/build/ota-staging. Run either from wherever the bench is.
+
+Everything below points the cat at a channel that only exists on this laptop
+(http://127.0.0.1:18081 — a static server here, carried onto the cat's loopback by a
+reverse ssh tunnel). Nothing is published or uploaded. Every step therefore puts the cat
+back on its own GitHub channel when it ends, aborts, or is signalled — unless the step is one
+whose job is to leave it on the bench (prep, check, negatives, install) and it ended well.
+
+  export TC_E2E_GO=yes                      # without it every script only explains itself
+  e2e/channel-up.sh                          # optional smoke: laptop server + tunnel, candidate reachable through it
+  e2e/run-e2e.sh prep                        # records the before-state, opens/verifies the tunnel, points the cat at the bench, arms the dead-man
+  e2e/run-e2e.sh check                       # the cat sees the candidate on offer (tc-ota check + tc-api)
+  e2e/run-e2e.sh negatives                   # signed-but-older, tampered, wrong-unit offers are all refused (pointers swapped, then undone)
+  e2e/run-e2e.sh install                     # baseline facts before the flash; POST ota.install through tc-api → download → sha256 → usign → sysupgrade -T → flash → reboot
+  e2e/run-e2e.sh after       after the reboot: facts compared with the pre-install baseline, update confirmed by the post-boot health check,
+                             the owner key list is the image's and a real login answers; then restores + asserts
+
+  e2e/run-e2e.sh owner-login # read-only, on its own: every owner key the cat carries with a private half on this laptop logs in
+                             # for real — a fresh BatchMode ssh per key must answer `ok` (after and reflash.sh run it too)
+  e2e/run-e2e.sh status      # read-only: the cat's facts + tc-ota health/status
+  e2e/health.sh                              # read-only look at the cat: uptime, services, boot timeline, kernel tail (or `health.sh run '<cmd>'`, `health.sh grep PATTERN N`)
+  e2e/reflash.sh <image>                     # manual cable-path sysupgrade over ssh keeping settings (not the updater); waits for the reboot
+  e2e/run-e2e.sh assert-restored             # the proof, run before reporting: the cat is on its baked channel and the laptop left nothing behind
+  e2e/teardown.sh                            # the manual restore — idempotent, safe without a prep, owner SSH key
+
+How the cat is protected (three layers, each usable alone)
+
+  1. Script traps. Every step traps INT, TERM and EXIT. The default at exit is that the cat goes
+     back: its own ota_url / ota_channel as recorded by prep, the dead-man line removed, tunnel
+     and server closed. If the cat cannot be reached at that moment the restore is recorded in
+     e2e/.restore-pending and said loudly; the next entry point (any step, teardown.sh,
+     assert-restored) restores before doing anything else. A step that already put the cat back
+     does not "fail" at it again on a later non-zero exit.
+  2. Dead-man cron line on the cat (tc-e2e-deadman). prep writes it; it removes the bench
+     address at the deadline (TC_E2E_DEADLINE_S, default 3 h) and removes itself. It uses absolute
+     tool paths because cron jobs do not get the login PATH. It is the only layer that survives
+     SIGKILL of the laptop scripts and the OTA reboot (/etc/crontabs/root is kept).
+  3. assert-restored / teardown.sh — idempotent, usable at any time, the thing to run and to
+     quote in a report.
+
+Reading `install`
+
+  The cat's facts are captured as a baseline immediately before the flash (e2e/.before-install;
+  `after` compares the facts it reads then against this, so the build must have changed to the
+  candidate while the config/identity keys stayed). First a no-risk check: `sysupgrade -b -` on
+  the cat (the settings backup a real flash writes first; sysupgrade -T never does that step).
+  If a flash from an earlier try already landed (the cat runs the candidate) `install` says so and
+  stops without asking again; if one is under way (pending to the candidate / installing /
+  settling, or the cat is away at the start) it watches that flash instead of POSTing again.
+  Otherwise, per try: the admin token touched by hand (harmless on this build, where a signed
+  install needs no grant; an older image on the cat still refuses the POST without it), the POST, and one
+  clock watching the cat with a portable probe (`nc -z` on 22, or HTTP :80; never bash /dev/tcp
+  alone). A real flash + reboot keeps the cat away for minutes; a Wi-Fi link flap only for
+  seconds. Away ≥ 45 s and back = the flash happened, confirmed over ssh/uptime (run `after`).
+  Back sooner = it asks the cat: still working → watches on; "the update file did not match"
+  (download not whole — a flap mid-download) → nothing was flashed, it tries again, up to
+  TC_E2E_INSTALL_TRIES (6) times; any other refusal → FAIL. If the cat stays away > 12 min:
+  recovery is docs/OTA.md §10, then e2e/teardown.sh.
+  What the cat said is captured on this laptop while it happens — the cat's own log is on tmpfs
+  and gone after a reboot: logs/install-*.log (logread) and logs/updater-*.log (tc-ota's log:
+  curl's error, "Commencing upgrade", sysupgrade's own message). Quote them, do not guess.
+
+Practical
+
+  - Use the ethernet cable between the laptop and the cat's LAN port if the Wi-Fi link flaps;
+    the whole image travels through the ssh tunnel and a flap cuts it.
+  - Do not edit anything under e2e/ while a step is running (bash reads scripts incrementally):
+      pgrep -af 'e2e/run-e2e.sh|e2e/channel-up.sh|e2e/teardown.sh'
+  - Do not run e2e/channel-down.sh by hand: it closes the live ssh master and the server.
+  - State lives in e2e/ (gitignored): .before (facts), .before-uci (the cat's own channel settings),
+    .on-bench (the cat is on the bench right now), .restore-pending, logs/. Facts print only
+    digests, never keys or hashes.
+  - Which key logs in is written nowhere: the bench offers every key of the bench tree's owner list
+    ($TC_E2E_WORKTREE/files/etc/travelcat/owner-ssh.pubkey, default ~/Projects/travel-cat.ota-e2e)
+    whose private half is in ~/.ssh, and nothing else. The image's dropbear verifies RSA only, and
+    the owner's RSA key is not one of OpenSSH's default identities — so after a change to the list:
+    move the bench tree, stage again, and `e2e/run-e2e.sh owner-login` is the proof. A flashed cat
+    is reached with `ssh -i ~/.ssh/id_rsa_tc root@192.168.77.1` (FLASH-CHEAT §4).
+  - The static server is a transient user unit (systemd-run --user, tc-e2e-channel-<port>): no
+    job control of any shell can kill it; stop_server / channel-down.sh end it.
+  - The simulated proof of all of this:  e2e/selftest-abort.sh   (a copy of the bench on a free
+    18xxx port, the staged baseline image in a sandbox as the cat, a stand-in ssh; it cannot
+    reach unit A). ≈2–4 min. Run it after any change here.
+
+State at the time of writing: candidate v202612182233 (build_id 202612182233, tree 3bd0c40),
+baseline v202612182232 (restaged 2026-12-18; selftest 50/0); see build/ota-staging/STATE.env.
+A rebuilt baseline on the unit means: stage again.

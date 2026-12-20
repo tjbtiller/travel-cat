@@ -1,0 +1,1630 @@
+#!/bin/sh
+# tc-state — Travel Cat's network engine (DESIGN §2.3, §3).
+#
+# One long-running process (procd service, /etc/init.d/tc-state) that is the ONLY writer of
+#   /var/run/travelcat/state.json   the single truth the CGI/PWA, the LED and diagnostics read
+#   the white status LED            /sys/class/leds/white:* (the red power LED is never touched)
+#   dnsmasq's forwarders, the https-dns-proxy instance and its config
+#   /etc/config/travelcat           the settings the PWA changes
+# and the ONLY consumer of the action spool /var/run/travelcat/cmd/ that tc-api appends to.
+# The engine owns dnsmasq because nothing else may: a profile switch racing the captive-portal
+# dance is how a travel router ends up "connected" with no DNS (DESIGN §3.1, §9).
+#
+# Usage: tc-state         one pass every $TICK seconds, forever
+#        tc-state drain   consume the action spool once and exit (no network, no LED)
+#
+# Time is seconds since boot (/proc/uptime), so NTP jumps cannot move it. The intervals are the
+# design's; tools/simulate-tcstate.sh shortens them through the environment.
+# BusyBox on this image sleeps in whole seconds only, which is why the blink patterns run in ucode.
+
+RUN=/var/run/travelcat
+UI=$RUN/ui/active                    # touched by tc-api (unprivileged) on every state read (same marker tc-ota uses)
+SPOOL=$RUN/cmd
+STATE=$RUN/state.json
+NETWORKS=$RUN/networks.json
+TOKEN=$RUN/admin.token
+
+TICK=${TC_TICK:-2}                  # seconds between passes; state.json is rewritten every pass
+JOIN_TIMEOUT=${TC_JOIN_TIMEOUT:-40} # seconds a user-requested join may take before fallback to travelmate
+OVERLAY_REBOOT_AFTER=${TC_OVERLAY_REBOOT_AFTER:-90}  # extroot yanked: grace before self-heal reboot
+OVERLAY_UI_IDLE=${TC_OVERLAY_UI_IDLE:-900}           # app used in the last 15 min: keep banner, wait for idle before restarting
+DNS_TICK=${TC_DNS_TICK:-1}          # DNS worker loop (its own process: proxy/dnsmasq restarts take ~15 s)
+PROBE_EVERY=${TC_PROBE_EVERY:-60}   # captive probe while ASSOCIATED/ONLINE; every pass while PORTAL
+DOH_EVERY=${TC_DOH_EVERY:-60}       # DoH watchdog while ONLINE
+SCAN_CACHE=${TC_SCAN_CACHE:-60}     # picker scans run ONLY on request (network.scan); results this fresh are reused
+
+CAPTIVE_URL='http://captive.apple.com/hotspot-detect.html'   # the endpoint iOS itself uses
+DOH_PORT=5353
+DOH_QUERY='AAABAAABAAAAAAAAB2V4YW1wbGUDY29tAAABAAE'           # example.com A, RFC 8484 GET
+DNSMASQ='dhcp.@dnsmasq[0]'
+# one https-dns-proxy instance: the active profile, on 127.0.0.1:$DOH_PORT (DESIGN §3)
+DOHCFG=https-dns-proxy.travelcat
+NL='
+'
+
+# white status LED, DESIGN §2.3 table — milliseconds, alternating on/off
+LED_PAT_OFFLINE='150,150,150,2550'    # slow double-blink, every 3 s
+LED_PAT_ASSOCIATED='1000,1000'        # breathing (slow pulse); a gpio-led cannot dim, so a slow blink
+LED_PAT_PORTAL='100,100,100,1700'     # quick double-blink, every 2 s
+LED_PAT_UPDATE='150,150'              # rapid blink while tc-ota flashes a firmware update
+BLINK_SRC='import * as fs from "fs";
+let led = "@LED@", on = "@ON@", pat = [@PAT@];
+for (let i = 0; ; i = (i + 1) % length(pat)) {
+	fs.writefile(led, (i % 2 == 0) ? on : "0");
+	sleep(pat[i] / 1000);
+}'
+
+# ---- state ---------------------------------------------------------------------------------------------
+state=OFFLINE uplink_ssid="" portal_url="" profile=adguard degraded=0 led_night=0 iface=trm_wwan cat_name=""
+tier=simple family_name="" walkthrough_done=0
+UP=0 probe_at=0 force_probe=1 miss=0 portal_seen="" doh_at=0 doh_fail=0 doh_ok=0 doh_on=0 dns_cur=""
+scan_at=0 obs_last="" obs_assoc=0 obs_ipv4=0 obs_ssid="" upd_running=0
+joining="" join_at=0 tm_stopped=0 dns_worker_pid="" overlay_bad_since=0
+LED="" LED_ON=255 led_cur="" blink_pid=""
+# trust + DNS blocklist (DESIGN §4): protection = strict | lenient | paused
+uplink_trusted="" protection=paused block_source=off block_entries=0 dns_dirty=0
+block_updated=0 block_busy=0 block_error=""
+# AP security (user's own Wi-Fi password; the key never leaves /etc/config/wireless) + physical admin grant
+wifi_password_set=0 wifi_password_rev=0 admin_unlocked=0 admin_seconds_left=0
+# VPN (vpn.sh): active profile id, connection flags, bring-up throttle / connect timeout
+vpn_active_id_cur="" vpn_connected=0 vpn_up=0 vpn_bring_at=0 vpn_bring_id=""
+vpn_state=off vpn_connect_at=0 vpn_connect_id="" vpn_failed_id=""
+# Storage / extras (storage.sh): uci flags cached in read_cfg; probe refreshes st_* every tick
+storage_enabled=0 tailscale_enabled=0 tailscale_boot_reconnect=0 storage_spawned=0
+# Library (media.sh): probe refreshed every tick; sync worker triggered on state edges
+media_sync_sig=""
+
+# shellcheck source=/dev/null
+. /usr/share/libubox/jshn.sh
+# shellcheck source=/dev/null
+[ -r /usr/lib/travelcat/vpn.sh ] && . /usr/lib/travelcat/vpn.sh
+# shellcheck source=/dev/null
+. /usr/lib/travelcat/storage.sh
+# shellcheck source=/dev/null
+. /usr/lib/travelcat/media.sh
+# installed extras bundles: their engine.sh and ops (extras-hook.sh, docs/OTA.md §5.1)
+# shellcheck source=/dev/null
+[ -r /usr/lib/travelcat/extras-hook.sh ] && . /usr/lib/travelcat/extras-hook.sh
+
+log() { logger -t tc-state "$*"; }
+now() { read -r UP _ < /proc/uptime; UP=${UP%%.*}; }
+# Same UI-idle law as tc-ota (its UI_IDLE): the app touches $UI on each state read, so a user
+# with the PWA open is never rebooted out from under them; the banner tells them to restart.
+ui_quiet() {
+	[ -e "$UI" ] || return 0
+	[ $(( $(date +%s) - $(date -r "$UI" +%s 2>/dev/null || echo 0) )) -ge "$OVERLAY_UI_IDLE" ]
+}
+
+# ---- DNS profiles (DESIGN §3) ---------------------------------------------------------------------------
+# name -> DoH endpoint | plain servers. 'router' has no entry: it means DHCP-learned DNS.
+profile_info() {
+	case "$1" in
+	adguard)    echo 'https://dns.adguard-dns.com/dns-query|94.140.14.14,94.140.15.15' ;;
+	cloudflare) echo 'https://cloudflare-dns.com/dns-query|1.1.1.1,1.0.0.1' ;;
+	google)     echo 'https://dns.google/dns-query|8.8.8.8,8.8.4.4' ;;
+	quad9)      echo 'https://dns.quad9.net/dns-query|9.9.9.9,149.112.112.112' ;;
+	esac
+}
+profile_ok() {
+	case "$1" in adguard|cloudflare|google|quad9|router) return 0 ;; esac
+	return 1
+}
+
+# ---- probes ---------------------------------------------------------------------------------------------
+# -> PROBE = ok | portal | unreach, portal_seen = where the network sent us instead (DESIGN §2.2)
+probe() {
+	local out
+	PROBE=unreach portal_seen=""
+	out=$(curl -s -m 5 -o "$RUN/probe.body" -w '%{http_code} %{redirect_url}' "$CAPTIVE_URL") || return 0
+	portal_seen=${out#* }
+	if [ "${out%% *}" = 200 ] && [ -z "$portal_seen" ] && grep -q 'Success' "$RUN/probe.body" 2>/dev/null; then
+		PROBE=ok
+	else
+		PROBE=portal
+		[ -n "$portal_seen" ] || portal_seen=$CAPTIVE_URL
+	fi
+}
+
+doh_ok() {   # $1 = profile: does its DoH endpoint answer a real query? Asked at the plain IP directly,
+	local info url host ip   # so the answer does not depend on which DNS dnsmasq is on right now.
+	info=$(profile_info "$1")
+	url=${info%%|*} host=${url#https://} host=${host%%/*} ip=${info#*|} ip=${ip%%,*}
+	[ "$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H 'accept: application/dns-message' \
+		--resolve "$host:443:$ip" "https://$host/dns-query?dns=$DOH_QUERY")" = 200 ]
+}
+
+admin_left() {   # seconds left on the 60 s grant (0 = locked / expired)
+	[ -f "$TOKEN" ] || { echo 0; return; }
+	local m age
+	m=$(date -r "$TOKEN" +%s 2>/dev/null || echo 0)
+	age=$(( $(date +%s) - m ))
+	[ "$age" -lt 0 ] && age=0
+	if [ "$age" -le 60 ]; then echo $((60 - age)); else echo 0; fi
+}
+
+admin_granted() {   # the side-switch handler touches $TOKEN; a grant is 60 s old at most (DESIGN §4)
+	[ "$(admin_left)" -gt 0 ]
+}
+
+ap_ifaces() {   # wifi-iface sections in AP mode, on both radios
+	local s
+	for s in $(uci -q show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.]*\)=wifi-iface$/\1/p'); do
+		[ "$(uci -q get "wireless.$s.mode")" = ap ] && printf '%s\n' "$s"
+	done
+}
+
+wifi_password_read() {   # publish AP security truth + admin grant without exposing any secret
+	local dump line cur="" mode="" enc="" key="" ap=0 psk=0
+	# One `uci show` per tick: per-option uci processes are too slow on the MIPS/ash target.
+	dump=$(uci -q show wireless 2>/dev/null)
+	while IFS= read -r line; do
+		case "$line" in
+		wireless.*=wifi-iface)
+			if [ -n "$cur" ] && [ "$mode" = ap ]; then
+				ap=$((ap + 1))
+				[ "$enc" = psk2 ] && [ -n "$key" ] && psk=$((psk + 1))
+			fi
+			cur=${line#wireless.}; cur=${cur%%=*}; mode="" enc="" key=""
+			;;
+		"wireless.$cur.mode="*) mode=${line#*=}; mode=${mode#\'}; mode=${mode%\'} ;;
+		"wireless.$cur.encryption="*) enc=${line#*=}; enc=${enc#\'}; enc=${enc%\'} ;;
+		"wireless.$cur.key="*) key=${line#*=}; key=${key#\'}; key=${key%\'} ;;
+		esac
+	done <<EOF
+$dump
+EOF
+	if [ -n "$cur" ] && [ "$mode" = ap ]; then
+		ap=$((ap + 1))
+		[ "$enc" = psk2 ] && [ -n "$key" ] && psk=$((psk + 1))
+	fi
+	[ "$ap" -gt 0 ] && [ "$psk" = "$ap" ] && wifi_password_set=1 || wifi_password_set=0
+	admin_seconds_left=$(admin_left)
+	[ "$admin_seconds_left" -gt 0 ] && admin_unlocked=1 || admin_unlocked=0
+}
+
+# ---- DNS enforcement ------------------------------------------------------------------------------------
+dnsmasq_apply() {   # $1 = noresolv ('' or 1), $2 = forwarders; both empty = DHCP-learned DNS (resolvfile)
+	uci -q delete "$DNSMASQ".noresolv
+	uci -q delete "$DNSMASQ".server
+	[ -z "$1" ] || uci set "$DNSMASQ".noresolv="$1"
+	local s
+	# shellcheck disable=SC2086   # one forwarder per word: the splitting is the point
+	for s in $2; do uci add_list "$DNSMASQ".server="$s"; done
+	uci commit dhcp
+	# Bench 2026-12-18: on first boot after flashing, `reload` left dnsmasq serving its
+	# pre-address config (dig travel.cat -> REFUSED until a manual restart). restart re-execs
+	# dnsmasq from the regenerated CONFIGFILE so committed records always take effect.
+	/etc/init.d/dnsmasq restart >/dev/null 2>&1
+}
+
+doh_start() {   # $1 = profile. Same command again is a no-op, a changed endpoint restarts the instance.
+	local info url boot
+	info=$(profile_info "$1")
+	url=${info%%|*} boot=${info#*|}
+	if [ "$url" != "$(uci -q get $DOHCFG.resolver_url)" ] || [ "$boot" != "$(uci -q get $DOHCFG.bootstrap_dns)" ]; then
+		uci set $DOHCFG=https-dns-proxy
+		uci set $DOHCFG.resolver_url="$url"
+		uci set $DOHCFG.bootstrap_dns="$boot"
+		uci set $DOHCFG.listen_addr=127.0.0.1
+		uci set $DOHCFG.listen_port="$DOH_PORT"
+		uci commit https-dns-proxy
+	fi
+	/etc/init.d/https-dns-proxy start >/dev/null 2>&1
+	doh_on=1
+}
+
+doh_stop() {
+	[ "$doh_on" = 1 ] || return 0
+	/etc/init.d/https-dns-proxy stop >/dev/null 2>&1
+	doh_on=0
+}
+
+dns_assert() {   # the portal-vs-privacy dance (DESIGN §3.1) and the degraded fallback (§3.2),
+	local want=dhcp   # re-asserted whenever the answer changes
+	[ "$state" = ONLINE ] && [ "$profile" != router ] && [ "$degraded" = 0 ] && want="doh:$profile"
+	if [ "$want" = "$dns_cur" ] && [ "$dns_dirty" = 0 ]; then return 0; fi
+	if [ "$want" != "$dns_cur" ]; then
+		case $want in
+		dhcp)
+			dnsmasq_apply '' ''   # DHCP DNS first, then the proxy goes: dnsmasq never points at a dead listener
+			doh_stop
+		;;
+		doh:*)
+			# An encrypted profile is only switched in once its endpoint has answered; otherwise the
+			# network's DNS carries on and the chip says so.
+			if doh_ok "$profile"; then
+				doh_start "$profile"
+				dnsmasq_apply 1 "127.0.0.1#$DOH_PORT"
+			else
+				degraded=1 doh_fail=0 doh_ok=0
+				log "private DNS unreachable: using the network's DNS"
+				want=dhcp
+				dnsmasq_apply '' ''
+				doh_stop
+			fi
+			doh_at=$UP
+		;;
+		esac
+		dns_cur=$want
+	else
+		# forwarders unchanged; only the blocklist link changed — restart dnsmasq once
+		case $want in
+		dhcp) dnsmasq_apply '' '' ;;
+		doh:*) dnsmasq_apply 1 "127.0.0.1#$DOH_PORT" ;;
+		esac
+	fi
+	dns_dirty=0
+}
+
+# ---- saved-network trust + DNS blocklist (DESIGN §4) -------------------------------------------------
+# Trusted = home network: lenient (blocklist paused, max speed). Untrusted (default) =
+# strict (full Hagezi Pro blocklist from RAM, bundled fallback while downloading).
+# Only ONLINE applies a profile; portals/offline/associated pause the blocklist so a
+# captive portal's own domains can never be blocked.
+net_saved_section() {   # $1 = ssid -> section name in travelcat (config saved)
+	local s
+	for s in $(uci -q show travelcat 2>/dev/null | sed -n 's/^travelcat\.\([^.]*\)=saved$/\1/p'); do
+		[ "$(uci -q get "travelcat.$s.ssid")" = "$1" ] && { echo "$s"; return 0; }
+	done
+	return 1
+}
+net_trusted() {   # $1 = ssid: 0 unless a saved record says trusted=1
+	local s
+	s=$(net_saved_section "$1") || return 1
+	[ "$(uci -q get "travelcat.$s.trusted")" = 1 ]
+}
+net_save_ensure() {   # $1 = ssid; create the record untrusted if absent
+	local s
+	s=$(net_saved_section "$1") && return 0
+	s=$(uci add travelcat saved)
+	uci set "travelcat.$s.ssid=$1"
+	uci set "travelcat.$s.trusted=0"
+	cfg_commit
+}
+net_save_remove() {   # $1 = ssid
+	local s
+	s=$(net_saved_section "$1") || return 0
+	uci -q delete "travelcat.$s"
+	cfg_commit
+}
+
+trust_eval() {
+	if [ -n "$uplink_ssid" ] && net_trusted "$uplink_ssid"; then uplink_trusted=1; else uplink_trusted=0; fi
+	[ -n "$uplink_ssid" ] || uplink_trusted=""
+	if [ "$state" = ONLINE ]; then
+		if [ "$uplink_trusted" = 1 ]; then protection=lenient; else protection=strict; fi
+	else
+		protection=paused
+	fi
+}
+
+block_live_valid() { [ -s "$RUN/blocklist.entries" ] && [ -s "$RUN/blocklist.live" ]; }
+block_read_status() {   # tc-blocklist's status file -> block_busy / block_updated / block_error
+	local k v
+	block_updated=0 block_busy=0 block_error=""
+	[ -f "$RUN/blocklist.status" ] || return 0
+	while IFS='=' read -r k v; do
+		case $k in
+		busy) case ${v:-0} in 1) block_busy=1 ;; *) block_busy=0 ;; esac ;;
+		last_success) case ${v:-0} in ''|*[!0-9]*) block_updated=0 ;; *) block_updated=$v ;; esac ;;
+		last_error) block_error=${v:-} ;;
+		esac
+	done < "$RUN/blocklist.status"
+}
+block_kick_update() {
+	[ -x /usr/bin/tc-blocklist ] || return 0
+	local now_s last=0
+	now_s=$(date +%s)
+	[ -f "$RUN/blocklist.try" ] && read -r last _ < "$RUN/blocklist.try"
+	case $last in ''|*[!0-9]*) last=0 ;; esac
+	[ $((now_s - last)) -ge 600 ] || return 0
+	echo "$now_s" > "$RUN/blocklist.try"
+	/usr/bin/tc-blocklist mark-busy >/dev/null 2>&1   # busy shows in the next state before the child starts
+	( /usr/bin/tc-blocklist update ) >/dev/null 2>&1 &
+}
+block_apply() {
+	local want=off cur=off flag=0 src=""
+	block_read_status
+	case $protection in
+	strict)
+		if block_live_valid; then
+			want=live
+		else
+			[ -s "$RUN/blocklist.fallback" ] || /usr/bin/tc-blocklist fallback >/dev/null 2>&1
+			[ -s "$RUN/blocklist.fallback" ] && want=fallback
+			block_kick_update
+		fi
+	;;
+	esac
+	[ -f "$RUN/block.mode" ] && read -r cur _ < "$RUN/block.mode"
+	[ -f "$RUN/blocklist.new" ] && { flag=1; rm -f "$RUN/blocklist.new"; }
+	if [ "$want" != "$cur" ] || { [ "$want" = live ] && [ "$flag" = 1 ]; }; then
+		mkdir -p /tmp/dnsmasq.d
+		if [ "$want" = off ]; then
+			rm -f /tmp/dnsmasq.d/travelcat-block
+		else
+			if [ "$want" = live ]; then src="$RUN/blocklist.live"; else src="$RUN/blocklist.fallback"; fi
+			rm -f "/tmp/.tc-block.$$"
+			if ln "$src" "/tmp/.tc-block.$$" 2>/dev/null; then
+				mv -f "/tmp/.tc-block.$$" /tmp/dnsmasq.d/travelcat-block
+			else
+				rm -f "/tmp/.tc-block.$$"
+				cp "$src" /tmp/dnsmasq.d/travelcat-block || want=off
+			fi
+			[ "$want" = off ] || chmod 644 /tmp/dnsmasq.d/travelcat-block 2>/dev/null
+		fi
+		echo "$want" > "$RUN/block.mode"
+		dns_dirty=1
+		log "blocklist: $want"
+	fi
+	block_source=$want
+	case $want in
+	live) block_entries=$(cat "$RUN/blocklist.entries" 2>/dev/null) ;;
+	fallback) block_entries=$(cat "$RUN/blocklist.fallback.entries" 2>/dev/null) ;;
+	*) block_entries=0 ;;
+	esac
+	case $block_entries in ''|*[!0-9]*) block_entries=0 ;; esac
+}
+
+doh_watch() {   # DESIGN §3.2 — two consecutive failures fall back, two recoveries come back
+	[ "$state" = ONLINE ] && [ "$profile" != router ] || return 0
+	local due=0
+	[ $((UP - doh_at)) -ge "$DOH_EVERY" ] && due=1
+	[ "$UP" -gt "$doh_at" ] || due=0   # a change is confirmed on the next pass, not next minute
+	if [ "$degraded" = 1 ]; then [ "$doh_ok" -gt 0 ] && due=1; else [ "$doh_fail" -gt 0 ] && due=1; fi
+	[ "$due" = 1 ] || return 0
+	doh_at=$UP
+	if doh_ok "$profile"; then
+		doh_fail=0
+		if [ "$degraded" = 1 ]; then
+			doh_ok=$((doh_ok + 1))
+			if [ "$doh_ok" -ge 2 ]; then
+				degraded=0 doh_ok=0
+				log "private DNS is back: '$profile' re-asserted"
+			fi
+		fi
+	else
+		doh_ok=0 doh_fail=$((doh_fail + 1))
+		if [ "$degraded" = 0 ] && [ "$doh_fail" -ge 2 ]; then
+			degraded=1 doh_fail=0
+			log "private DNS unreachable: using the network's DNS"
+		fi
+	fi
+	dns_assert
+}
+
+# ---- LED renderer ---------------------------------------------------------------------------------------
+led_find() {   # white:status on the TR1200; a board without one simply has no status LED
+	LED=""
+	for LED in /sys/class/leds/white:*; do [ -d "$LED" ] && break; LED=""; done
+	[ -z "$LED" ] || LED_ON=$(cat "$LED/max_brightness" 2>/dev/null)
+	case "$LED_ON" in ''|*[!0-9]*) LED_ON=255 ;; esac
+}
+
+kill_blinker() {
+	[ -n "$blink_pid" ] || return 0
+	kill "$blink_pid" 2>/dev/null
+	wait "$blink_pid" 2>/dev/null
+	blink_pid=""
+}
+
+led_blink() {   # $1 = on,off,… milliseconds; a background process, so a pattern never blocks the loop
+	kill_blinker
+	[ -n "$LED" ] || return 0
+	local src=$BLINK_SRC
+	# BusyBox ash pattern substitution
+	# shellcheck disable=SC3060
+	src=${src//@LED@/$LED/brightness}
+	# shellcheck disable=SC3060
+	src=${src//@ON@/$LED_ON}
+	# shellcheck disable=SC3060
+	src=${src//@PAT@/$1}
+	( exec ucode -e "$src" ) >/dev/null 2>&1 &
+	blink_pid=$!
+}
+
+led_render() {   # the DESIGN §2.3 table; night mode wins (LED off, the state stays in the PWA)
+	local want=$state pat
+	[ "$upd_running" = 1 ] && want=UPDATE
+	[ "$led_night" = 1 ] && want=NIGHT
+	[ "$want" = "$led_cur" ] && return 0
+	led_cur=$want
+	echo "$want" > "$RUN/led.mode"
+	[ -n "$LED" ] || return 0
+	case $want in
+	ONLINE) kill_blinker; echo "$LED_ON" > "$LED/brightness" ;;
+	NIGHT) kill_blinker; echo 0 > "$LED/brightness" ;;
+	*)
+		case $want in
+		OFFLINE) pat=$LED_PAT_OFFLINE ;;
+		ASSOCIATED) pat=$LED_PAT_ASSOCIATED ;;
+		PORTAL) pat=$LED_PAT_PORTAL ;;
+		*) pat=$LED_PAT_UPDATE ;;
+		esac
+		led_blink "$pat"
+	;;
+	esac
+}
+
+# ---- what the world looks like --------------------------------------------------------------------------
+read_cfg() {
+	profile=$(uci -q get travelcat.config.dns_profile)
+	profile_ok "$profile" || profile=adguard
+	led_night=$(uci -q get travelcat.config.led_night)
+	case "$led_night" in 1) led_night=1 ;; *) led_night=0 ;; esac
+	tier=$(uci -q get travelcat.config.tier)
+	case "$tier" in simple|basic|advanced) ;; *) tier=simple ;; esac
+	family_name=$(uci -q get travelcat.config.family_name)
+	walkthrough_done=$(uci -q get travelcat.config.walkthrough_done)
+	[ "$walkthrough_done" = 1 ] && walkthrough_done=1 || walkthrough_done=0
+	wifi_password_rev=$(uci -q get travelcat.config.wifi_password_rev)
+	case "$wifi_password_rev" in ''|*[!0-9]*) wifi_password_rev=0 ;; esac
+	wifi_password_read
+	iface=$(uci -q get travelmate.global.trm_iface)
+	iface=${iface:-trm_wwan}
+	storage_enabled=$(uci -q get travelcat.config.storage_enabled)
+	case "$storage_enabled" in 1) ;; *) storage_enabled=0 ;; esac
+	tailscale_enabled=$(uci -q get travelcat.config.tailscale)
+	case "$tailscale_enabled" in 1) ;; *) tailscale_enabled=0 ;; esac
+}
+
+observe() {   # -> obs_assoc (associated at L2?), obs_ipv4 (a lease?), obs_ssid
+	local sta ifname sig st
+	obs_assoc=0 obs_ipv4=0 obs_ssid=""
+	sta=$(ubus -t 2 -S call network.wireless status 2>/dev/null |
+		jsonfilter -ql1 -e '@.*.interfaces[@.config.mode="sta"].ifname' -e '@.*.interfaces[@.config.mode="sta"].config.ssid')
+	case "$sta" in ?*"$NL"?*) ifname=${sta%%"$NL"*} ;; *) return 0 ;; esac   # no live station
+	sig=$(ubus -t 2 -S call iwinfo info "{\"device\":\"$ifname\"}" 2>/dev/null | jsonfilter -ql1 -e '@.signal')
+	case "$sig" in ''|*[!0-9-]*) return 0 ;; esac
+	[ "$sig" -ge -120 ] 2>/dev/null || return 0   # an unassociated station reports no usable signal
+	obs_assoc=1 obs_ssid=${sta#*"$NL"}
+	st=$(ubus -t 2 -S call "network.interface.$iface" status 2>/dev/null |
+		jsonfilter -q -e '@.up' -e '@["ipv4-address"][0].address')
+	case "$st" in "true$NL"?*) obs_ipv4=1 ;; esac
+}
+
+scan_now() {   # refresh the picker's list from the radios, in the background: a scan takes seconds
+	# ON DEMAND ONLY: on this mt76 radio a scan kicks associated clients off BOTH APs, so a blind
+	# periodic loop offline disconnects users every cycle. Only an explicit network.scan request
+	# reaches here, and results younger than SCAN_CACHE are reused.
+	[ -f "$RUN/scan.running" ] && return 0
+	now
+	[ $((UP - scan_at)) -ge "$SCAN_CACHE" ] || return 0
+	scan_at=$UP
+	touch "$RUN/scan.running"
+	( d=$RUN/scan.$$
+	rm -rf "$d"; mkdir -p "$d"
+	# per radio: ssid, signal, whether any encryption is on. Two passes on purpose: jq 1.8 aborts on
+	# input_filename under --slurp. Then one entry per SSID: strongest hit, four bars, best radio.
+	for r in $(uci show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.]*\)=wifi-device$/\1/p'); do
+		ubus -t 30 -S call iwinfo scan "{\"device\":\"$r\"}" 2>/dev/null |
+			jq -c --arg r "$r" '[.results[]? | select((.ssid // "") != "")
+				| {ssid, signal, radio: $r, locked: (.encryption.enabled // false)}]' > "$d/$r.list" 2>/dev/null ||
+			rm -f "$d/$r.list"
+	done
+	echo '[]' > "$d/none.list"
+	jq -sc 'add | group_by(.ssid) | sort_by(-.[0].signal)
+		| map(max_by(.signal) | {ssid, bars: (if .signal >= -60 then 4 elif .signal >= -72 then 3
+		     elif .signal >= -82 then 2 else 1 end), locked, radio})' "$d"/*.list > "$d/networks.json" 2>/dev/null &&
+		mv -f "$d/networks.json" "$NETWORKS"
+	rm -rf "$d" "$RUN/scan.running" ) >/dev/null 2>&1 &
+}
+
+# ---- the state file -------------------------------------------------------------------------------------
+publish() {   # written whole or not at all (rename): no reader ever sees half a file
+	json_init
+	json_add_string state "$state"
+	if [ -n "$uplink_ssid" ]; then json_add_string uplink_ssid "$uplink_ssid"; else json_add_null uplink_ssid; fi
+	if [ -n "$portal_url" ]; then json_add_string portal_url "$portal_url"; else json_add_null portal_url; fi
+	json_add_string dns_profile "$profile"
+	json_add_boolean dns_degraded "$degraded"
+	json_add_int uptime "$UP"
+	if [ -n "$cat_name" ]; then json_add_string cat "$cat_name"; else json_add_null cat; fi
+	if [ -n "$joining" ]; then json_add_string joining "$joining"; else json_add_null joining; fi
+	json_add_string tier "$tier"
+	json_add_boolean led_night "$led_night"
+	if [ -n "$family_name" ]; then json_add_string family_name "$family_name"; else json_add_null family_name; fi
+	json_add_boolean walkthrough_done "$walkthrough_done"
+	json_add_boolean wifi_password_set "$wifi_password_set"
+	json_add_int wifi_password_rev "$wifi_password_rev"
+	json_add_object admin
+	json_add_boolean unlocked "$admin_unlocked"
+	json_add_int seconds_left "$admin_seconds_left"
+	json_close_object
+	if [ -n "$uplink_ssid" ]; then json_add_boolean uplink_trusted "$uplink_trusted"; else json_add_null uplink_trusted; fi
+	json_add_string protection "$protection"
+	json_add_array saved_networks
+	saved_seen="$NL"
+	saved_current=0
+	for saved_s in $(uci -q show travelmate 2>/dev/null | sed -n 's/^travelmate\.\([^.]*\)=uplink$/\1/p'); do
+		saved_ssid=$(uci -q get "travelmate.$saved_s.ssid")
+		[ -n "$saved_ssid" ] || continue
+		case "$saved_seen" in *"$NL$saved_ssid$NL"*) continue ;; esac
+		saved_seen="$saved_seen$saved_ssid$NL"
+		saved_tr=0
+		net_trusted "$saved_ssid" && saved_tr=1
+		saved_current=0
+		[ "$saved_ssid" = "$uplink_ssid" ] && saved_current=1
+		json_add_object ''
+		json_add_string ssid "$saved_ssid"
+		json_add_boolean trusted "$saved_tr"
+		json_add_boolean current "$saved_current"
+		json_close_object
+	done
+	json_close_array
+	json_add_object blocklist
+	json_add_boolean active "$([ "$block_source" = off ] && echo 0 || echo 1)"
+	json_add_string source "$block_source"
+	json_add_int entries "$block_entries"
+	json_add_int updated "$block_updated"
+	json_add_boolean busy "$block_busy"
+	if [ -n "$block_error" ]; then json_add_string error "$block_error"; else json_add_null error; fi
+	json_close_object
+	if command -v vpn_publish_into >/dev/null 2>&1; then
+		vpn_publish_into
+	else
+		json_add_object vpn
+		json_add_boolean connected 0
+		json_add_boolean busy 0
+		json_add_null error
+		json_add_null active
+		json_add_array profiles
+		json_close_array
+		json_close_object
+	fi
+	storage_publish_into
+	json_compact
+	json_dump > "$RUN/state.json.tmp" 2>/dev/null && mv -f "$RUN/state.json.tmp" "$STATE"
+	json_cleanup
+}
+
+# ---- actions from tc-api (single consumer: every spool file is handled once, then removed) --------------
+body() { jsonfilter -i "$1" -e "@.body.$2" 2>/dev/null; }
+
+text_ok() {   # $1: at most $2 bytes, no control characters
+	[ "$(printf '%s' "$1" | wc -c)" -le "$2" ] && ! printf '%s' "$1" | grep -q '[[:cntrl:]]'
+}
+
+cfg_commit() {   # uci writes committed files 0600; tc-api reads this one unprivileged, and nothing in it is a secret
+	uci commit travelcat && chmod 0644 /etc/config/travelcat
+}
+
+job_busy() {   # $1 = flag holding the pass a job started in, $2 = seconds after which a crashed job's flag is stale
+	local t=0
+	[ -f "$1" ] && read -r t _ < "$1"
+	[ $((UP - ${t:-0})) -lt "$2" ] && return 0
+	rm -f "$1"
+	return 1
+}
+
+act_dns_set() {
+	local p
+	p=$(body "$1" profile)
+	profile_ok "$p" || { log "action refused: dns.set with an unknown profile"; return; }
+	uci set travelcat.config.dns_profile="$p"
+	cfg_commit
+}
+act_blocklist_update() {   # manual "Update blocklist now": bypass the cron throttle
+	[ -x /usr/bin/tc-blocklist ] || { log "action refused: blocklist.update unavailable"; return; }
+	rm -f "$RUN/blocklist.try"
+	block_kick_update
+	block_read_status
+	log "blocklist update requested"
+}
+
+find_sta() {   # $1 ssid, optional $2 radio -> first matching sta section on stdout
+	local s
+	for s in $(uci -q show wireless | sed -n 's/^wireless\.\([^.]*\)=wifi-iface$/\1/p'); do
+		[ "$(uci -q get "wireless.$s.mode")" = sta ] || continue
+		[ "$(uci -q get "wireless.$s.ssid")" = "$1" ] || continue
+		if [ -n "${2:-}" ] && [ "$(uci -q get "wireless.$s.device")" != "$2" ]; then continue; fi
+		printf '%s\n' "$s"
+		return 0
+	done
+}
+
+# travelmate's own shape: an `uplink` section in its config plus a `trm_uplinkN` station per radio
+# (f_addsta in travelmate-functions.sh). tc-state enables the target station directly for a fast,
+# reliable join, then hands back to travelmate once associated + leased (or on timeout).
+uplink_add() {   # $1 radio, $2 ssid, $3 encryption, $4 key
+	local r=$1 ssid=$2 s sta n=1
+	s=""
+	for s in $(uci -q show travelmate | sed -n 's/^travelmate\.\([^.]*\)=uplink$/\1/p'); do
+		[ "$(uci -q get "travelmate.$s.ssid")" = "$ssid" ] && [ "$(uci -q get "travelmate.$s.device")" = "$r" ] && break
+		s=""
+	done
+	if [ -n "$s" ]; then
+		uci set "travelmate.$s.enabled=1"
+	else
+		s=$(uci add travelmate uplink)
+		uci set "travelmate.$s.device=$r"
+		uci set "travelmate.$s.ssid=$ssid"
+		uci set "travelmate.$s.enabled=1"
+	fi
+	sta=$(find_sta "$ssid" "$r")
+	if [ -z "$sta" ]; then
+		while uci -q get "wireless.trm_uplink$n" >/dev/null; do n=$((n + 1)); done
+		sta=trm_uplink$n
+		uci set "wireless.$sta=wifi-iface"
+		uci set "wireless.$sta.mode=sta"
+		uci set "wireless.$sta.device=$r"
+		uci set "wireless.$sta.network=$iface"
+		uci set "wireless.$sta.ssid=$ssid"
+	fi
+	uci set "wireless.$sta.encryption=$3"
+	if [ -n "$4" ]; then uci set "wireless.$sta.key=$4"; else uci -q delete "wireless.$sta.key"; fi
+	uci set "wireless.$sta.disabled=0"
+}
+
+start_travelmate() {   # hand back to travelmate after a direct join attempt (connected or timed out)
+	[ "$tm_stopped" = 1 ] || return 0
+	tm_stopped=0
+	# background: the init script can block seconds; the ONLINE/ready state must publish first
+	( /etc/init.d/travelmate enable >/dev/null 2>&1   # re-arm procd service / triggers for the handback
+	  /etc/init.d/travelmate start >/dev/null 2>&1 ) &
+}
+
+act_network_join() {
+	local f=$1 ssid psk enc=none r sta s scan_radio old_enc old_key
+	ssid=$(body "$f" ssid)
+	psk=$(body "$f" psk)
+	if ! text_ok "$ssid" 32 || [ -z "$ssid" ]; then log "action refused: network.join needs an ssid"; return; fi
+	if [ -n "$psk" ]; then
+		if ! text_ok "$psk" 63 || [ "${#psk}" -lt 8 ]; then
+			log "action refused: network.join psk must be 8..63 characters"
+			return
+		fi
+		enc=psk2
+	fi
+	[ -n "$(uci -q get travelmate.global.trm_iface)" ] || /etc/init.d/travelmate setup >/dev/null 2>&1
+	iface=$(uci -q get travelmate.global.trm_iface)
+	[ -n "$iface" ] || { log "action refused: network.join could not set travelmate up"; return; }
+	# an existing station for this SSID fixes the radio (repeated clicks stay on the same one)
+	sta=$(find_sta "$ssid")
+	if [ -n "$sta" ]; then
+		r=$(uci -q get "wireless.$sta.device")
+	else
+		scan_radio=$(jq -r --arg s "$ssid" '[.[] | select(.ssid == $s) | .radio] | first // empty' "$NETWORKS" 2>/dev/null)
+		r=$scan_radio
+		[ -n "$r" ] || r=$(uci show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.]*\)=wifi-device$/\1/p' | head -n 1)
+	fi
+	[ -n "$r" ] || { log "action refused: network.join found no radio"; return; }
+
+	# already up on this SSID: nothing to do (idempotent Double-tap / retry)
+	if [ "$uplink_ssid" = "$ssid" ] && { [ "$state" = ONLINE ] || [ "$state" = PORTAL ]; } && [ -z "$joining" ]; then
+		net_save_ensure "$ssid"
+		log "network.join: already connected to '$ssid'"
+		return
+	fi
+
+	# repeated join while the fast path is still trying: never restart/reload a healthy attempt;
+	# only a changed credential reconfigures the station
+	if [ "$joining" = "$ssid" ] && [ $((UP - join_at)) -lt "$JOIN_TIMEOUT" ]; then
+		if [ -n "$sta" ]; then
+			old_enc=$(uci -q get "wireless.$sta.encryption")
+			old_key=$(uci -q get "wireless.$sta.key")
+			if [ "$old_enc" != "$enc" ] || [ "$old_key" != "$psk" ] || [ "$(uci -q get "wireless.$sta.disabled")" != 0 ]; then
+				uci set "wireless.$sta.encryption=$enc"
+				if [ -n "$psk" ]; then uci set "wireless.$sta.key=$psk"; else uci -q delete "wireless.$sta.key"; fi
+				uci set "wireless.$sta.disabled=0"
+				uci commit wireless
+				now; join_at=$UP
+				log "network.join: retrying '$ssid' with new credentials on $r"
+				( wifi reload >/dev/null 2>&1 ) &
+			else
+				log "network.join: '$ssid' already in progress on $r"
+			fi
+		fi
+		return
+	fi
+
+	# Pause travelmate for the direct attempt: its startup waits and scans take tens of seconds,
+	# and its f_setif would disable our station while it is still associating. `disable` removes
+	# its procd triggers too (interface.*.up / config.change), which otherwise restart it mid-join.
+	/etc/init.d/travelmate stop >/dev/null 2>&1
+	/etc/init.d/travelmate disable >/dev/null 2>&1
+	tm_stopped=1
+	uplink_add "$r" "$ssid" "$enc" "$psk"
+	sta=$(find_sta "$ssid" "$r")
+	# only the target station is active; old uplinks stay remembered but disabled
+	for s in $(uci -q show wireless | sed -n 's/^wireless\.\([^.]*\)=wifi-iface$/\1/p'); do
+		[ "$s" = "$sta" ] && continue
+		[ "$(uci -q get "wireless.$s.mode")" = sta ] || continue
+		[ "$(uci -q get "wireless.$s.disabled")" = 1 ] || uci set "wireless.$s.disabled=1"
+	done
+	net_save_ensure "$ssid"   # saved networks default untrusted; an existing trust choice is kept
+	uci commit travelmate
+	uci commit wireless
+	now; joining=$ssid; join_at=$UP
+	log "joining '$ssid' on $r (direct)"
+	( wifi reload >/dev/null 2>&1 ) &
+}
+
+act_network_trust() {
+	local f=$1 ssid trusted tv s found=0
+	ssid=$(body "$f" ssid)
+	trusted=$(body "$f" trusted)
+	if ! text_ok "$ssid" 32 || [ -z "$ssid" ]; then log "action refused: network.trust.set needs an ssid"; return; fi
+	case $trusted in
+	true|1|yes) tv=1 ;;
+	false|0|no) tv=0 ;;
+	*) log "action refused: network.trust.set trusted must be true or false"; return ;;
+	esac
+	for s in $(uci -q show travelmate 2>/dev/null | sed -n 's/^travelmate\.\([^.]*\)=uplink$/\1/p'); do
+		[ "$(uci -q get "travelmate.$s.ssid")" = "$ssid" ] && found=1
+	done
+	[ "$found" = 1 ] || net_saved_section "$ssid" >/dev/null || {
+		log "action refused: network.trust.set for an unknown network"
+		return
+	}
+	net_save_ensure "$ssid"
+	s=$(net_saved_section "$ssid")
+	uci set "travelcat.$s.trusted=$tv"
+	cfg_commit
+	log "trust set: '$ssid' trusted=$tv"
+}
+
+act_network_forget() {
+	local f=$1 ssid s found=0 again=1
+	ssid=$(body "$f" ssid)
+	if ! text_ok "$ssid" 32 || [ -z "$ssid" ]; then log "action refused: network.forget needs an ssid"; return; fi
+	# one uplink/station exists per radio; deleting the first shifts anonymous indices, so restart the scan each time
+	while [ "$again" = 1 ]; do
+		again=0
+		for s in $(uci -q show travelmate | sed -n 's/^travelmate\.\([^.]*\)=uplink$/\1/p'); do
+			if [ "$(uci -q get "travelmate.$s.ssid")" = "$ssid" ]; then
+				uci -q delete "travelmate.$s"; found=1; again=1; break
+			fi
+		done
+	done
+	again=1
+	while [ "$again" = 1 ]; do
+		again=0
+		for s in $(uci -q show wireless | sed -n 's/^wireless\.\([^.]*\)=wifi-iface$/\1/p'); do
+			if [ "$(uci -q get "wireless.$s.mode")" = sta ] && [ "$(uci -q get "wireless.$s.ssid")" = "$ssid" ]; then
+				uci -q delete "wireless.$s"; found=1; again=1; break
+			fi
+		done
+	done
+	[ "$found" = 1 ] || { log "nothing to forget: '$ssid'"; return; }
+	uci commit travelmate
+	uci commit wireless
+	net_save_remove "$ssid"
+	reload=0
+	if [ "$joining" = "$ssid" ]; then
+		joining=""
+		start_travelmate
+		reload=1
+	elif [ -z "$joining" ]; then
+		/etc/init.d/travelmate restart >/dev/null 2>&1
+		[ "$uplink_ssid" = "$ssid" ] && reload=1
+	fi
+	# config removal alone leaves the live station associated (stale ONLINE); apply it when it was in use
+	[ "$reload" = 1 ] && ( wifi reload >/dev/null 2>&1 ) &
+	log "uplink forgotten: '$ssid'"
+}
+
+soft_reboot() {   # reboot without depending on the (possibly dead) USB overlay
+	# tc-state is in RAM; /rom is the read-only squashfs, so a binary there never touches the
+	# dead overlay. PATH's reboot is the fallback outside extroot and the simulator shim there.
+	if [ -x /rom/bin/busybox ] && /rom/bin/busybox reboot >/dev/null 2>&1; then return 0; fi
+	if [ -x /rom/sbin/reboot ] && /rom/sbin/reboot >/dev/null 2>&1; then return 0; fi
+	if command -v reboot >/dev/null 2>&1 && reboot >/dev/null 2>&1; then return 0; fi
+	echo b > /proc/sysrq-trigger 2>/dev/null || true
+	return 0
+}
+
+act_reboot() {   # nothing of ours runs long enough to be worth protecting — except a firmware update mid-flash
+	if job_busy "$RUN/update.running" 1800; then log "action refused: reboot during a firmware update"; return; fi
+	if tc_lock_live "$RUN/storage.lock" || tc_lock_live "$RUN/extras.lock"; then
+		log "action refused: reboot while USB storage/extras is busy"
+		return
+	fi
+	log "rebooting"
+	soft_reboot
+}
+
+overlay_watchdog() {   # extroot device gone (yank / rename): restart after a grace once no user is active
+	local waited
+	if [ "${st_overlay_degraded:-0}" = 1 ] && [ "${st_overlay_armed:-0}" = 1 ] \
+	   && [ "${st_format_busy:-0}" != 1 ] && [ "${storage_spawned:-0}" != 1 ] \
+	   && ! tc_lock_live "$RUN/storage.lock" && ! tc_lock_live "$RUN/extras.lock"; then
+		[ "$overlay_bad_since" -gt 0 ] || {
+			overlay_bad_since=$UP
+			log "storage degraded: USB extroot backing device gone; waiting ${OVERLAY_REBOOT_AFTER}s before restart"
+		}
+		waited=$((UP - overlay_bad_since))
+		if [ "$waited" -ge "$OVERLAY_REBOOT_AFTER" ] && ui_quiet; then
+			log "storage degraded for ${waited}s and user idle: restarting to recover"
+			overlay_bad_since=$UP
+			soft_reboot
+		fi
+	else
+		overlay_bad_since=0
+	fi
+}
+
+# ---- USB extroot + extras (storage.sh / tc-storage, docs/EXTROOT-TAILSCALE.md §5/§6) ----------------
+extras_status_fail() {   # $1 = plain error; writes extras.status error state
+	local msg=$1
+	[ -d "$RUN" ] || mkdir -p "$RUN"
+	{
+		printf 'busy=\nname=tailscale\nstate=error\nconnected=0\nauth_url=\nerror=%s\nts=%s\n' \
+			"$(printf '%s' "$msg" | tr '\n\r\t' '   ' | cut -c1-220)" "$(date +%s)"
+	} > "$RUN/extras.status.tmp" 2>/dev/null && mv -f "$RUN/extras.status.tmp" "$RUN/extras.status"
+}
+
+extras_whitelist_ok() { [ "$1" = tailscale ]; }
+# ---- private extras channel (tc-extras): a separate signed channel for everything that is not base firmware.
+# An extra it offers is NOT the Tailscale extra above: adding one asks an explicit confirm and no
+# side-switch grant (the signatures tc-extras verifies are the gate), and what may be asked for is
+# what the last verified manifest offered.
+extras_channel_ok() {
+	case "$1" in ''|[0-9-]*|*[!a-z0-9_-]*) return 1 ;; esac
+	[ ${#1} -le 32 ] && [ -x /usr/bin/tc-extras ] && jq -e --arg n "$1" '(.seen // {})[$n] != null' /etc/travelcat/extras-state.json >/dev/null 2>&1
+}
+extras_channel_busy() { ( exec 9>>"$RUN/extras-channel.lock"; ! flock -n 9 ); }
+act_extras_check() {   # ask the private channel (never adds anything new; restores what an update removed); tc-extras owns its lock and status
+	( /usr/bin/tc-extras check >/dev/null 2>&1 ) &
+}
+act_extras_channel() {   # $1 = install|remove, $2 = spool file, $3 = name
+	local op=$1 f=$2 name=$3
+	extras_channel_ok "$name" || { log "action refused: extras.$op unknown extra"; return; }
+	extras_channel_busy && { log "action refused: extras.$op while another extras pass runs"; return; }
+	if [ "$op" = install ]; then
+		[ "$(body "$f" confirm)" = true ] || { log "action refused: extras.install without confirm"; return; }
+		[ "$state" = ONLINE ] || { log "action refused: extras.install while not ONLINE"; return; }
+	fi
+	( /usr/bin/tc-extras "$op" "$name" >/dev/null 2>&1 ) &
+	log "extras $op requested (channel): $name"
+}
+
+storage_busy_vpn() {
+	[ -n "${vpn_active_id_cur:-}" ] || [ "${vpn_connected:-0}" = 1 ]
+}
+
+act_storage_enable() {   # destructive: admin grant + full revalidation (defence in depth)
+	local f=$1 dev confirm size extras
+	admin_granted || { log "action refused: storage.enable without an admin grant"; return; }
+	dev=$(body "$f" device)
+	confirm=$(body "$f" confirm)
+	storage_device_ok "$dev" || { log "action refused: storage.enable bad device"; return; }
+	[ "$confirm" = erase ] || { log "action refused: storage.enable without confirm=erase"; return; }
+	size=$(body "$f" size 2>/dev/null || true)
+	case "$size" in null) size="" ;; esac
+	case "$size" in ''|*[!0-9]*) log "action refused: storage.enable bad size"; return ;; esac
+	extras=$(jq -r '(.body.extras // []) | if type == "array" and (map(select(. != "tailscale")) | length == 0)
+		then (unique | join(" ")) else "!" end' "$f" 2>/dev/null || echo '!')
+	[ "$extras" != '!' ] || { log "action refused: storage.enable unknown extra"; return; }
+	# Wait for a live worker (or a second enable drained in this same pass) instead of
+	# dropping or racing it; drain_actions keeps the spool file on return 75.
+	if [ "$storage_spawned" = 1 ] || tc_lock_live "$RUN/storage.lock"; then
+		log "action requeued: storage.enable waiting for storage lock"
+		return 75
+	fi
+	storage_probe
+	[ "${st_present:-0}" = 1 ] && [ "${st_device:-}" = "$dev" ] || { log "action refused: storage.enable device is not the detected USB stick"; return; }
+	case "${st_state:-}" in
+	offer|error) ;;
+	*) log "action refused: storage.enable state is $st_state"; return ;;
+	esac
+	[ "${st_mounted:-0}" = 0 ] || { log "action refused: storage.enable device is mounted"; return; }
+	[ "${st_size:-0}" -ge $((STORAGE_MIN_SECTORS * 512)) ] || { log "action refused: storage.enable stick is too small"; return; }
+	if [ "$size" != "$st_size" ]; then
+		log "action refused: storage.enable size does not match the detected stick"
+		return
+	fi
+	storage_spawned=1
+	log "storage enable requested for /dev/$dev${extras:+ (extras: $extras)}"
+	if [ -n "$extras" ]; then
+		( /usr/bin/tc-storage format "$dev" --confirm erase --size "$st_size" --extras "$extras" ) >/dev/null 2>&1 &
+	else
+		( /usr/bin/tc-storage format "$dev" --confirm erase --size "$st_size" ) >/dev/null 2>&1 &
+	fi
+}
+
+act_storage_disable() {   # non-destructive: no admin grant; no erase
+	tc_lock_live "$RUN/storage.lock" && { log "action refused: storage.disable while formatting"; return; }
+	storage_probe
+	local was_active=${st_overlay_active:-0} lib_flag
+	lib_flag=$(storage_state_get library_enabled)
+	storage_fstab_write_disable
+	uci -q delete travelcat.config.storage_enabled 2>/dev/null || true
+	uci -q delete travelcat.config.storage_extras 2>/dev/null || true
+	uci -q commit travelcat
+	chmod 0644 /etc/config/travelcat 2>/dev/null || true
+	storage_state_write 0 "$lib_flag" >/dev/null 2>&1 || true
+	if [ "$was_active" = 1 ]; then
+		: > "$RUN/storage.pending_disable"
+		storage_sync_internal_disable
+	else
+		rm -f "$RUN/storage.pending_disable"
+	fi
+	rm -f "$RUN/storage.status"
+	log "storage disabled (was_active=$was_active)"
+}
+
+act_extras_install() {
+	local f=$1 name
+	name=$(body "$f" name)
+	extras_whitelist_ok "$name" || { act_extras_channel install "$f" "$name"; return; }
+	if tc_lock_live "$RUN/extras.lock"; then log "action refused: extras.install already running"; return; fi
+	storage_probe
+	if [ "${st_ts_installed:-0}" = 1 ]; then log "action refused: extras.install already installed"; return; fi
+	if [ "${st_overlay_active:-0}" != 1 ]; then
+		extras_status_fail "Set up the USB stick first to install Tailscale."
+		log "action refused: extras.install without active extroot"
+		return
+	fi
+	if [ "$state" != ONLINE ]; then
+		extras_status_fail "No internet — connect Travel Cat to Wi-Fi first to download Tailscale (10 MB)."
+		log "action refused: extras.install while not ONLINE"
+		return
+	fi
+	if storage_busy_vpn; then
+		extras_status_fail "Disconnect the VPN before turning on Tailscale."
+		log "action refused: extras.install while VPN is active"
+		return
+	fi
+	( /usr/bin/tc-storage install-extra "$name" ) >/dev/null 2>&1 &
+	log "extras install requested: $name"
+}
+
+act_extras_remove() {
+	local f=$1 name
+	name=$(body "$f" name)
+	extras_whitelist_ok "$name" || { act_extras_channel remove "$f" "$name"; return; }
+	if tc_lock_live "$RUN/extras.lock"; then log "action refused: extras.remove already running"; return; fi
+	( /usr/bin/tc-storage remove-extra "$name" ) >/dev/null 2>&1 &
+	log "extras remove requested: $name"
+}
+
+act_extras_connect() {
+	local f=$1 name
+	name=$(body "$f" name)
+	extras_whitelist_ok "$name" || { log "action refused: extras.connect unknown extra"; return; }
+	if tc_lock_live "$RUN/extras.lock"; then log "action refused: extras.connect already running"; return; fi
+	storage_probe
+	if [ "${st_ts_installed:-0}" != 1 ]; then
+		extras_status_fail "Tailscale is not installed yet."
+		log "action refused: extras.connect not installed"
+		return
+	fi
+	if [ "${st_overlay_active:-0}" != 1 ]; then
+		extras_status_fail "Set up the USB stick first to use Tailscale."
+		log "action refused: extras.connect without active extroot"
+		return
+	fi
+	if [ "$state" != ONLINE ]; then
+		extras_status_fail "No internet — connect Travel Cat to Wi-Fi first to connect Tailscale."
+		log "action refused: extras.connect while not ONLINE"
+		return
+	fi
+	if storage_busy_vpn; then
+		extras_status_fail "Disconnect the VPN before turning on Tailscale."
+		log "action refused: extras.connect while VPN is active"
+		return
+	fi
+	( /usr/bin/tc-storage connect-extra "$name" ) >/dev/null 2>&1 &
+	log "extras connect requested: $name"
+}
+
+act_extras_disconnect() {
+	local f=$1 name
+	name=$(body "$f" name)
+	extras_whitelist_ok "$name" || { log "action refused: extras.disconnect unknown extra"; return; }
+	if tc_lock_live "$RUN/extras.lock"; then
+		if grep -q '^busy=connect$' "$RUN/extras.status" 2>/dev/null; then
+			: > "$RUN/extras.cancel"
+			log "extras: disconnect requested during Tailscale sign-in"
+			return
+		fi
+		log "action refused: extras.disconnect already running"
+		return
+	fi
+	( /usr/bin/tc-storage disconnect-extra "$name" ) >/dev/null 2>&1 &
+	log "extras disconnect requested: $name"
+}
+
+extras_enforce() {   # pending extras after storage.enable, and reconnect after a clean boot
+	local pending
+	[ "${st_overlay_active:-0}" = 1 ] || return 0
+	tc_lock_live "$RUN/extras.lock" && return 0
+	if [ "${st_ts_installed:-0}" = 0 ]; then
+		pending=$(uci -q get travelcat.config.storage_extras 2>/dev/null || true)
+		case " $pending " in
+		*" tailscale "*)
+			if [ "$state" = ONLINE ] && ! storage_busy_vpn && [ "${st_ts_install_busy:-0}" = 0 ]; then
+				uci -q delete travelcat.config.storage_extras 2>/dev/null || true
+				uci -q commit travelcat
+				chmod 0644 /etc/config/travelcat 2>/dev/null || true
+				( /usr/bin/tc-storage install-extra tailscale ) >/dev/null 2>&1 &
+			fi ;;
+		esac
+	fi
+	if [ "$tailscale_boot_reconnect" = 1 ] && [ "${st_ts_installed:-0}" = 1 ] &&
+	   [ "${st_ts_enabled:-0}" = 1 ] && [ "$state" = ONLINE ] &&
+	   [ "${st_ts_connected:-0}" = 0 ] && [ "${st_ts_connect_busy:-0}" = 0 ] &&
+	   [ -z "${st_ts_error:-}" ] && ! storage_busy_vpn; then
+		tailscale_boot_reconnect=0
+		( /usr/bin/tc-storage connect-extra tailscale ) >/dev/null 2>&1 &
+		log "extras: reconnecting Tailscale after boot"
+	fi
+}
+
+# ---- Travel Cat Library (media.sh / tc-media, docs/EXTRAS-STORAGE-MUSIC.md) -------------------
+media_sync_apply() {
+	local sig
+	sig="$md_mode|$md_dlna|$md_password_set|$md_configured|$md_cat"
+	[ "$sig" = "${media_sync_sig:-}" ] && return 0
+	media_sync_sig=$sig
+	[ -x /usr/bin/tc-media ] || return 0
+	( /usr/bin/tc-media sync ) >/dev/null 2>&1 &
+}
+
+act_library_enable() {   # destructive: admin grant + full revalidation (defence in depth)
+	local f=$1 dev confirm size pw
+	admin_granted || { log "action refused: library.enable without an admin grant"; return; }
+	dev=$(body "$f" device)
+	confirm=$(body "$f" confirm)
+	size=$(body "$f" size 2>/dev/null || true)
+	pw=$(body "$f" password 2>/dev/null || true)
+	case "$pw" in null) pw="" ;; esac
+	media_device_ok "$dev" || { log "action refused: library.enable bad device"; return; }
+	[ "$confirm" = erase ] || { log "action refused: library.enable without confirm=erase"; return; }
+	case "$size" in ''|*[!0-9]*) log "action refused: library.enable bad size"; return ;; esac
+	if [ -n "$pw" ] && ! media_password_valid "$pw"; then
+		log "action refused: library.enable bad family password"; return
+	fi
+	[ -n "$pw" ] || pw=$(media_gen_password)
+	[ ! -d "$RUN/media.lock" ] || { log "action refused: library.enable already running"; return; }
+	[ ! -d "$RUN/storage.lock" ] || { log "action refused: library.enable while USB storage is busy"; return; }
+	storage_probe
+	[ "${st_present:-0}" = 1 ] && [ "${st_device:-}" = "$dev" ] || { log "action refused: library.enable device is not the detected USB stick"; return; }
+	[ "${st_mounted:-0}" = 0 ] || { log "action refused: library.enable device is mounted"; return; }
+	[ "${st_size:-0}" -ge $((MEDIA_MIN_SECTORS * 512)) ] || { log "action refused: library.enable stick is too small"; return; }
+	[ "$size" = "$st_size" ] || { log "action refused: library.enable size does not match the detected stick"; return; }
+	log "library enable requested for /dev/$dev"
+	( printf '%s' "$pw" | /usr/bin/tc-media format "$dev" --confirm erase --size "$st_size" --password-stdin ) >/dev/null 2>&1 &
+}
+
+act_library_disable() {   # non-destructive: no admin grant; media kept intact
+	[ -d "$RUN/media.lock" ] && { log "action refused: library.disable while busy"; return; }
+	( /usr/bin/tc-media eject ) >/dev/null 2>&1
+	log "library disabled (media kept)"
+}
+
+act_library_password() {
+	local f=$1 pw
+	pw=$(body "$f" password)
+	if ! media_password_valid "$pw"; then
+		log "action refused: library.password needs 6..63 printable characters"
+		return
+	fi
+	media_probe
+	[ "$md_configured" = 1 ] || [ "$md_mounted" = 1 ] || { log "action refused: library.password without library"; return; }
+	[ -x /usr/bin/tc-media ] || { log "action refused: library.password worker missing"; return; }
+	printf '%s' "$pw" | /usr/bin/tc-media set-password --stdin >/dev/null 2>&1
+	log "library family password updated"
+}
+
+act_library_dlna() {
+	local f=$1 en v
+	en=$(body "$f" enabled)
+	case "$en" in
+	true|1|yes) v=1 ;;
+	false|0|no) v=0 ;;
+	*) log "action refused: library.dlna needs enabled true|false"; return ;;
+	esac
+	uci set travelcat.config.library_dlna="$v"
+	cfg_commit
+	log "library DLNA set to $v"
+}
+
+act_library_scan() {
+	[ -x /usr/bin/tc-media ] || return 0
+	( nice -n 10 /usr/bin/tc-media rescan ) >/dev/null 2>&1 &
+}
+
+act_library_upload() {
+	local f=$1 dir name tmp size
+	dir=$(body "$f" dir); name=$(body "$f" name); tmp=$(body "$f" tmp); size=$(body "$f" size)
+	case "$size" in ''|*[!0-9]*) log "action refused: library.upload bad size"; return ;; esac
+	[ "$size" -le "$MEDIA_MAX_FILE" ] || { log "action refused: library.upload over 4 GiB"; return; }
+	media_relpath_dir_ok "$dir" || { log "action refused: library.upload bad dir"; return; }
+	media_name_ok "$name" || { log "action refused: library.upload bad name"; return; }
+	media_name_ok "$tmp" || { log "action refused: library.upload bad temp"; return; }
+	case "$tmp" in upload.*) ;; *) log "action refused: library.upload bad temp"; return ;; esac
+	if /usr/bin/tc-media commit-upload "$dir" "$name" "$tmp" "$size" >/dev/null 2>&1; then
+		log "library upload committed: $dir/$name"
+	else
+		log "action refused: library.upload commit failed ($dir/$name)"
+	fi
+}
+
+act_library_mkdir() {
+	local f=$1 dir
+	dir=$(body "$f" dir)
+	media_relpath_dir_ok "$dir" || { log "action refused: library.mkdir bad dir"; return; }
+	/usr/bin/tc-media mkdir "$dir" >/dev/null 2>&1 || log "action refused: library.mkdir failed"
+}
+
+act_library_rename() {
+	local f=$1 p name
+	p=$(body "$f" path); name=$(body "$f" name)
+	media_relpath_ok "$p" || { log "action refused: library.rename bad path"; return; }
+	media_name_ok "$name" || { log "action refused: library.rename bad name"; return; }
+	/usr/bin/tc-media rename "$p" "$name" >/dev/null 2>&1 || log "action refused: library.rename failed"
+}
+
+act_library_move() {
+	local f=$1 p dir
+	p=$(body "$f" path); dir=$(body "$f" dir)
+	media_relpath_ok "$p" || { log "action refused: library.move bad path"; return; }
+	media_relpath_dir_ok "$dir" || { log "action refused: library.move bad dir"; return; }
+	/usr/bin/tc-media move "$p" "$dir" >/dev/null 2>&1 || log "action refused: library.move failed"
+}
+
+act_library_delete() {
+	local f=$1 p
+	p=$(body "$f" path)
+	media_relpath_ok "$p" || { log "action refused: library.delete bad path"; return; }
+	/usr/bin/tc-media delete "$p" >/dev/null 2>&1 || log "action refused: library.delete failed"
+}
+
+act_library_playlist_save() {
+	local f=$1 name tracks
+	name=$(body "$f" name)
+	tracks=$(jq -c '.body.tracks // []' "$f" 2>/dev/null || echo '[]')
+	media_name_ok "$name" || { log "action refused: library.playlist.save bad name"; return; }
+	/usr/bin/tc-media playlist-save "$name" "$tracks" >/dev/null 2>&1 || log "action refused: library.playlist.save failed"
+}
+
+act_library_playlist_delete() {
+	local f=$1 name
+	name=$(body "$f" name)
+	media_name_ok "$name" || { log "action refused: library.playlist.delete bad name"; return; }
+	/usr/bin/tc-media playlist-delete "$name" >/dev/null 2>&1 || log "action refused: library.playlist.delete failed"
+}
+
+act_walkthrough_done() {   # DESIGN §6: once per armed unit; a factory reset drops it with /etc/config
+	uci set travelcat.config.walkthrough_done=1
+	cfg_commit
+}
+
+act_rename() {   # greeting only — the SSID stays what the card says
+	local name
+	name=$(body "$1" family_name)
+	text_ok "$name" 40 || { log "action refused: rename"; return; }
+	if [ -n "$name" ]; then uci set travelcat.config.family_name="$name"; else uci -q delete travelcat.config.family_name; fi
+	cfg_commit
+}
+
+act_tier_set() {
+	local tier
+	tier=$(body "$1" tier)
+	case "$tier" in
+	simple|basic|advanced) ;;
+	*) log "action refused: tier.set with an unknown tier"; return ;;
+	esac
+	if [ "$tier" = advanced ] && ! admin_granted; then
+		log "action refused: tier.set advanced without an admin grant"
+		return
+	fi
+	uci set travelcat.config.tier="$tier"
+	cfg_commit
+}
+
+wifi_password_bump() {   # durable revision so the PWA can confirm a change after the AP drops
+	local rev
+	rev=$(uci -q get travelcat.config.wifi_password_rev)
+	case "$rev" in ''|*[!0-9]*) rev=0 ;; esac
+	uci set travelcat.config.wifi_password_rev=$((rev + 1))
+	cfg_commit
+}
+
+act_wifi_password_set() {
+	local f=$1 pw n s found=0
+	pw=$(body "$f" password)
+	n=$(printf '%s' "$pw" | wc -c | tr -d ' ')
+	if [ "$n" -lt 8 ] || [ "$n" -gt 63 ] || printf '%s' "$pw" | grep -q '[[:cntrl:]]'; then
+		log "action refused: wifi.password.set needs 8..63 printable characters"
+		return
+	fi
+	for s in $(ap_ifaces); do
+		uci set "wireless.$s.encryption=psk2"
+		uci set "wireless.$s.key=$pw"
+		uci set "wireless.$s.ieee80211w=0"
+		found=1
+	done
+	[ "$found" = 1 ] || { log "action refused: wifi.password.set found no AP interfaces"; return; }
+	uci commit wireless
+	wifi_password_bump
+	log "Wi-Fi password set on both radios"
+	( wifi reload >/dev/null 2>&1 ) &
+}
+
+act_wifi_password_clear() {
+	local s found=0
+	for s in $(ap_ifaces); do
+		uci set "wireless.$s.encryption=none"
+		uci -q delete "wireless.$s.key"
+		uci set "wireless.$s.ieee80211w=0"
+		found=1
+	done
+	[ "$found" = 1 ] || { log "action refused: wifi.password.clear found no AP interfaces"; return; }
+	uci commit wireless
+	wifi_password_bump
+	log "Wi-Fi password removed: APs are open again"
+	( wifi reload >/dev/null 2>&1 ) &
+}
+
+act_led_set() {   # night mode: the LED stays off entirely, the state stays visible in the PWA
+	local night
+	night=$(body "$1" night)
+	if [ "$night" = true ]; then uci set travelcat.config.led_night=1; else uci set travelcat.config.led_night=0; fi
+	cfg_commit
+}
+
+act_ota_check() {   # ask the channel (never installs); tc-ota owns its own lock and status
+	( /usr/bin/tc-ota check >/dev/null 2>&1 ) &
+}
+
+act_ota_install() {   # "Update now" is the nightly pass on demand (tc-ota run --force): the same signed release, the
+	# same five gates, no admin grant — and no waiting for the quiet hour
+	log "ota install requested"
+	( /usr/bin/tc-ota run --force >/dev/null 2>&1 ) &
+}
+
+act_ota_auto() {   # the auto-update switch (PWA): persists in uci
+	case "$(body "$1" auto)" in
+	true) uci set travelcat.config.ota_auto=1 ;;
+	false) uci set travelcat.config.ota_auto=0 ;;
+	*) log "action refused: ota.auto needs auto true|false"; return ;;
+	esac
+	cfg_commit
+	/usr/bin/tc-ota status >/dev/null 2>&1   # the PWA reads the status file: show the new switch at once
+}
+
+drain_actions() {
+	local f op rc
+	storage_spawned=0
+	command -v extras_engine_sync >/dev/null 2>&1 && extras_engine_sync
+	# Conflict-clearing ops first: the PWA posts vpn.disconnect before extras.install
+	# when turning off a VPN to add Tailscale. Spool names are second-granular, so a
+	# same-second pair could otherwise be consumed in either order and the extras
+	# action would see the stale VPN flag.
+	for f in "$SPOOL"/*.json; do
+		[ -f "$f" ] || continue
+		op=${f##*/}; op=${op#*-*-}; op=${op%.json}
+		[ "$op" = vpn.disconnect ] || continue
+		command -v act_vpn_disconnect >/dev/null 2>&1 || continue
+		act_vpn_disconnect "$f"
+		rm -f "$f"
+	done
+	for f in "$SPOOL"/*.json; do
+		[ -f "$f" ] || continue
+		op=${f##*/}; op=${op#*-*-}; op=${op%.json}   # <ts>-<pid>-<op>.json, named by tc-api
+		case $op in
+		*[!a-z0-9._-]*) op="?" ;;   # a bundle's ops are <name>.<word> and reach the default branch below
+		esac
+		rc=0
+		case $op in
+		dns.set) act_dns_set "$f" ;;
+		network.join) act_network_join "$f" ;;
+		network.forget) act_network_forget "$f" ;;
+		network.trust.set) act_network_trust "$f" ;;
+		network.scan) scan_now ;;
+		portal.check) force_probe=1 ;;
+		reboot) act_reboot ;;
+		walkthrough.done) act_walkthrough_done ;;
+		rename) act_rename "$f" ;;
+		tier.set) act_tier_set "$f" ;;
+		wifi.password.set) act_wifi_password_set "$f" ;;
+		wifi.password.clear) act_wifi_password_clear ;;
+		led.set) act_led_set "$f" ;;
+		ota.check) act_ota_check ;;
+		extras.check) act_extras_check ;;
+		ota.install) act_ota_install ;;
+		ota.auto) act_ota_auto "$f" ;;
+		blocklist.update) act_blocklist_update ;;
+		library.enable) act_library_enable "$f" ;;
+		library.disable) act_library_disable "$f" ;;
+		library.password) act_library_password "$f" ;;
+		library.dlna) act_library_dlna "$f" ;;
+		library.scan|library.rescan) act_library_scan ;;
+		library.upload) act_library_upload "$f" ;;
+		library.mkdir) act_library_mkdir "$f" ;;
+		library.rename) act_library_rename "$f" ;;
+		library.move) act_library_move "$f" ;;
+		library.delete) act_library_delete "$f" ;;
+		library.playlist.save) act_library_playlist_save "$f" ;;
+		library.playlist.delete) act_library_playlist_delete "$f" ;;
+		storage.enable) act_storage_enable "$f" || rc=$? ;;
+		storage.disable) act_storage_disable "$f" ;;
+		extras.install) act_extras_install "$f" ;;
+		extras.remove) act_extras_remove "$f" ;;
+		extras.connect) act_extras_connect "$f" ;;
+		extras.disconnect) act_extras_disconnect "$f" ;;
+		vpn.import) act_vpn_import "$f" ;;
+		vpn.mullvad.setup) act_vpn_mullvad_setup "$f" ;;
+		vpn.connect) act_vpn_connect "$f" ;;
+		vpn.disconnect) act_vpn_disconnect "$f" ;;
+		vpn.forget) act_vpn_forget "$f" ;;
+		*) extras_engine_action "$op" "$f"
+		   case $? in 1) log "action refused: unknown op '$op'" ;; 75) rc=75 ;; esac ;;
+		esac
+		# rc=75 means "temporarily unable to start" (live lock): leave the action in the
+		# spool so the next pass retries it instead of silently dropping it.
+		[ "$rc" = 75 ] || rm -f "$f"
+	done
+}
+
+# ---- installed extras bundles (extras-hook.sh) --------------------------------------------------------
+extras_gen=not-read-yet   # the channel client's counter in $RUN/extras.gen: what it last installed, removed or restored
+extras_engine_sync() {   # every pass, before the actions drain: load what is installed when that changed (the first
+	local gen               # pass of every engine start is one — a boot and a restart alike)
+	gen=$(cat "$RUN/extras.gen" 2>/dev/null) || gen=0
+	[ "$gen" = "$extras_gen" ] && return 0
+	extras_gen=$gen
+	extras_engine_load
+}
+extras_engine_load() {   # source every installed bundle's engine.sh into this shell: definitions the action
+	local names n f id loaded=0   # dispatch calls by name. A bundle's file may not take the engine down with it:
+	set -- $-                  # its shell options come back as they were ($1), and one that does not parse is skipped
+	names=$(extras_installed_names 2>/dev/null) || names=
+	[ -n "$names" ] || return 0
+	for n in $names; do
+		f=$EXTRAS_LIB/$n/engine.sh
+		{ [ -f "$f" ] && [ ! -L "$f" ]; } || continue
+		if ! sh -n "$f" 2>/dev/null; then
+			log "extras: $n engine.sh does not parse - not loaded"
+			continue
+		fi
+		id=${n//-/_}
+		set +e; set +u; set -f   # a definition file needs no globbing, and nothing in it may end the engine
+		EXTRAS_LOADING=$n
+		if ! . "$f"; then log "extras: $n engine.sh failed to load"; fi
+		EXTRAS_LOADING=
+		case $1 in *e*) set -e ;; *) set +e ;; esac
+		case $1 in *u*) set -u ;; *) set +u ;; esac
+		case $1 in *f*) set -f ;; *) set +f ;; esac
+		IFS=' 	
+'
+		command -v "${id}_engine_action" >/dev/null 2>&1 && loaded=$((loaded + 1))
+	done
+	[ "$loaded" -gt 0 ] && log "extras: $loaded engine action(s) loaded"
+	return 0
+}
+extras_engine_action() {   # $1 = <name>.<op>, $2 = the spool file. The bundle's own exit status when it answered;
+	local name=${1%%.*} fn    # 1 = no installed bundle by that name, and the caller says "unknown op"
+	extra_installed "$name" || return 1
+	fn=${name//-/_}_engine_action
+	if extra_admin_op "$name" "$1" && ! admin_granted; then
+		log "action refused: $1 without an admin grant"
+	elif command -v "$fn" >/dev/null 2>&1; then
+		"$fn" "$1" "$2"   # 75 = try again next pass, exactly as the engine's own actions say it
+	else
+		log "action refused: extras '$1' has no engine action"
+	fi
+}
+
+# ---- the state machine (DESIGN §2.3) -------------------------------------------------------------------
+enter_state() {   # $1 = the new state
+	local old=$state
+	state=$1
+	doh_fail=0 doh_ok=0
+	[ "$state" = ONLINE ] || degraded=0   # not ONLINE means DHCP-learned DNS until it is ONLINE again
+	if [ "$state" = PORTAL ]; then
+		[ "$old" = PORTAL ] || portal_url=$portal_seen
+	else
+		portal_url=""
+	fi
+	log "$old -> $state"
+}
+
+tick() {   # one pass: consume actions, look at the world, decide, publish (DNS is enforced by dns_worker)
+	local new interval probe_now=0 d dirty_after=0
+	command -v vpn_process_pending >/dev/null 2>&1 && vpn_process_pending   # finish previous tick's import
+	drain_actions
+	command -v vpn_mullvad_result >/dev/null 2>&1 && vpn_mullvad_result
+	now
+	read_cfg
+	observe
+	if [ "$obs_assoc$obs_ipv4|$obs_ssid" != "$obs_last" ]; then   # a new association or lease: probe at once
+		obs_last="$obs_assoc$obs_ipv4|$obs_ssid"
+		force_probe=1 miss=0
+	fi
+	uplink_ssid=$obs_ssid
+	if [ "$obs_assoc$obs_ipv4" = 11 ]; then
+		interval=$PROBE_EVERY
+		[ "$state" = PORTAL ] && interval=0   # the user just signed in; the card must flip within seconds
+		[ "$state" = OFFLINE ] && interval=0  # a new lease: judge immediately
+		[ "$miss" = 1 ] && interval=1         # one lost probe: retry next pass, not in 60 s
+		if [ "$force_probe" = 1 ] || [ $((UP - probe_at)) -ge "$interval" ]; then probe_now=1; fi
+	fi
+	force_probe=0
+	if [ "$probe_now" = 1 ]; then
+		probe_at=$UP
+		probe
+	fi
+	new=$state
+	if [ "$obs_assoc" = 0 ]; then
+		new=OFFLINE
+	else
+		[ "$obs_ipv4" = 1 ] || new=ASSOCIATED
+		if [ "$obs_ipv4" = 1 ]; then
+			# a leased station is never left OFFLINE waiting for its first verdict
+			[ "$new" = OFFLINE ] && new=ASSOCIATED
+			if [ "$probe_now" = 1 ]; then
+				case $PROBE in
+				ok) new=ONLINE miss=0 ;;
+				portal) new=PORTAL miss=0 ;;
+				unreach)
+					miss=$((miss + 1))
+					[ "$miss" -lt 2 ] || new=ASSOCIATED   # one lost probe proves nothing on hotel wifi
+				;;
+				esac
+			fi
+		fi
+	fi
+	# no edge skips ASSOCIATED: an association that already has internet is entered, then judged
+	if [ "$state" = OFFLINE ] && [ "$new" != OFFLINE ] && [ "$new" != ASSOCIATED ]; then enter_state ASSOCIATED; fi
+	[ "$new" = "$state" ] || enter_state "$new"
+
+	# a direct join is ready once the station is associated + leased (portal/online judged above)
+	if [ -n "$joining" ]; then
+		if [ "$obs_assoc" = 1 ] && [ "$obs_ipv4" = 1 ] && [ "$obs_ssid" = "$joining" ]; then
+			log "join ready: '$joining' associated with a lease"
+			joining=""
+			start_travelmate
+		elif [ $((UP - join_at)) -ge "$JOIN_TIMEOUT" ]; then
+			log "join timed out: '$joining'"
+			joining=""
+			start_travelmate
+		fi
+	fi
+	trust_eval
+	block_apply
+	# DNS work stays in dns_worker; signal after state publication so the worker never re-asserts
+	# the previous state's DNS (e.g. DHCP during a PORTAL→ONLINE transition).
+	if [ "$dns_dirty" = 1 ]; then
+		dirty_after=1
+		dns_dirty=0
+	fi
+	storage_probe
+	media_probe
+	media_sync_apply
+	command -v vpn_enforce >/dev/null 2>&1 && vpn_enforce
+	extras_enforce
+	upd_running=0
+	[ -f "$RUN/update.running" ] && upd_running=1
+	if [ "$state" = ONLINE ]; then
+		d=$(cat "$RUN/dns.degraded" 2>/dev/null || true)
+		case "$d" in 0|1) degraded=$d ;; esac
+	else
+		degraded=0
+	fi
+	led_render
+	publish
+	overlay_watchdog
+	[ "$dirty_after" = 1 ] && : > "$RUN/dns.dirty"
+}
+
+# DNS enforcement runs in its own worker: https-dns-proxy/dnsmasq init scripts can take ~15-20 s,
+# and the main loop must keep draining actions and publishing connectivity state meanwhile.
+dns_worker() {
+	local last_state="" last_profile="" st
+	degraded=0 doh_at=0 doh_fail=0 doh_ok=0 doh_on=0 dns_cur="" dns_dirty=0
+	while :; do
+		now
+		if [ -f "$RUN/dns.dirty" ]; then
+			rm -f "$RUN/dns.dirty"
+			dns_dirty=1
+		fi
+		st=$(jsonfilter -i "$STATE" -e '@.state' 2>/dev/null)
+		[ -n "$st" ] || st=OFFLINE
+		state=$st
+		profile=$(uci -q get travelcat.config.dns_profile)
+		profile_ok "$profile" || profile=adguard
+		if [ "$state" != "$last_state" ] || [ "$profile" != "$last_profile" ]; then
+			doh_fail=0 doh_ok=0
+			[ "$state" = ONLINE ] || degraded=0
+			last_state=$state last_profile=$profile
+		fi
+		[ "$state" = ONLINE ] || degraded=0
+		dns_assert
+		doh_watch
+		d=$(cat "$RUN/dns.degraded" 2>/dev/null || true)
+		if [ "$degraded" != "$d" ]; then
+			printf '%s\n' "$degraded" > "$RUN/dns.degraded.tmp" && mv -f "$RUN/dns.degraded.tmp" "$RUN/dns.degraded"
+		fi
+		sleep "$DNS_TICK"
+	done
+}
+
+ensure_travelmate() {   # engine respawn mid-join: travelmate was paused for the fast path; revive it
+	local pf=/var/run/travelmate/travelmate.pid p="" was_disabled=0
+	[ "$(uci -q get travelmate.global.trm_enabled)" = 1 ] || return 0
+	[ -e /etc/rc.d/S*travelmate ] || { /etc/init.d/travelmate enable >/dev/null 2>&1; was_disabled=1; }
+	if [ "$was_disabled" = 0 ]; then
+		[ -f "$pf" ] || return 0   # simulator / not yet started: nothing to compare
+		read -r p _ < "$pf" 2>/dev/null
+		[ -n "$p" ] && kill -0 "$p" 2>/dev/null && return 0
+	fi
+	/etc/init.d/travelmate start >/dev/null 2>&1
+	log "travelmate started by engine"
+}
+
+adopt() {   # once per start: make this engine the only writer there is
+	mkdir -p "$RUN" "$SPOOL"
+	# Extroot pivot can leave post-format flags on the internal upper (lost on the stick boot):
+	# re-assert storage_enabled/library_enabled from the flash state file before the first tick.
+	[ -x /usr/bin/tc-storage ] && /usr/bin/tc-storage resume >/dev/null 2>&1 || true
+	ensure_travelmate
+	chmod 1777 "$SPOOL"   # tc-api runs unprivileged: anyone may enqueue, only this engine consumes
+	rm -f "$RUN/scan.running" "$RUN/update.running"
+	[ -s "$NETWORKS" ] || echo '[]' > "$NETWORKS"
+	cat_name=$(jsonfilter -i /etc/travelcat/unit.json -e '@.cat_name' 2>/dev/null)
+	tailscale_boot_reconnect=0
+	if [ "$(uci -q get travelcat.config.tailscale 2>/dev/null)" = 1 ]; then
+		if [ -x /usr/sbin/tailscaled ] || [ -x /usr/sbin/tailscale ] || [ -f /etc/init.d/tailscale ]; then
+			tailscale_boot_reconnect=1
+		fi
+	fi
+	now; scan_at=0   # the first explicit scan request must not be served from a cache
+	led_find
+	[ -z "$LED" ] || echo none > "$LED/trigger"   # detach whatever the stock led service attached
+	# https-dns-proxy's own init script rewrites dnsmasq's forwarders on start/stop (dhcp_backup,
+	# doh_server). With dnsmasq_config_update empty it never touches dhcp again; its stock
+	# Cloudflare/Google instances give way to the one instance dns_assert writes.
+	/etc/init.d/https-dns-proxy stop >/dev/null 2>&1
+	uci set https-dns-proxy.config.dnsmasq_config_update=''
+	while [ -n "$(uci -q get https-dns-proxy.@https-dns-proxy[0])" ]; do
+		uci -q delete https-dns-proxy.@https-dns-proxy[0]
+	done
+	uci commit https-dns-proxy
+	/etc/init.d/https-dns-proxy disable >/dev/null 2>&1
+	uci -q delete "$DNSMASQ".doh_server
+	uci -q delete "$DNSMASQ".doh_backup_server
+	uci -q delete "$DNSMASQ".doh_backup_noresolv
+	uci commit dhcp
+}
+
+case "${1:-}" in
+drain)
+	read_cfg
+	drain_actions
+	command -v vpn_process_pending >/dev/null 2>&1 && vpn_process_pending
+;;
+"")
+	dns_worker_pid=""
+	trap 'kill_blinker; [ -n "$dns_worker_pid" ] && kill "$dns_worker_pid" 2>/dev/null' EXIT
+	trap 'exit 0' TERM INT HUP
+	adopt
+	log "engine started"
+	rm -f "$RUN/dns.dirty"   # first tick re-asserts the blocklist link and marks it if needed
+	tick   # publish the first truth before the DNS worker reads it (no stale-state race)
+	rm -f "$RUN/dns.degraded"
+	dns_worker &
+	dns_worker_pid=$!
+	while :; do
+		# sleep TICK, but poll the spool once a second so a PWA action lands ~1 s later instead
+		# of waiting for the next full pass; while a direct join is active, observe every second
+		s=$TICK
+		[ -n "$joining" ] && s=1
+		while [ "$s" -gt 0 ]; do
+			sleep 1 &
+			wait $! 2>/dev/null || true
+			s=$((s - 1))
+			set -- "$SPOOL"/*.json
+			[ -f "$1" ] && break
+		done
+		tick
+	done
+;;
+*)
+	echo "usage: tc-state [drain]" >&2
+	exit 2
+;;
+esac

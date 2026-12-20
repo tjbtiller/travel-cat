@@ -1,0 +1,17 @@
+# secrets & generated artifacts — never commit
+identities/unit-*.json
+identities/unit-*.conf
+cards/
+images/
+*.log
+__pycache__/
+
+# image build artifacts — never commit (tools/build-image.sh)
+imagebuilder/
+build/
+
+# extras channel staging/publish tree — local only, never committed
+extras-channel/
+
+# stable OTA channel staging — local only
+releases-stable/

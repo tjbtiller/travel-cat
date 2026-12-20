@@ -1,0 +1,16 @@
+#!/bin/sh /etc/rc.common
+# tc-ota — Travel Cat's updater at boot (docs/OTA.md; the updater is /usr/bin/tc-ota).
+# Puts the nightly line in root's crontab (a minute of its own inside the quiet hour, kept
+# across upgrades) and settles an update that was in flight when the cat last went down:
+# tc-ota postboot waits for the new image to come up healthy and rolls it back when it does not.
+# START=11: after travelcat-identity (S10) made /var/run/travelcat. postboot polls for the
+# services it judges, so it does not matter that they start later. Nothing stays alive here:
+# the updater runs from cron, or by hand.
+# shellcheck disable=SC2034  # START is read by /etc/rc.common
+START=11
+
+start() {
+	mkdir -p /var/run/travelcat/ui && chmod 1777 /var/run/travelcat/ui   # tc-api (nobody) marks "app in use" here
+	/usr/bin/tc-ota cron
+	( /usr/bin/tc-ota postboot </dev/null >/dev/null 2>&1 ) &
+}

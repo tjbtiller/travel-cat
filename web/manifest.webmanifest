@@ -1,0 +1,46 @@
+{
+  "name": "Travel Cat",
+  "short_name": "Travel Cat",
+  "description": "Your travel cat — hotel wifi, one tap. Pick a network, follow the sign-in, and everyone's online.",
+  "id": "/travelcat/",
+  "start_url": "/travelcat/",
+  "scope": "/travelcat/",
+  "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
+  "orientation": "portrait",
+  "background_color": "#FAF6EF",
+  "theme_color": "#FAF6EF",
+  "lang": "en",
+  "dir": "ltr",
+  "categories": ["utilities", "travel"],
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icons/maskable-192.png", "sizes": "192x192", "type": "image/png", "purpose": "maskable" },
+    { "src": "icons/maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" },
+    { "src": "icons/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ],
+  "screenshots": [
+    {
+      "src": "screenshots/home-phone.png",
+      "sizes": "780x1688",
+      "type": "image/png",
+      "form_factor": "narrow",
+      "label": "Travel Cat online at home"
+    },
+    {
+      "src": "screenshots/walkthrough-phone.png",
+      "sizes": "780x1688",
+      "type": "image/png",
+      "form_factor": "narrow",
+      "label": "Meet Travel Cat — two-minute setup"
+    },
+    {
+      "src": "screenshots/home-wide.png",
+      "sizes": "1100x844",
+      "type": "image/png",
+      "form_factor": "wide",
+      "label": "Travel Cat on a laptop"
+    }
+  ]
+}

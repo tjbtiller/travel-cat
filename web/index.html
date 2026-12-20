@@ -1,0 +1,541 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<title>Travel Cat</title>
+<meta name="description" content="Your travel cat — hotel wifi, one tap.">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#FAF6EF" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#191612" media="(prefers-color-scheme: dark)">
+<!-- blob: in media-src: a player script on this origin feeds a <video> through a MediaSource blob URL (hls.js). Scripts are 'self' only, so only our own pages can make those blobs. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: http://travel.cat:8081; media-src 'self' blob: http://travel.cat:8081; connect-src 'self' http://travel.cat:8081; manifest-src 'self'; worker-src 'self'; base-uri 'self'; form-action 'self'">
+<!-- iOS Add to Home Screen: works on plain http (service worker needs a secure context and registers only when available) -->
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="Travel Cat">
+<meta name="application-name" content="Travel Cat">
+<meta name="format-detection" content="telephone=no">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+<link rel="icon" href="icons/icon-192.png" type="image/png" sizes="192x192">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png" sizes="180x180">
+<link rel="stylesheet" href="css/app.css?v=__BUILD_ID__">
+</head>
+<body>
+
+<header class="topbar">
+  <div id="status-pill" class="pill pill-offline" role="status" aria-live="polite">
+    <span class="dot" aria-hidden="true"></span><span id="pill-text">Starting…</span>
+  </div>
+  <div class="topbar-name"><span id="unit-name">Travel Cat</span><span class="paw" aria-hidden="true">🐾</span></div>
+</header>
+
+<main id="app" tabindex="-1">
+
+  <div class="conn-banner" id="conn-banner" role="status" hidden>Travel Cat went quiet — trying again…</div>
+
+  <div class="degraded-banner" id="degraded-banner" role="alert"
+       aria-labelledby="degraded-banner-title" aria-describedby="degraded-banner-sub" hidden>
+    <div class="degraded-banner-text">
+      <strong id="degraded-banner-title">Travel Cat needs a restart</strong>
+      <span id="degraded-banner-sub">USB storage was removed — restart to recover. Nothing on the stick is erased.</span>
+    </div>
+    <button class="btn btn-danger" id="degraded-restart" type="button">Restart Travel Cat</button>
+  </div>
+
+  <!-- ============ HOME / status ============ -->
+  <section class="screen" id="screen-home" aria-labelledby="status-title">
+    <div class="status-card" id="status-card" data-state="loading">
+      <div class="mascot-wrap">
+        <svg class="mascot" viewBox="0 0 96 96" aria-hidden="true"><use id="mascot-use" href="#cat-offline"></use></svg>
+      </div>
+      <h1 id="status-title">Waking up…</h1>
+      <p id="status-sub">Talking to your cat…</p>
+      <div class="status-actions" id="status-actions" hidden>
+        <button class="btn btn-primary" id="status-action" type="button" hidden>Action</button>
+        <button class="btn btn-ghost" id="portal-recheck" type="button" hidden>I've signed in — check again</button>
+      </div>
+      <p class="inline-status" id="join-note" role="status" hidden></p>
+    </div>
+
+    <button class="notice-btn" id="update-banner" type="button" hidden>
+      <span class="notice-dot" aria-hidden="true"></span>
+      <span class="row-main">
+        <span class="row-label" id="update-banner-title">Update available</span>
+        <span class="row-sub2" id="update-banner-sub">Tap to review</span>
+      </span>
+      <span class="chev" aria-hidden="true">›</span>
+    </button>
+
+    <button class="notice-btn" id="storage-banner" type="button" hidden>
+      <span class="notice-dot" aria-hidden="true"></span>
+      <span class="row-main">
+        <span class="row-label" id="storage-banner-title">Extra storage</span>
+        <span class="row-sub2" id="storage-banner-sub">Tap to review</span>
+      </span>
+      <span class="chev" aria-hidden="true">›</span>
+    </button>
+
+    <button class="notice-btn" id="library-banner" type="button" hidden>
+      <span class="notice-dot" aria-hidden="true"></span>
+      <span class="row-main">
+        <span class="row-label" id="library-banner-title">Library paused</span>
+        <span class="row-sub2" id="library-banner-sub">Tap to review</span>
+      </span>
+      <span class="chev" aria-hidden="true">›</span>
+    </button>
+
+    <div class="rows" id="home-rows">
+      <button class="row" id="row-protection" type="button">
+        <span class="row-main"><span class="row-label">Protection</span></span>
+        <span class="row-value" id="row-protection-value">Strict ON</span><span class="chev" aria-hidden="true">›</span>
+      </button>
+      <button class="row" id="row-vpn" type="button">
+        <span class="row-main"><span class="row-label">VPN</span></span>
+        <span class="row-value" id="row-vpn-value">Off</span><span class="chev" aria-hidden="true">›</span>
+      </button>
+      <button class="row" id="row-dns" type="button">
+        <span class="row-main"><span class="row-label">Ad filter</span></span>
+        <span class="row-value" id="row-dns-value">AdGuard</span><span class="chev" aria-hidden="true">›</span>
+      </button>
+      <button class="row" id="row-networks" type="button">
+        <span class="row-main"><span class="row-label">Wi-Fi networks</span></span>
+        <span class="row-value" id="row-net-value">None</span><span class="chev" aria-hidden="true">›</span>
+      </button>
+      <button class="row library-row" id="row-library" type="button" data-tone="none">
+        <span class="row-main">
+          <span class="row-label">Library</span>
+          <span class="row-sub2" id="library-row-sub">Add a USB stick to keep photos, music &amp; files</span>
+        </span>
+        <span class="row-value" id="library-row-value">Set up</span><span class="chev" aria-hidden="true">›</span>
+      </button>
+      <div class="extras-offers" id="extras-offers" role="region" aria-live="polite" hidden>
+        <h2 class="extras-offers-title" id="extras-offers-title">A new extra for Travel Cat</h2>
+        <p class="extras-offers-sub">Optional — add it with one tap.</p>
+        <div class="rows" id="extras-offer-rows"></div>
+      </div>
+      <button class="row" id="row-install" type="button" hidden>
+        <span class="row-main">
+          <span class="row-label" id="install-label">Install app</span>
+          <span class="row-sub2" id="install-sub">On your home screen</span>
+        </span>
+        <svg class="icon row-icon" aria-hidden="true"><use href="#ic-install"></use></svg>
+      </button>
+      <button class="row" id="row-settings" type="button">
+        <span class="row-main"><span class="row-label">Settings</span></span>
+        <span class="row-value" id="row-set-value">Simple</span><span class="chev" aria-hidden="true">›</span>
+      </button>
+    </div>
+
+    <p class="fineprint" id="unit-fineprint">Travel Cat · travel.cat</p>
+  </section>
+
+  <!-- ============ NETWORKS / SSID picker ============ -->
+  <section class="screen" id="screen-networks" hidden aria-labelledby="net-title">
+    <button class="back" type="button" data-go="#home"><span aria-hidden="true">‹</span> Home</button>
+    <h1 class="screen-title" id="net-title">Wi-Fi networks</h1>
+    <p class="screen-sub">Pick the one you want Travel Cat to share.</p>
+    <h2 class="group-title" id="saved-heading" hidden>Saved networks</h2>
+    <div class="rows" id="saved-list" role="group" aria-label="Saved networks"></div>
+    <h2 class="group-title" id="nearby-heading">Nearby</h2>
+    <div class="rows" id="net-list" role="group" aria-label="Wi-Fi networks in range"></div>
+    <div class="empty" id="net-empty" hidden>
+      <svg class="mascot mascot-sm" viewBox="0 0 96 96" aria-hidden="true"><use href="#cat-offline"></use></svg>
+      <p id="net-empty-text">No networks in range yet.</p>
+    </div>
+    <p class="inline-status" id="net-status" role="status" hidden></p>
+    <button class="btn" id="btn-rescan" type="button">Scan again</button>
+    <details class="help">
+      <summary>Why do some networks ask me to sign in?</summary>
+      <p>Hotels often show their own sign-in page after you connect. When that happens, Travel Cat shows a
+        <b>Finish sign-in</b> button on the home screen — one tap, sign in, and come back.</p>
+    </details>
+  </section>
+
+  <!-- ============ PROTECTION ============ -->
+  <section class="screen" id="screen-protection" hidden aria-labelledby="prot-title">
+    <button class="back" type="button" data-go="#home"><span aria-hidden="true">‹</span> Home</button>
+    <h1 class="screen-title" id="prot-title">Protection</h1>
+    <p class="screen-sub">Travel Cat filters known bad sites before they reach your devices.</p>
+
+    <div class="info-card" id="prot-card" data-tone="paused">
+      <div class="info-card-top"><span class="badge" id="prot-badge">Paused</span></div>
+      <h2 class="info-title" id="prot-headline">Protection is paused</h2>
+      <p class="info-sub" id="prot-summary">Travel Cat isn’t connected yet. Protection turns on automatically on untrusted Wi-Fi.</p>
+      <p class="info-line" id="prot-detail">Captive sign-in pages and offline networks are never filtered, so you can always sign in.</p>
+    </div>
+
+    <div class="rows">
+      <div class="row static-row" id="prot-list-row">
+        <span class="row-main">
+          <span class="row-label">Protection list</span>
+          <span class="row-sub2" id="prot-list-sub">Turns on automatically when online on an untrusted network</span>
+        </span>
+        <span class="row-value" id="prot-list-value">Off until online</span>
+      </div>
+    </div>
+    <p class="field-hint" id="prot-updated" hidden></p>
+
+    <p class="inline-note warn" id="prot-err" role="alert" hidden></p>
+    <p class="inline-note" id="prot-msg" role="status" hidden></p>
+    <button class="btn btn-primary" id="btn-blocklist-update" type="button">Update blocklist now</button>
+
+    <div class="explain-card">
+      <h2>What this protects you from</h2>
+      <ul class="prot-list">
+        <li><b>Spyware &amp; malware</b> — sites that try to install harmful software.</li>
+        <li><b>Phishing &amp; scams</b> — fake login and payment pages.</li>
+        <li><b>Ads &amp; trackers</b> — known advertising and tracking domains.</li>
+      </ul>
+      <p class="fineprint small">Travel Cat uses a large known-bad-sites list that updates itself daily in the background. A small built-in backup list protects you while the full list downloads.</p>
+    </div>
+
+    <details class="help">
+      <summary>Home or public — what changes?</summary>
+      <p>A <b>trusted home</b> network turns the blocklist off for lighter, faster browsing — the DNS lock stays on. Every other Wi-Fi network gets <b>strict protection</b> automatically. You can change this for any saved network.</p>
+    </details>
+  </section>
+
+  <!-- ============ VPN ============ -->
+  <section class="screen" id="screen-vpn" hidden aria-labelledby="vpn-title">
+    <button class="back" type="button" data-go="#home"><span aria-hidden="true">‹</span> Home</button>
+    <h1 class="screen-title" id="vpn-title">VPN</h1>
+    <p class="screen-sub">A private tunnel for hotel and café Wi-Fi. Pick Mullvad, or bring a WireGuard file from your home router.</p>
+
+    <div class="info-card" id="vpn-card" data-tone="off">
+      <div class="info-card-top"><span class="badge" id="vpn-badge">Off</span></div>
+      <h2 class="info-title" id="vpn-headline">VPN is off</h2>
+      <p class="info-sub" id="vpn-summary">No VPN is protecting your connection right now.</p>
+      <p class="info-line" id="vpn-kill">Kill switch: when a VPN is on, Travel Cat blocks the internet if it drops — nothing leaks.</p>
+    </div>
+
+    <p class="inline-note warn" id="vpn-error" role="alert" hidden></p>
+
+    <h2 class="group-title">Add a VPN</h2>
+    <div class="rows vpn-options">
+      <button class="row vpn-option" id="row-add-mullvad" type="button">
+        <span class="row-main">
+          <span class="row-label">Mullvad VPN</span>
+          <span class="row-sub2">No app or email — just your 16-digit Mullvad account number</span>
+        </span>
+        <span class="chev" aria-hidden="true">›</span>
+      </button>
+      <button class="row vpn-option" id="row-add-home" type="button">
+        <span class="row-main">
+          <span class="row-label">Home VPN</span>
+          <span class="row-sub2">Use a WireGuard .conf file from your home router</span>
+        </span>
+        <span class="chev" aria-hidden="true">›</span>
+      </button>
+    </div>
+
+    <h2 class="group-title" id="vpn-saved-heading" hidden>Your VPNs</h2>
+    <div class="rows" id="vpn-profiles" role="group" aria-label="Saved VPNs"></div>
+    <p class="empty-inline" id="vpn-empty">No VPNs set up yet. Add one above whenever you’re on public Wi-Fi.</p>
+
+    <details class="help" id="vpn-tailscale">
+      <summary>Tailscale — needs a USB stick</summary>
+      <p>Tailscale is a separate add-on that <b>needs a USB stick</b> plugged into Travel Cat — it’s too big for the built-in 16 MB storage and isn’t included. To reach your home network, use <b>Home VPN</b> above; it does the same job with no extra hardware. When a stick is set up under <b>Settings → Extra storage</b>, you can add Tailscale there — it’s experimental, uses a lot of memory and may be slow.</p>
+    </details>
+    <details class="help">
+      <summary>Is a VPN safe to use?</summary>
+      <p>Travel Cat’s <b>kill switch</b> stays on while a VPN is active: if the tunnel drops, internet to your devices is blocked until it recovers, so nothing slips out unprotected. During hotel sign-in pages the switch pauses so you can sign in, then turns back on.</p>
+    </details>
+  </section>
+
+  <!-- ============ DNS picker ============ -->
+  <section class="screen" id="screen-dns" hidden aria-labelledby="dns-title">
+    <button class="back" type="button" data-go="#home"><span aria-hidden="true">‹</span> Home</button>
+    <h1 class="screen-title" id="dns-title">Internet helper</h1>
+    <p class="screen-sub">How should Travel Cat filter the internet for everyone here?</p>
+    <div class="rows choice-list" id="dns-list" role="radiogroup" aria-labelledby="dns-title"></div>
+    <p class="inline-note warn" id="dns-degraded" hidden>
+      <b>Private DNS unreachable.</b> Using the network’s own DNS until it recovers.
+    </p>
+  </section>
+
+  <!-- ============ LIBRARY (mini-NAS: photos, music, videos, files) ============ -->
+  <section class="screen" id="screen-library" hidden aria-labelledby="library-title">
+    <div class="library-head">
+      <button class="back" type="button" data-go="#home"><span aria-hidden="true">‹</span> Home</button>
+      <button class="btn btn-ghost lib-settings-btn" id="library-settings-btn" type="button" aria-label="Library settings">Settings</button>
+    </div>
+    <h1 class="screen-title" id="library-title">Library</h1>
+    <div class="library-card" id="library-card">
+      <div class="library-card-top">
+        <span class="library-card-name" id="library-card-name">Travel Cat</span>
+        <span class="library-card-free" id="library-card-free">Not set up yet</span>
+      </div>
+      <div class="lib-bar" id="library-bar" role="progressbar" aria-label="Library storage used" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span id="library-bar-fill"></span></div>
+      <p class="lib-missing" id="library-missing" hidden>USB stick missing</p>
+    </div>
+    <p class="inline-note warn" id="library-ram-warn" role="status" hidden>Tailscale and Library both use memory — Travel Cat may be slow while both are on.</p>
+    <p class="inline-note warn" id="library-missing-note" role="status" hidden>Library paused — USB stick was removed. Plug it back in — it resumes on its own.</p>
+    <div class="seg-tabs" id="library-tabs" role="tablist" aria-label="Library sections">
+      <button class="seg-tab" id="lib-tab-photos" type="button" role="tab" aria-selected="true" aria-controls="lib-panel-photos" data-lib-tab="photos">Photos</button>
+      <button class="seg-tab" id="lib-tab-music" type="button" role="tab" aria-selected="false" aria-controls="lib-panel-music" data-lib-tab="music">Music</button>
+      <button class="seg-tab" id="lib-tab-videos" type="button" role="tab" aria-selected="false" aria-controls="lib-panel-videos" data-lib-tab="videos">Videos</button>
+      <button class="seg-tab" id="lib-tab-files" type="button" role="tab" aria-selected="false" aria-controls="lib-panel-files" data-lib-tab="files">Files</button>
+    </div>
+    <div class="lib-panel" id="lib-panel-photos" role="tabpanel" aria-labelledby="lib-tab-photos"></div>
+    <div class="lib-panel" id="lib-panel-music" role="tabpanel" aria-labelledby="lib-tab-music" hidden></div>
+    <div class="lib-panel" id="lib-panel-videos" role="tabpanel" aria-labelledby="lib-tab-videos" hidden></div>
+    <div class="lib-panel" id="lib-panel-files" role="tabpanel" aria-labelledby="lib-tab-files" hidden></div>
+    <input type="file" id="lib-file-input" class="file-input" multiple aria-label="Choose files to upload">
+  </section>
+
+  <!-- ============ SETTINGS ============ -->
+  <section class="screen" id="screen-settings" hidden aria-labelledby="settings-title">
+    <button class="back" type="button" data-go="#home"><span aria-hidden="true">‹</span> Home</button>
+    <h1 class="screen-title" id="settings-title">Settings</h1>
+
+    <h2 class="group-title" id="tier-heading">Experience level</h2>
+    <div class="rows choice-list" id="tier-list" role="radiogroup" aria-labelledby="tier-heading"></div>
+    <p class="fineprint small" id="tier-note">Simple covers everyday use. Nothing is ever deleted when you switch.</p>
+    <p class="fineprint small" id="admin-note" role="status" hidden></p>
+
+    <h2 class="group-title">Network</h2>
+    <div class="rows">
+      <button class="row" id="row-wifi-password" type="button">
+        <span class="row-main">
+          <span class="row-label">Wi-Fi password</span>
+          <span class="row-sub2">Protect Travel Cat’s own Wi-Fi</span>
+        </span>
+        <span class="row-value" id="wifi-pw-value">Open</span><span class="chev" aria-hidden="true">›</span>
+      </button>
+      <button class="row" id="row-settings-dns" type="button">
+        <span class="row-main"><span class="row-label">Internet helper</span></span>
+        <span class="row-value" id="row-settings-dns-value">AdGuard</span><span class="chev" aria-hidden="true">›</span>
+      </button>
+      <button class="row" id="row-forget" type="button" hidden>
+        <span class="row-main">
+          <span class="row-label">Forget <span id="forget-ssid"></span></span>
+          <span class="row-sub2">Stop joining this network automatically</span>
+        </span>
+        <span class="chev" aria-hidden="true">›</span>
+      </button>
+      <button class="row" id="row-reboot" type="button">
+        <span class="row-main">
+          <span class="row-label">Restart Travel Cat</span>
+          <span class="row-sub2">Back in about 30 seconds</span>
+        </span>
+        <span class="chev" aria-hidden="true">›</span>
+      </button>
+    </div>
+    <p class="inline-note warn" id="wifi-pw-note" role="status" hidden></p>
+
+    <h2 class="group-title" id="storage-heading">Extra storage</h2>
+    <div class="rows" aria-labelledby="storage-heading">
+      <button class="row storage-row" id="row-storage" type="button" data-tone="none">
+        <span class="row-main">
+          <span class="row-label" id="storage-label">Extra storage</span>
+          <span class="row-sub2" id="storage-sub">No USB stick plugged in</span>
+        </span>
+        <span class="chev" aria-hidden="true">›</span>
+      </button>
+    </div>
+
+    <div id="settings-basic" hidden>
+      <h2 class="group-title">Comfort</h2>
+      <div class="rows">
+        <button class="row" id="row-led" type="button" role="switch" aria-checked="false">
+          <span class="row-main"><span class="row-label">Status light</span></span>
+          <span class="row-value" id="led-state">On</span>
+          <span class="switch" aria-hidden="true"><span></span></span>
+        </button>
+      </div>
+    </div>
+
+    <!-- Software is every tier's, so it stands outside the tier-gated groups: an update must never
+         hide behind the Experience level (it did, and the default tier had no way to update at all). -->
+    <h2 class="group-title">Software</h2>
+    <div class="rows">
+      <button class="row" id="row-update" type="button">
+        <span class="row-main"><span class="row-label">Software update</span></span>
+        <span class="row-value" id="update-state">Check for updates</span><span class="chev" aria-hidden="true">›</span>
+      </button>
+    </div>
+
+    <div id="settings-advanced" hidden>
+      <h2 class="group-title">Advanced</h2>
+      <div class="rows">
+        <a class="row" href="/luci/" target="_blank" rel="noopener noreferrer">
+          <span class="row-main">
+            <span class="row-label">Open LuCI</span>
+            <span class="row-sub2">The workshop — easy to break things here</span>
+          </span>
+          <span class="chev" aria-hidden="true">↗</span>
+        </a>
+      </div>
+    </div>
+
+    <button class="btn" id="btn-replay" type="button">Show me around again</button>
+  </section>
+</main>
+
+<!-- ============ persistent Library mini-player ============ -->
+<div class="mini-player" id="mini-player" hidden>
+  <button class="mp-open" id="mp-open" type="button" aria-label="Now playing">♪</button>
+  <div class="mp-meta">
+    <span class="mp-title" id="mp-title"></span>
+    <span class="mp-sub" id="mp-sub"></span>
+  </div>
+  <button class="mp-btn" id="mp-prev" type="button" aria-label="Previous track">⏮</button>
+  <button class="mp-btn" id="mp-play" type="button" aria-label="Play">▶</button>
+  <button class="mp-btn" id="mp-next" type="button" aria-label="Next track">⏭</button>
+  <audio id="lib-audio" preload="metadata"></audio>
+</div>
+
+<!-- ============ WALKTHROUGH overlay ============ -->
+<div class="walkthrough" id="walkthrough" hidden role="dialog" aria-modal="true" aria-labelledby="wt-title-0">
+  <div class="wt-scroll">
+  <div class="wt-panel">
+    <div class="wt-step" data-step="0">
+      <div class="mascot-wrap">
+        <svg class="mascot mascot-lg" viewBox="0 0 96 96" aria-hidden="true"><use href="#cat-happy"></use></svg>
+      </div>
+      <p class="eyebrow">Travel Cat</p>
+      <h1 id="wt-title-0">Hi! I'm <span id="wt-name">Travel Cat</span>.</h1>
+      <p class="wt-sub">Your travel cat. Wi-Fi everywhere you go — two minutes to set up?</p>
+      <button class="btn btn-primary" id="wt-begin" type="button">Let's go</button>
+      <button class="btn btn-ghost" id="wt-skip" type="button">Skip for now</button>
+    </div>
+
+    <div class="wt-step" data-step="1" hidden>
+      <div class="mascot-wrap small">
+        <svg class="mascot" viewBox="0 0 96 96" aria-hidden="true"><use href="#cat-associated"></use></svg>
+      </div>
+      <h1 id="wt-title-1">What should I call you?</h1>
+      <p class="wt-sub">Just for hellos. Your Wi-Fi name stays as printed on the card.</p>
+      <label class="field-label" for="wt-family">Family name</label>
+      <input class="input" id="wt-family" type="text" inputmode="text" autocomplete="off"
+             autocapitalize="words" maxlength="24" placeholder="The Garcias" enterkeyhint="next">
+      <button class="btn btn-primary" id="wt-name-next" type="button">Continue</button>
+      <button class="btn btn-ghost" id="wt-name-skip" type="button">Skip</button>
+    </div>
+
+    <div class="wt-step" data-step="2" hidden>
+      <h1 id="wt-title-2">Pick your internet helper</h1>
+      <p class="wt-sub">AdGuard blocks ads for everyone by default. You can change it any time.</p>
+      <div class="rows choice-list" id="wt-dns-list" role="radiogroup" aria-labelledby="wt-title-2"></div>
+      <button class="btn btn-primary" id="wt-dns-next" type="button">That's fine</button>
+    </div>
+
+    <div class="wt-step" data-step="3" hidden>
+      <div class="mascot-wrap small">
+        <svg class="mascot" viewBox="0 0 96 96" aria-hidden="true"><use href="#cat-associated"></use></svg>
+      </div>
+      <h1 id="wt-title-3">Connect somewhere</h1>
+      <p class="wt-sub">Pick a Wi-Fi network now — at home, or later in a hotel.</p>
+      <button class="btn btn-primary" id="wt-net-now" type="button">Pick a network now</button>
+      <button class="btn btn-ghost" id="wt-net-later" type="button">Later</button>
+    </div>
+
+    <div class="wt-step" data-step="4" hidden>
+      <div class="mascot-wrap">
+        <svg class="mascot mascot-lg" viewBox="0 0 96 96" aria-hidden="true"><use href="#cat-happy"></use></svg>
+      </div>
+      <h1 id="wt-title-4">You're set!</h1>
+      <p class="wt-sub" id="wt-done-copy">One last thing — put Travel Cat on your home screen.</p>
+      <div id="wt-install-how"></div>
+      <button class="btn btn-primary" id="wt-install" type="button" hidden>Install app</button>
+      <button class="btn btn-primary" id="wt-done" type="button">Done</button>
+    </div>
+
+    <div class="wt-dots" id="wt-dots" aria-hidden="true">
+      <span></span><span></span><span></span><span></span><span></span>
+    </div>
+  </div>
+  </div>
+</div>
+
+<!-- ============ bottom sheet (shared by install / password / update / confirm) ============ -->
+<div class="sheet-backdrop" id="sheet-backdrop" hidden>
+  <div class="sheet" id="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title" tabindex="-1">
+    <div class="sheet-grab" aria-hidden="true"></div>
+    <h2 class="sheet-title" id="sheet-title"></h2>
+    <div class="sheet-body" id="sheet-body"></div>
+    <p class="sheet-error" id="sheet-error" role="alert" hidden></p>
+    <div class="sheet-actions" id="sheet-actions"></div>
+  </div>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+<div class="demo-chip" id="demo-chip" hidden>demo data</div>
+
+<!-- lightweight network row template (cloned; no innerHTML) -->
+<template id="tpl-net-row">
+  <button class="row net" type="button">
+    <span class="bars" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+    <span class="row-main"><span class="row-label net-name"></span></span>
+    <svg class="icon lock" aria-hidden="true"><use href="#ic-lock"></use></svg>
+    <span class="current-tag" hidden>Connected</span>
+    <span class="chev" aria-hidden="true">›</span>
+  </button>
+</template>
+
+<!-- ============ mascot + UI icon sprite ============ -->
+<svg class="sprite" width="0" height="0" aria-hidden="true" focusable="false">
+  <defs>
+    <symbol id="cat-base" viewBox="0 0 96 96">
+      <path d="M24 34 L17 10 L40 25 Z" fill="var(--cat-fur,#F6C583)"/>
+      <path d="M24 34 L20 17 L35 25 Z" fill="var(--cat-blush,#F29A6B)" opacity=".65"/>
+      <path d="M72 34 L79 10 L56 25 Z" fill="var(--cat-ink,#2A2622)"/>
+      <path d="M72 34 L75 18 L61 25 Z" fill="var(--cat-blush,#F29A6B)" opacity=".45"/>
+      <ellipse cx="48" cy="56" rx="33" ry="29" fill="var(--cat-fur,#F6C583)"/>
+      <path d="M14 58 H30 M14 64 L30 63 M82 58 H66 M82 64 L66 63" fill="none"
+            stroke="var(--cat-ink,#2A2622)" stroke-width="2" stroke-linecap="round"/>
+      <path d="M45.5 58 h5 l-2.5 3.5 z" fill="var(--cat-ink,#2A2622)"/>
+    </symbol>
+    <symbol id="cat-online" viewBox="0 0 96 96">
+      <use href="#cat-base"/>
+      <path d="M32 51 q6 -8 12 0 M52 51 q6 -8 12 0" fill="none"
+            stroke="var(--cat-ink,#2A2622)" stroke-width="3" stroke-linecap="round"/>
+      <path d="M42 65 q6 6 12 0" fill="none" stroke="var(--cat-ink,#2A2622)" stroke-width="3" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="cat-happy" viewBox="0 0 96 96">
+      <use href="#cat-base"/>
+      <ellipse cx="27" cy="62" rx="5" ry="3" fill="var(--cat-blush,#F29A6B)" opacity=".6"/>
+      <ellipse cx="69" cy="62" rx="5" ry="3" fill="var(--cat-blush,#F29A6B)" opacity=".6"/>
+      <path d="M32 50 q6 -8 12 0 M52 50 q6 -8 12 0" fill="none"
+            stroke="var(--cat-ink,#2A2622)" stroke-width="3" stroke-linecap="round"/>
+      <path d="M41 64 q7 7 14 0" fill="none" stroke="var(--cat-ink,#2A2622)" stroke-width="3" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="cat-associated" viewBox="0 0 96 96">
+      <use href="#cat-base"/>
+      <circle cx="37" cy="52" r="3.4" fill="var(--cat-ink,#2A2622)"/>
+      <circle cx="59" cy="52" r="3.4" fill="var(--cat-ink,#2A2622)"/>
+      <path d="M44 65 h8" fill="none" stroke="var(--cat-ink,#2A2622)" stroke-width="3" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="cat-portal" viewBox="0 0 96 96">
+      <use href="#cat-base"/>
+      <circle cx="36" cy="51" r="4.4" fill="var(--cat-ink,#2A2622)"/>
+      <circle cx="60" cy="51" r="4.4" fill="var(--cat-ink,#2A2622)"/>
+      <ellipse cx="48" cy="66" rx="3" ry="4" fill="var(--cat-ink,#2A2622)"/>
+    </symbol>
+    <symbol id="cat-offline" viewBox="0 0 96 96">
+      <use href="#cat-base"/>
+      <path d="M32 52 q6 5 12 0 M52 52 q6 5 12 0" fill="none"
+            stroke="var(--cat-ink,#2A2622)" stroke-width="3" stroke-linecap="round"/>
+      <path d="M44 65 h8" fill="none" stroke="var(--cat-ink,#2A2622)" stroke-width="3" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="ic-lock" viewBox="0 0 24 24">
+      <rect x="5" y="11" width="14" height="9" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.8"/>
+      <path d="M8 11V8a4 4 0 0 1 8 0v3" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="ic-install" viewBox="0 0 24 24">
+      <path d="M12 4v11m0 0l-4-4m4 4l4-4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M5 19h14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+    </symbol>
+    <symbol id="ic-share" viewBox="0 0 24 24">
+      <path d="M12 15V3m0 0L8 7m4-4l4 4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+      <path d="M8 11H6a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-6a2 2 0 0 0-2-2h-2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </symbol>
+  </defs>
+</svg>
+
+<script src="js/app.js?v=__BUILD_ID__"></script>
+</body>
+</html>

@@ -1,0 +1,14 @@
+#!/bin/sh /etc/rc.common
+# tc-extras — the private extras channel's client at boot (the client is /usr/bin/tc-extras).
+# Puts the nightly line in root's crontab and makes sure the status file exists from the first
+# boot on. The once-per-boot check itself waits for a trusted clock
+# (/etc/hotplug.d/ntp/35-travelcat-extras): before ntpd the network is not up, and an extras check
+# that cannot reach its channel has nothing to do. Nothing stays alive here.
+# START=12: after travelcat-identity (S10) made /var/run/travelcat.
+# shellcheck disable=SC2034  # START is read by /etc/rc.common
+START=12
+
+start() {
+	/usr/bin/tc-extras cron
+	/usr/bin/tc-extras status >/dev/null 2>&1
+}

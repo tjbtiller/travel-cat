@@ -1,0 +1,3 @@
+17 4 * * * apk update
+37 4 * * * /usr/bin/tc-blocklist update
+43 2 * * * /usr/bin/tc-media rescan

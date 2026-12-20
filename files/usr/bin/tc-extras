@@ -1,0 +1,421 @@
+#!/bin/sh
+# tc-extras — Travel Cat's client for the private extras channel.
+#
+# The public firmware channel (tc-ota, the GitHub release tree) carries BASE firmware only. An
+# owner may add more — extras — and those never pass through anything public: they arrive from a
+# separate signed channel of which the image knows only the address:
+#   <extras_url>/manifest.json + manifest.json.sig   usign (Ed25519) — the SAME release key as
+#                                                     firmware: /etc/travelcat/ota.pubkey from ROM
+#   <extras_url>/<file>                              one .tar.gz per extra
+# and nothing is written unless ALL of these pass, in this order:
+#   1. the manifest's usign signature against the ROM key; schema and product right
+#   2. every entry well-formed (name, version, file, sha256, size, signature)
+#   3. the archive's size and sha256 are the entry's
+#   4. the archive's own usign signature (the entry's `signature`) verifies against the ROM key
+#   5. every member is a plain file or directory under THIS extra's own directories:
+#        usr/lib/travelcat/extras/<name>/   etc/travelcat/extras/<name>/   www/travelcat/extras/<name>/
+# The swap is staged in RAM and rolled back on any failure, so a failed install leaves what was
+# there. No name, note or file of an extra is ever in the public firmware: this client knows a
+# channel address and nothing else.
+#
+# Usage: tc-extras check            ask the channel (the PWA, cron): refresh the offer and RESTORE
+#                                  what a firmware update removed. It never installs anything new.
+#        tc-extras boot             the same check, once per boot once the clock is trusted
+#                                  (/etc/hotplug.d/ntp/35-travelcat-extras): up to BOOT_TRIES
+#                                  tries BOOT_GAP s apart while the network is still coming up;
+#                                  "unreachable" is logged on the last try only.
+#        tc-extras install <name>   install one extra the channel offers — the engine's action,
+#                                  behind the PWA's confirm; no admin grant: the gates above are it
+#        tc-extras remove <name>    remove an installed extra
+#        tc-extras status           the status JSON, as tc-api serves it
+#        tc-extras cron             (re)install the nightly crontab line
+#
+# State: /var/run/travelcat/extras-channel.json (tmpfs; merged into the state the PWA reads) and
+# /etc/travelcat/extras-state.json (flash; kept across a firmware update — that is how the client
+# knows what to restore). Written whole or not at all, and only when something changed.
+#
+# A firmware update replaces the whole overlay, so every installed extra's files go with it while
+# its record on flash stays: the next check (boot, nightly, or the PWA's) puts them back from the
+# signed channel. A channel that cannot be reached is not an error — a cat offline is normal —
+# the last verified offer simply stays on show.
+
+RUN=/var/run/travelcat
+STATUS=$RUN/extras-channel.json
+LOG=$RUN/extras.log
+LOCK=$RUN/extras-channel.lock
+BOOTFLAG=$RUN/extras.bootcheck
+FSTATE=/etc/travelcat/extras-state.json
+VERSION=/etc/travelcat/version.json
+PUBKEY=/etc/travelcat/ota.pubkey
+WORK=/tmp/travelcat-extras
+LIB=/usr/lib/travelcat/extras
+ETC=/etc/travelcat/extras
+WEB=/www/travelcat/extras
+ROOTS="$LIB $ETC $WEB"
+DEFAULT_URL='https://store.tyler-browning.com/travelcat/extras'
+MEMINFO=${TC_EXTRAS_MEMINFO:-/proc/meminfo}
+MAX_MEMBERS=2000                   # a bundle's limits: files, and KiB once unpacked
+MAX_UNPACKED=16384
+LOG_MAX=64                         # KiB of log kept in tmpfs
+FDEFAULT='{"schema":1,"installed":{},"seen":null,"seen_at":null,"last_check":null,"outcome":null,"problem":null,"action":null}'
+TAB=$(printf '\t')
+BOOT_TRIES=3                        # the boot check's ladder: the first trusted clock can precede working DNS
+BOOT_GAP=${TC_EXTRAS_BOOT_GAP:-60}  # seconds between tries (bench 2026-12-19: 30 s after ONLINE was too early)
+
+now() { date +%s; }
+cfg() { uci -q get "travelcat.config.$1" 2>/dev/null; }
+num() { case "$1" in ''|*[!0-9]*|null) echo 0 ;; *) echo "$1" ;; esac; }
+
+log() {   # syslog (the ring) and a capped file (what the ring has already lost)
+	logger -t tc-extras "$*"
+	[ -d "$RUN" ] || return 0
+	echo "$(date '+%F %T') $*" >> "$LOG"
+	[ "$(wc -c < "$LOG")" -gt $((LOG_MAX * 1024)) ] && tail -n 200 "$LOG" > "$LOG.tmp" && mv -f "$LOG.tmp" "$LOG"
+}
+
+# ---- state -----------------------------------------------------------------------------------------------
+st_load() {
+	[ -s "$FSTATE" ] || printf '%s\n' "$FDEFAULT" > "$FSTATE"
+	jq -e 'type == "object" and (.schema == 1) and ((.installed | type) == "object")' "$FSTATE" >/dev/null 2>&1 || printf '%s\n' "$FDEFAULT" > "$FSTATE"
+}
+st_set() {   # st_set <filter> [jq options…]: the file changes only when the result differs, never to a broken one
+	local f=$1; shift
+	jq "$@" "$f" "$FSTATE" > "$FSTATE.tmp" 2>/dev/null || { rm -f "$FSTATE.tmp"; return 1; }
+	cmp -s "$FSTATE.tmp" "$FSTATE" && rm -f "$FSTATE.tmp" || mv -f "$FSTATE.tmp" "$FSTATE"
+}
+present() { [ -d "$LIB/$1" ] || [ -d "$ETC/$1" ] || [ -d "$WEB/$1" ]; }   # an installed extra's files are there
+
+# ---- the status the PWA reads ----------------------------------------------------------------------------
+my_build() { num "$(jq -r '.build_id // 0' "$VERSION" 2>/dev/null)"; }
+installed_json() {   # the installed map, each entry with a live "missing" flag
+	local flags n
+	flags=$(
+		for n in $(jq -r '.installed // {} | keys[]' "$FSTATE" 2>/dev/null); do
+			printf '%s %s\n' "$n" "$(present "$n" && echo false || echo true)"
+		done | jq -Rs 'split("\n") | map(select(length > 0) | split(" ")) | map({(.[0]): .[1]}) | add // {}'
+	)
+	jq -c --argjson f "$flags" '(.installed // {}) as $i | reduce ($i | keys[]) as $k ({}; .[$k] = ($i[$k] + {missing: ($f[$k] == "true")}))' "$FSTATE" 2>/dev/null
+}
+publish() {   # $1 = busy (checking|installing|removing) or empty — rebuilt from flash and from the disk
+	mkdir -p "$RUN"
+	jq -n --argjson f "$(cat "$FSTATE" 2>/dev/null)" --argjson inst "$(installed_json)" --arg busy "${1:-}" --argjson cur "$(my_build)" '
+		def offer($i): {name, version, size, notes: (.notes // ""), min_build: (.min_build // 0),
+			needs_firmware: ((.min_build // 0) > $cur), installed: ($i != null),
+			update: ($i != null and $i.sha256 != .sha256), missing: ($i.missing // false)};
+		$f | .busy = (if $busy == "" then null else $busy end)
+		| .available = [ (.seen // {}) | to_entries[] | .key as $n | (.value + {name: $n}) | offer($inst[$n] // null) ]
+		| .installed = [ $inst | to_entries[] | {name: .key, version: .value.version, missing: (.value.missing // false),
+			on_channel: (($f.seen // {})[.key] != null)} ]
+		| del(.schema, .seen, .seen_at)' > "$STATUS.tmp" 2>/dev/null && mv -f "$STATUS.tmp" "$STATUS"
+}
+finish() {   # finish <exit code>: status is current; the lock was this process's fd 9
+	publish ""
+	rm -rf "$WORK"
+	exit "$1"
+}
+
+# ---- gates -----------------------------------------------------------------------------------------------
+lock() {   # one client at a time (cron, the engine's actions, the boot check): the lock is fd 9 of this process
+	mkdir -p "$RUN"
+	exec 9>>"$LOCK"
+	flock -n 9 || { log "busy: another extras pass holds the lock"; exit 75; }
+}
+url_ok() {   # the channel is https — or plain http on loopback, which is only ever the bench's mock channel
+	case "$1" in
+	https://*) return 0 ;;
+	http://127.*|http://localhost[:/]*|http://\[::1\][:/]*) return 0 ;;
+	esac
+	return 1
+}
+base_url() {   # travelcat.extras.url (UCI) overrides the baked default; legacy config.extras_url still read
+	local b
+	b=$(uci -q get travelcat.extras.url 2>/dev/null)
+	[ -n "$b" ] || b=$(cfg extras_url)
+	echo "${b:-$DEFAULT_URL}" | sed 's|/*$||'
+}
+name_ok() {   # a channel extra's name: what a directory, a uci value and a log line can carry
+	case "$1" in ''|[0-9-]*|*[!a-z0-9_-]*) return 1 ;; esac
+	[ ${#1} -le 32 ]
+}
+file_ok() {   # an archive's name as the manifest gives it: one path component, no climb
+	case "$1" in ''|.*|*..*|*/*|*[!A-Za-z0-9._-]*) return 1 ;; esac
+}
+room_for() {   # $1 = bytes: RAM for the archive and its staged copy, the overlay for the new and the previous copy
+	local mem free need
+	need=$(( $1 / 1024 + 1 ))
+	mem=$(awk '/^MemAvailable:/ {print $2}' "$MEMINFO" 2>/dev/null)
+	free=$(df -k /usr/lib/travelcat 2>/dev/null | awk 'NR == 2 {print $4}')
+	[ "${mem:-0}" -ge $(( 2 * need + 8192 )) ] && [ "${free:-0}" -ge $(( 2 * need + 512 )) ]
+}
+
+problem_for() {   # one calm sentence per outcome; the PWA shows it as it is
+	case $1 in
+	unsigned|insecure) echo "The extras channel did not pass its security check. Nothing was changed." ;;
+	malformed) echo "The extras channel answered with something this cat cannot use. Nothing was changed." ;;
+	image) echo "That extra did not match what was signed. Nothing was changed." ;;
+	space) echo "Not enough free space to add that right now. Nothing was changed." ;;
+	too-old) echo "This cat needs a firmware update before it can add that." ;;
+	missing) echo "That is not on the extras channel." ;;
+	failed) echo "That could not be added. Nothing was changed." ;;
+	*) echo "" ;;
+	esac
+}
+
+# ---- the channel -----------------------------------------------------------------------------------------
+fetch() {   # $1 = out, $2 = max time, $3 = url, [$4 = request header] — https scheme pinned, no redirect downgrade
+	local out=$1 max=$2 url=$3 hdr=${4:-} proto='=https' redir='=https'
+	case "$url" in
+	http://127.*|http://localhost[:/]*|http://\[::1\][:/]*) proto='=http'; redir='=http' ;;
+	esac
+	if [ -n "$hdr" ]; then
+		curl -sSL -f --connect-timeout 20 --max-time "$max" --proto "$proto" --proto-redir "$redir" -H "$hdr" -o "$out" "$url" 2>>"$LOG"
+	else
+		curl -sSL -f --connect-timeout 20 --max-time "$max" --proto "$proto" --proto-redir "$redir" -o "$out" "$url" 2>>"$LOG"
+	fi
+}
+fetch_manifest() {   # $1 = base -> $WORK/manifest.json; FETCH = unreachable | unsigned; manifest is never edge-cached
+	FETCH=unreachable
+	mkdir -p "$WORK"
+	fetch "$WORK/manifest.json" 60 "$1/manifest.json" 'Cache-Control: no-cache' \
+		&& fetch "$WORK/manifest.json.sig" 30 "$1/manifest.json.sig" 'Cache-Control: no-cache' || return 1
+	FETCH=unsigned
+	usign -V -q -p "$PUBKEY" -m "$WORK/manifest.json" -x "$WORK/manifest.json.sig" 2>/dev/null
+}
+entries_ok() {   # $1 = entries json (an object keyed by extra name): every entry is complete and safe to use
+	jq -e 'type == "object" and (all(.[]; (type == "object") and ((.version | type) == "string") and ((.file | type) == "string")
+		and ((.sha256 | type) == "string") and ((.sha256 | length) == 64) and ((.size | type) == "number") and (.size > 0)
+		and ((.signature | type) == "string") and ((.signature | length) > 0)))' "$1" >/dev/null 2>&1 || return 1
+	local n line s f ver sig rest
+	for n in $(jq -r 'keys[]' "$1"); do
+		name_ok "$n" || return 1
+		line=$(jq -r --arg n "$n" '.[$n] | [.sha256, .file, .signature, .version] | @tsv' "$1")
+		s=${line%%"$TAB"*}; rest=${line#*"$TAB"}; f=${rest%%"$TAB"*}; rest=${rest#*"$TAB"}; sig=${rest%%"$TAB"*}; ver=${rest#*"$TAB"}
+		case "$s" in ''|*[!0-9a-f]*) return 1 ;; esac
+		file_ok "$f" || return 1
+		[ "$f" = "$n-$ver.tar.gz" ] || return 1   # version-named immutable payload (edge-cached)
+		case "$sig" in ''|*[!A-Za-z0-9+/=]*) return 1 ;; esac
+	done
+}
+manifest_ok() {   # $1 = manifest path -> $WORK/entries.json
+	[ "$(jq -r '.schema // ""' "$1")" = 1 ] && [ "$(jq -r '.product // ""' "$1")" = travel-cat-extras ] || return 1
+	jq -c '.extras // {}' "$1" > "$WORK/entries.json" 2>/dev/null || return 1
+	entries_ok "$WORK/entries.json"
+}
+
+record_check() {   # "Checked <when>" survives reboots: one small flash write per change, fewer when nothing changed
+	local last
+	[ "$RC" != insecure ] || return 0   # a refused configuration is not a check
+	last=$(jq -r '.last_check // 0' "$FSTATE")
+	[ "$RC" = "$(jq -r '.outcome // ""' "$FSTATE")" ] && [ $(( $(now) - ${last:-0} )) -lt 3600 ] && return 0
+	st_set ".last_check = $(now) | .outcome = \"$RC\" | .problem = (if \$p == \"\" then null else \$p end)" --arg p "$(problem_for "$RC")" || true
+}
+record_action() {   # record_action <op> <name>: what the PWA's last request came to
+	local p; p=$(problem_for "$RC")
+	[ "$RC" != unreachable ] || p="The extras channel can't be reached right now. Nothing was changed."
+	st_set '.action = {op: $op, name: $name, status: $s, at: '"$(now)"'} | .problem = (if $p == "" then null else $p end)' \
+	       --arg op "$1" --arg name "$2" --arg s "$RC" --arg p "$p" || true
+	log "$1 $2: $RC"
+}
+channel_moved() {   # the channel may move one day: a signed manifest is the only thing allowed to say so
+	local url
+	url=$(jq -r '.url // ""' "$1"); url=${url%/}
+	[ -n "$url" ] && url_ok "$url" && [ "$url" != "$(base_url)" ] || return 0
+	uci set travelcat.extras.url="$url"; uci commit travelcat; chmod 0644 /etc/config/travelcat
+	log "channel moved to $url"
+}
+
+# ---- install: gates 3 to 5, then a staged swap -----------------------------------------------------------
+members_ok() {   # $1 = name, $2 = archive: every member is under this extra's own directories, and not too many
+	local list=$WORK/members p
+	tar -tzf "$2" > "$list" 2>/dev/null || return 1
+	[ -s "$list" ] || return 1
+	[ "$(wc -l < "$list")" -le "$MAX_MEMBERS" ] || { log "refused: more than $MAX_MEMBERS members"; return 1; }
+	while IFS= read -r p; do
+		case "$p" in
+		usr/lib/travelcat/extras/"$1"|usr/lib/travelcat/extras/"$1"/*|etc/travelcat/extras/"$1"|etc/travelcat/extras/"$1"/*|www/travelcat/extras/"$1"|www/travelcat/extras/"$1"/*) ;;
+		*) log "refused: a member is not inside this extra's own directories"; return 1 ;;
+		esac
+		case "$p" in *..*) log "refused: a member climbs out of its directory"; return 1 ;; esac
+	done < "$list"
+}
+swap_in() {   # $1 = name, $2 = staged tree: per root the old copy aside and the new one in; any failure puts the old back
+	local n=$1 stage=$2 root bad=
+	for root in $ROOTS; do
+		[ -d "$stage/$root/$n" ] || continue
+		rm -rf "/$root/.$n.prev" "/$root/.$n.new"
+		mkdir -p "/$root"
+		cp -a "$stage/$root/$n" "/$root/.$n.new" && { [ ! -d "/$root/$n" ] || mv "/$root/$n" "/$root/.$n.prev"; }
+		mv "/$root/.$n.new" "/$root/$n" || { bad=1; break; }
+	done
+	if [ -n "$bad" ]; then
+		for root in $ROOTS; do
+			[ -d "/$root/.$n.prev" ] || continue
+			rm -rf "/$root/$n"; mv "/$root/.$n.prev" "/$root/$n"
+		done
+		return 1
+	fi
+	for root in $ROOTS; do rm -rf "/$root/.$n.prev"; done
+	return 0
+}
+unpack() {   # $1 = name, $2 = verified archive: stage in RAM, check the staged tree, swap it in
+	local stage=$WORK/stage types=$WORK/member-types
+	rm -rf "$stage"; mkdir -p "$stage"
+	tar -tvzf "$2" > "$types" 2>>"$LOG" || { rm -rf "$stage"; return 1; }
+	[ -z "$(cut -c1 < "$types" | grep -v '^[-d]$')" ] || { log "refused: the extra carries a link or a special file"; rm -rf "$stage"; return 1; }
+	tar -xzf "$2" -C "$stage" 2>>"$LOG" || return 1
+	[ -z "$(find "$stage" -mindepth 1 \( ! -type d ! -type f \) 2>/dev/null)" ] || { log "refused: the extra carries a link or a special file"; return 1; }
+	[ "$(du -sk "$stage" 2>/dev/null | cut -f1)" -le "$MAX_UNPACKED" ] || { log "refused: unpacks to more than ${MAX_UNPACKED} KiB"; return 1; }
+	swap_in "$1" "$stage"
+}
+install_one() {   # $1 = name, $2 = entries json (verified), $3 = channel base. RC = missing|too-old|space|image|unsigned|malformed|failed|ok
+	local n=$1 base=$3 line file sha size ver sig rest min
+	RC=missing
+	line=$(jq -r --arg n "$n" '.[$n] // empty | [.min_build // 0, (.size | floor), .sha256, .file, .signature, .version] | @tsv' "$2" 2>/dev/null)
+	[ -n "$line" ] || return 1
+	min=${line%%"$TAB"*}; line=${line#*"$TAB"}
+	size=${line%%"$TAB"*}; line=${line#*"$TAB"}
+	sha=${line%%"$TAB"*}; line=${line#*"$TAB"}
+	file=${line%%"$TAB"*}; line=${line#*"$TAB"}
+	sig=${line%%"$TAB"*}; ver=${line#*"$TAB"}
+	RC=too-old
+	[ "$(my_build)" -ge "$(num "$min")" ] || return 1
+	RC=space
+	room_for "$size" || return 1
+	RC=unreachable
+	fetch "$WORK/$n.part" 600 "$base/$file" || { rm -f "$WORK/$n.part"; return 1; }
+	RC=image
+	mv -f "$WORK/$n.part" "$WORK/$n.tgz"
+	[ "$(wc -c < "$WORK/$n.tgz" | tr -d ' ')" = "$size" ] || return 1
+	[ "$(sha256sum "$WORK/$n.tgz" | cut -d' ' -f1)" = "$sha" ] || return 1
+	printf 'untrusted comment: travel-cat extra %s\n%s\n' "$n" "$sig" > "$WORK/$n.sig"
+	usign -V -q -p "$PUBKEY" -m "$WORK/$n.tgz" -x "$WORK/$n.sig" 2>/dev/null || { RC=unsigned; return 1; }
+	RC=malformed
+	members_ok "$n" "$WORK/$n.tgz" || return 1
+	RC=failed
+	unpack "$n" "$WORK/$n.tgz" || return 1
+	st_set '.installed[$n] = {version: $ver, sha256: $sha, installed: '"$(now)"'} | .problem = null' \
+	       --arg n "$n" --arg sha "$sha" --arg ver "$ver" || true
+	extras_bump   # after the record: the engine loads what the record says is installed
+	log "added $n $ver"
+	RC=ok
+}
+
+extras_bump() {   # the engine loads every installed bundle's engine.sh anew when this counter moves
+	mkdir -p "$RUN"
+	echo $(( $(num "$(cat "$RUN/extras.gen" 2>/dev/null)") + 1 )) > "$RUN/extras.gen.tmp" && mv -f "$RUN/extras.gen.tmp" "$RUN/extras.gen"
+}
+
+# ---- the commands ----------------------------------------------------------------------------------------
+reconcile() {   # $1 = entries json, $2 = base: put back what a firmware update removed; nothing new is ever installed here
+	local n
+	for n in $(jq -r '.installed | keys[]' "$FSTATE" 2>/dev/null); do
+		present "$n" && continue
+		jq -e --arg n "$n" '.[$n] != null' "$1" >/dev/null 2>&1 || continue
+		log "restoring $n: a firmware update removed its files"
+		install_one "$n" "$1" "$2" || log "restore $n: $RC"
+	done
+}
+do_check() {   # -> RC: ok | unreachable | unsigned | insecure | malformed
+	local base m=$WORK/manifest.json
+	base=$(base_url)
+	RC=insecure
+	url_ok "$base" || { log "refused: extras channel '$base' is not https"; return 0; }
+	RC=unreachable
+	fetch_manifest "$base" || { RC=$FETCH; return 0; }
+	RC=malformed
+	manifest_ok "$m" || { log "refused: the extras manifest is malformed"; return 0; }
+	RC=ok
+	# the offer goes to flash only when it changed: a nightly check writes nothing
+	if ! jq -e --argjson e "$(cat "$WORK/entries.json")" '.seen == $e' "$FSTATE" >/dev/null 2>&1; then
+		st_set '.seen = $e | .seen_at = '"$(now)" --argjson e "$(cat "$WORK/entries.json")" || true
+	fi
+	channel_moved "$m"
+	reconcile "$WORK/entries.json" "$base"
+}
+cmd_check() {
+	do_check
+	[ "$RC" != unreachable ] || log "check: the extras channel is unreachable"
+	record_check
+}
+do_install() {   # $1 = name: from a fresh manifest — or, the channel being away, from the last one this cat verified
+	local base; base=$(base_url)
+	RC=insecure
+	url_ok "$base" || return 1
+	if fetch_manifest "$base"; then
+		RC=malformed
+		manifest_ok "$WORK/manifest.json" || { log "refused: the extras manifest is malformed"; return 1; }
+		channel_moved "$WORK/manifest.json"
+	elif [ "$FETCH" = unreachable ] && jq -e --arg n "$1" '(.seen // {})[$n] != null' "$FSTATE" >/dev/null 2>&1; then
+		jq -c '.seen' "$FSTATE" > "$WORK/entries.json"   # the archive carries its own signature, so the last verified offer still vouches for it
+		log "channel unreachable: installing from the last verified manifest"
+	else
+		RC=$FETCH; return 1
+	fi
+	install_one "$1" "$WORK/entries.json" "$base"
+}
+cmd_install() {   # the engine's action; what may be installed is what the gates above vouch for
+	publish installing
+	do_install "$1"
+	record_action install "$1"
+}
+cmd_remove() {
+	local n=$1 root
+	publish removing
+	for root in $ROOTS; do rm -rf "/$root/$n" "/$root/.$n.new" "/$root/.$n.prev"; done
+	st_set 'del(.installed[$n])' --arg n "$n" || true
+	extras_bump
+	RC=ok; record_action remove "$n"
+}
+cmd_cron() {   # the nightly line: an hour AFTER the firmware's quiet hour (a firmware update removes every extra), a minute of the cat's own
+	local line min hour; hour=$(cfg ota_hour); hour=${hour:-3}; case "$hour" in ''|*[!0-9]*) hour=3 ;; esac
+	hour=$(( (hour + 1) % 24 )); min=$((RANDOM % 60))
+	line="$min $(printf '%02d' "$hour") * * * /usr/bin/tc-extras check"
+	crontab -l 2>/dev/null | grep -q -E "^[0-9]{1,2} $(printf '%02d' "$hour") \* \* \* /usr/bin/tc-extras check\$" && return 0
+	(crontab -l 2>/dev/null | grep -v '/usr/bin/tc-extras check'; echo "$line") | crontab -
+}
+cmd_status() {   # fresh from flash and the disk, unless a client is mid-flight
+	exec 9>>"$LOCK"
+	if flock -n 9; then st_load; publish ""; fi
+	cat "$STATUS" 2>/dev/null || echo '{}'
+}
+
+case "${1:-}" in
+check)
+	lock
+	st_load
+	publish checking
+	cmd_check
+	finish 0 ;;
+boot)
+	n=0
+	while :; do
+		n=$((n + 1))
+		lock
+		st_load
+		publish checking
+		do_check
+		[ "$RC" = unreachable ] && [ "$n" -lt "$BOOT_TRIES" ] || break
+		exec 9>&-   # nothing is held between tries: a check from the PWA is never blocked by the ladder
+		publish ""
+		sleep "$BOOT_GAP"
+	done
+	[ "$RC" != unreachable ] || log "check: the extras channel is unreachable"
+	record_check
+	finish 0 ;;
+install)
+	name_ok "${2:-}" || { echo "usage: tc-extras install <name>" >&2; exit 2; }
+	lock
+	st_load
+	cmd_install "$2"
+	finish 0 ;;
+remove)
+	name_ok "${2:-}" || { echo "usage: tc-extras remove <name>" >&2; exit 2; }
+	lock
+	st_load
+	cmd_remove "$2"
+	finish 0 ;;
+cron) cmd_cron ;;
+status) cmd_status ;;
+*)
+	echo "usage: tc-extras [boot|check|install <name>|remove <name>|cron|status]" >&2; exit 2;;
+esac

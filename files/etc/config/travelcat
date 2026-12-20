@@ -1,0 +1,36 @@
+# travelcat — unit-agnostic defaults. Identity (SSID/names) lives in
+# /etc/travelcat/unit.* and is NEVER stored here (no secrets in uci).
+config travelcat 'config'
+	option dns_profile 'adguard'
+	option tier 'simple'
+	option led_night '0'
+	option mac_policy 'stable-per-network'
+	# set to 1 by tc-api ?op=walkthrough.done; lives in uci (not tmpfs) so the
+	# walkthrough runs once per armed unit and survives reboots. A factory reset
+	# drops it with the rest of /etc/config; a PWA "reset to armed" must
+	# `uci delete travelcat.config.walkthrough_done` + commit (DESIGN §6).
+	option walkthrough_done '0'
+# OTA (docs/OTA.md): ONE signed channel, checked nightly inside the quiet hour, settings kept.
+# ota_url is the channel's base; a signed manifest is the only thing that may move it.
+	option ota_auto '1'
+	option ota_channel 'stable'
+	option ota_hour '3'
+	option ota_url 'https://github.com/tjbtiller/travel-cat/releases/download'
+	# configuration schema stamp, moved one up by /etc/uci-defaults/70-travelcat-migrate
+	option schema '1'
+	# Library (docs/EXTRAS-STORAGE-MUSIC.md): DLNA on by default; password hash is written at setup
+	option library_dlna '1'
+	# home uplink can be seeded at bench time (BUILD-PLAN §3) as:
+	# config uplink 'home'
+	# 	option ssid ''       # filled on the bench, kept across re-arm
+	# 	option encryption ''
+	# 	option key ''        # lives only on the device
+	# 	option priority '1'
+	# 	option home '1'
+# Extras: a SEPARATE signed channel — same release key, its own manifest — for everything that is
+# not base firmware. Nothing it carries is in the public repository or the public firmware channel
+# (its runbook lives on the private track); the image knows only this address. The baked default is
+# a placeholder pending the final origin; flip it without a reflash via `uci set travelcat.extras.url=...`
+# (only a signed manifest may move it automatically). Always https; payloads are version-named and immutable.
+config extras 'extras'
+	option url 'https://store.tyler-browning.com/travelcat/extras'

@@ -1,0 +1,2426 @@
+#!/usr/bin/env bash
+# simulate-tcstate.sh — run tc-state on the build host, inside the image's own userland.
+#
+# The device under test is the image with this repo's files/ overlaid (what the next build ships),
+# first-booted by simulate-firstboot.sh's own code — whose checks run here too, on every staging.
+# The rootfs lives in a bubblewrap sandbox and its MIPS binaries run under qemu-user, so tc-state
+# runs on the image's own BusyBox ash, uci, jsonfilter, jshn and ucode. Everything it touches
+# outside its own files is a shim — curl (scripted answers), ubus (canned netifd / rpcd status),
+# the init scripts it drives (dnsmasq, https-dns-proxy, travelmate), apk, reboot, logger — and the
+# white status LED is a fake /sys. A shim records what it was told in build/sim-tcstate/mock/log,
+# so a scenario asserts on state.json, on that trace and on the uci the image's own uci wrote.
+# Every scenario starts from a pristine device: no hardware, no root, no network.
+#
+# The side slider is not driven by a hand-typed ACTION=… /etc/rc.button/… line: the name the kernel
+# reports and the handler procd execs are read out of the image itself (tools/slider-binding.py), so
+# a handler filed under a name the kernel never says cannot pass here.
+# What stays for the bench (docs/IMAGE-MANIFEST.md §7): real travelmate and radios — the ubus and
+# iwinfo answers here are invented — LED brightness and timing, uhttpd's privilege drop, apk
+# against real repositories, procd's respawn, and the slider's electrical half — that GPIO38 really
+# moves when it is flipped.
+#
+# Usage:
+#   tools/simulate-tcstate.sh [scenario ...]      default: all; `list` names them
+#   tools/simulate-tcstate.sh bench '<command>'   one command on a fresh device, engine off (for writing scenarios)
+# Needs: bwrap qemu-mipsel-static unsquashfs unshare jq python3, and an image at
+#   images/travelcat-25.12.6-unit-A-sysupgrade.bin (or $TRAVELCAT_SIM_IMAGE).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+IMG=${TRAVELCAT_SIM_IMAGE:-$PWD/images/travelcat-$(sed -n 's/^OPENWRT=//p' tools/build-image.sh)-unit-A-sysupgrade.bin}
+# the design's intervals are 10 s / 60 s / 60 s / 30 s; the engine takes them from the environment
+TICK=1 PROBE_EVERY=3 DOH_EVERY=3 SCAN_CACHE=4 JOIN_TIMEOUT=3 VPN_TIMEOUT=4 TAILSCALE_TIMEOUT=4 OVERLAY_WAIT=4
+
+# The namespace, the qemu registration, the sandbox and the first-boot code are simulate-firstboot.sh's.
+# shellcheck source=tools/simulate-firstboot.sh
+source tools/simulate-firstboot.sh
+# shellcheck source=tools/extras-lib.sh
+. tools/extras-lib.sh   # the private extras channel as the host stages it (and ota-lib.sh: the release key, usign)
+sim_prologue "$@"
+B=$PWD/build/sim-tcstate
+
+# ---- the device: image + this repo's files/ + the shims -------------------------------------------------
+stage() {   # pristine: the image with this repo's files/ overlaid, first-booted the way the device does it
+  local out
+  [ -f "$IMG" ] || { echo "no image at $IMG — tools/build-image.sh, or set TRAVELCAT_SIM_IMAGE" >&2; exit 1; }
+  rm -rf "$B/pristine"; mkdir -p "$B"
+  extract_rootfs "$IMG" "$B/pristine"
+  cp -a files/. "$B/pristine/"   # what the next build ships in place of the image's copies
+  # …and a build drops what files/ no longer carries: an earlier image's handler for a button this
+  # kernel never reported must not stay and stand in for the one that is really reached
+  local f n
+  for f in "$B/pristine"/etc/rc.button/*; do
+    n=${f##*/}; [[ -e files/etc/rc.button/$n || $n == @(failsafe|power|reboot|reset|rfkill|wps) ]] || rm -f "$f"
+  done
+  mkdir -p "$B/pristine/srv/media"
+  if [ ! -s "$TC_OTA_KEY" ]; then   # no release key here (another host): a throwaway pair, trusted by this sandbox only
+    TC_OTA_KEY=$B/test.sec; export TC_OTA_KEY
+    ota_usign -G -p "$B/pristine/etc/travelcat/ota.pubkey" -s "$TC_OTA_KEY" -c "simulate-tcstate throwaway key" >/dev/null
+    export TC_OTA_PUBKEY=$B/pristine/etc/travelcat/ota.pubkey
+  fi
+  for k in extras-state.json storage-state.json unit.conf unit.json; do
+    grep -q -x "/etc/travelcat/$k" "$B/pristine/lib/upgrade/keep.d/travelcat" ||   # the overlay ships the state + identity in the keep list
+      { echo "overlay keep list lacks /etc/travelcat/$k" >&2; exit 1; }
+  done
+  # the unit's identity is gitignored (whatever the builder baked): read it from the image
+  ID_CAT=$(jq -r .cat_name "$B/pristine/etc/travelcat/unit.json")
+  ID_HOST=$(jq -r .hostname "$B/pristine/etc/travelcat/unit.json")
+  ID_SSID=$(jq -r .ssid "$B/pristine/etc/travelcat/unit.json")
+  ln -sf ../init.d/tc-state "$B/pristine/etc/rc.d/S97tc-state"   # what the ImageBuilder does for an overlay init script
+  prepare_inputs; guest_boot "" > "$B/guest-boot.sh"
+  out=$(run_guest "$B/pristine" "$B/guest-boot.sh") || true
+  echo "== first boot of the image with this overlay (simulate-firstboot.sh's own checks): $(echo "$out" | tail -n 1)"
+  echo "$out" | grep -E '^  FAIL' || true
+  echo "$out" | tail -n 1 | grep -q 'fail=0$' || { echo "first boot failed — fix that first" >&2; exit 1; }
+  sed -i "s/^\toption walkthrough_done '1'$/\toption walkthrough_done '0'/" "$B/pristine/etc/config/travelcat"   # re-armed
+  mkdir -p "$B/pristine/tc-sim/shims" "$B/pristine/tc-sim/mock" "$B/pristine/tc-sim/sys/block"
+  for s in dnsmasq https-dns-proxy travelmate firewall ksmbd wsdd2 lighttpd minidlna; do
+    printf '#!/bin/sh\nexec /tc-sim/shims/initd %s "$@"\n' "$s" > "$B/pristine/etc/init.d/$s"; chmod 755 "$B/pristine/etc/init.d/$s"
+  done
+  printf '#!/bin/sh\necho "wifi $*" >> /tc-sim/mock/log\n' > "$B/pristine/tc-sim/shims/wifi"
+  chmod 755 "$B/pristine/tc-sim/shims/wifi"
+  printf '#!/bin/sh\n# lighttpd -tt: the config test; $M/lighttpd-broken = a server.modules .so is not in the image\necho "lighttpd $*" >> /tc-sim/mock/log\n[ -f /tc-sim/mock/lighttpd-broken ] && exit 1\nexit 0\n' > "$B/pristine/tc-sim/shims/lighttpd"
+  chmod 755 "$B/pristine/tc-sim/shims/lighttpd"
+  printf '#!/bin/sh\n# pidof: the daemons the init shim started ($M/pids/<name>); the real one cannot see them under qemu\necho "pidof $*" >> /tc-sim/mock/log\nfound=0; for n in "$@"; do [ -f "/tc-sim/mock/pids/$n" ] && { echo "$n"; found=1; }; done\n[ "$found" = 1 ]\n' > "$B/pristine/tc-sim/shims/pidof"
+  chmod 755 "$B/pristine/tc-sim/shims/pidof"
+  cat > "$B/pristine/tc-sim/guest.sh" <<'EOF'
+#!/bin/sh
+# What procd hands a booting system (tmpfs runtime dirs), a console, then the engine exactly as
+# /etc/init.d/tc-state starts it.
+umask 022
+mkdir -p /tmp/run /tmp/lock /tmp/.uci /tmp/resolv.conf.d /tmp/run/travelmate /tc-sim/mock/out
+chmod 0700 /tmp/.uci
+[ -p /tc-sim/mock/console.in ] || mkfifo /tc-sim/mock/console.in
+TAB="$(printf '\t')"
+# console: run the command lines the host sends ("tag<TAB>command", one at a time) inside the sandbox
+(
+	while :; do
+		while IFS="$TAB" read -r tag cmd; do
+			[ -n "$tag" ] || continue
+			sh -c "$cmd" > "/tc-sim/mock/out/$tag" 2>&1
+			rc=$?; echo >> "/tc-sim/mock/out/$tag"; echo "rc=$rc" >> "/tc-sim/mock/out/$tag"
+		done < /tc-sim/mock/console.in
+	done
+) &
+if [ -n "$TC_SIM_CONSOLE_ONLY" ]; then while :; do sleep 3600; done; fi   # bench without the engine
+exec /usr/bin/tc-state
+EOF
+  cat > "$B/pristine/tc-sim/shims/initd" <<'EOF'
+#!/bin/sh
+# Stands in for /etc/init.d/<service>: records what tc-state asked for, and what the real init
+# script would make of the uci it was handed (read back with the image's own uci).
+M=/tc-sim/mock
+name=$1; shift
+echo "$name $*" >> "$M/log"
+	case ${1:-} in
+	start)   # a real init leaves a daemon behind (sleep under the daemon's name); a lighttpd whose
+		# modules are missing ($M/lighttpd-broken) never gets one
+		d=$name
+		case $name in minidlna) d=minidlnad ;; ksmbd) d=ksmbd.mountd ;; esac
+		if [ "$name" = lighttpd ] && [ -f "$M/lighttpd-broken" ]; then
+			echo "lighttpd: plugins failed to load" >> "$M/log"
+		else
+			mkdir -p "$M/pids"; : > "$M/pids/$d"   # the daemon, as the pidof shim sees it (qemu renames real ones)
+		fi
+		# the leak fixture: 3 s later the daemon is alive but its marker is gone (long enough for at least
+		# one engine pass to see it running first: a pass takes over a second under qemu)
+		[ "$name" = minidlna ] && [ -f "$M/leak-marker" ] && { ( sleep 3; rm -f /var/run/travelcat/media.svc/minidlna ) & } ;;
+	stop)
+		d=$name
+		case $name in minidlna) d=minidlnad ;; ksmbd) d=ksmbd.mountd ;; esac
+		rm -f "$M/pids/$d" ;;
+	esac
+	case $name in
+dnsmasq)
+	echo "dnsmasq-conf noresolv=$(uci -q get dhcp.@dnsmasq[0].noresolv) server=$(uci -q get dhcp.@dnsmasq[0].server)" >> "$M/log" ;;
+https-dns-proxy)
+	case $1 in
+	disable) rm -f /etc/rc.d/S??https-dns-proxy /etc/rc.d/K??https-dns-proxy ;;   # what rc.common's disable does
+	start) echo "doh-instance url=$(uci -q get https-dns-proxy.travelcat.resolver_url) bootstrap=$(uci -q get https-dns-proxy.travelcat.bootstrap_dns) port=$(uci -q get https-dns-proxy.travelcat.listen_port) instances=$(uci -q show https-dns-proxy | grep -c '=https-dns-proxy$')" >> "$M/log" ;;
+	esac ;;
+travelmate)
+	case $1 in
+	setup)   # the uci part of the package's own setup(): the uplink interface, enabled
+		uci -q batch <<-EOC
+			set travelmate.global.trm_enabled="1"
+			set travelmate.global.trm_iface="trm_wwan"
+			set network.trm_wwan="interface"
+			set network.trm_wwan.proto="dhcp"
+			set network.trm_wwan.metric="100"
+			commit travelmate
+			commit network
+		EOC
+		;;
+	esac ;;
+esac
+exit 0
+EOF
+  cat > "$B/pristine/tc-sim/shims/curl" <<'EOF'
+#!/bin/sh
+# Scripted curl. captive/DoH from $M/captive, $M/doh; Mullvad from $M/mullvad-wg and $M/relays.json;
+# blocklist downloads fail (the live list is staged by tests in /tmp/run/travelcat). Same -o/-w contract.
+M=/tc-sim/mock
+out='' w='' url='' fixture=0 post='' post_ok=1
+while [ $# -gt 0 ]; do
+	case $1 in
+	-o) out=$2; shift 2 ;;
+	-w) w=$2; shift 2 ;;
+	-X) shift 2 ;;
+	--data) post="${post}${post:+&}$2"; shift 2 ;;
+	--data-urlencode)
+		case $2 in
+		*@*)
+			name=${2%%@*}; file=${2#*@}
+			if [ -r "$file" ]; then
+				enc=$(jq -Rrj '@uri' "$file" 2>/dev/null) || { enc=''; post_ok=0; }
+				post="${post}${post:+&}${name}=${enc}"
+			else
+				post="${post}${post:+&}$2"; post_ok=0
+			fi ;;
+		*) post="${post}${post:+&}$2" ;;
+		esac
+		shift 2 ;;
+	--max-filesize|--retry|--resolve|-H|-m|--connect-timeout) shift 2 ;;
+	-f|-fsS|-fsSL|--compressed|-s|-S|-L) shift ;;
+	http://*|https://*) url=$1; shift ;;
+	*) shift ;;
+	esac
+done
+echo "curl $url" >> "$M/log"
+case $url in
+*:8081/dav/*)   # the WebDAV endpoint: only a live lighttpd answers it
+	{ pidof lighttpd >/dev/null 2>&1 && [ ! -f "$M/webdav-dead" ]; } || exit 7   # $M/webdav-dead = a process that serves nothing
+	code=207 loc='' body='' ;;
+*captive.apple.com*)
+	case "$(cat "$M/captive" 2>/dev/null)" in
+	ok) code=200 loc='' body='<HTML><HEAD><TITLE>Success</TITLE></HEAD><BODY>Success</BODY></HTML>' ;;
+	portal) code=302 loc='http://portal.example.net/login' body='<html>Sign in to the network</html>' ;;
+	*) exit 28 ;;
+	esac ;;
+*dns-query*)
+	[ "$(cat "$M/doh" 2>/dev/null)" = ok ] || exit 28
+	code=200 loc='' body='' ;;
+*api.mullvad.net/wg*)
+	[ -f "$M/mullvad-fail" ] && exit 28
+	[ -n "$post" ] && printf '%s' "$post" > "$M/mullvad-body"
+	if [ "$post_ok" = 1 ] && printf '%s' "$post" | grep -q '^account=[0-9][0-9]*&pubkey='; then :; else post_ok=0; echo 'curl mullvad malformed POST body' >> "$M/log"; fi
+	if [ "$post_ok" = 1 ] && [ -f "$M/mullvad-wg" ]; then code=200 loc='' body=$(cat "$M/mullvad-wg"); else code=400 loc='' body='Account does not exist'; fi ;;
+*api.mullvad.net/public/relays*)
+	[ -f "$M/mullvad-fail" ] && exit 28
+	[ -f "$M/relays.json" ] || exit 6
+	code=200 loc='' body=$(cat "$M/relays.json") ;;
+*hagezi/dns-blocklists*|*raw.githubusercontent.com*|*cdn.jsdelivr.net*)
+	if [ -f "$M/blocklist-delay" ]; then
+		if [ ! -f "$M/blocklist-delayed" ]; then
+			sleep "$(cat "$M/blocklist-delay")"
+			: > "$M/blocklist-delayed"
+		fi
+	fi
+	if [ -f "$M/blocklist-fixture" ]; then
+		fixture=1
+		if [ -n "$out" ]; then cp "$M/blocklist-fixture" "$out"; else cat "$M/blocklist-fixture"; fi
+		code=200 loc='' body=''
+	else
+		exit 6
+	fi ;;
+*/travelcat/extras/*)
+	# The private extras channel (tc-extras): a static tree the host stages in $M/channel, found by the
+	# URL's last path segment — the real manifest, the real signature, the real archive. $M/extras-offline
+	# = the channel cannot be reached (a cat offline); a missing file is what -f makes of a 404.
+	[ -f "$M/extras-offline" ] && exit 7
+	p=${url##*/}
+	if [ -f "$M/channel/$p" ] && [ -n "$out" ]; then cp "$M/channel/$p" "$out"; exit 0; fi
+	exit 22 ;;
+*) exit 6 ;;
+esac
+if [ "$fixture" = 0 ]; then
+	if [ -z "$out" ]; then printf '%s' "$body"; else printf '%s' "$body" > "$out"; fi
+fi
+[ -n "$w" ] && printf '%s' "$w" | sed -e "s|%{http_code}|$code|" -e "s|%{redirect_url}|$loc|"
+exit 0
+EOF
+  cat > "$B/pristine/tc-sim/shims/wg" <<'EOF'
+#!/bin/sh
+# Stands in for wireguard-tools: genkey/pubkey/show latest-handshakes. $M/wg-up = a handshake exists.
+M=/tc-sim/mock
+echo "wg $*" >> "$M/log"
+case $1 in
+genkey) printf '%s\n' 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=' ;;
+pubkey) cat ;;
+show)
+	if [ "$3" = latest-handshakes ] && [ -f "$M/wg-up" ]; then
+		printf 'PEERKEY\t%s\n' "$(date +%s)"
+	fi ;;
+esac
+exit 0
+EOF
+  cat > "$B/pristine/tc-sim/shims/ifup" <<'EOF'
+#!/bin/sh
+# Stands in for /sbin/ifup: logs, and brings a wg_* interface up when $M/vpn-up.json exists.
+M=/tc-sim/mock
+echo "ifup $1" >> "$M/log"
+case $1 in
+wg_*) [ -f "$M/vpn-up.json" ] && cp "$M/vpn-up.json" "$M/ubus/ifstatus.$1.json" ;;
+esac
+exit 0
+EOF
+  cat > "$B/pristine/tc-sim/shims/ifdown" <<'EOF'
+#!/bin/sh
+M=/tc-sim/mock
+echo "ifdown $1" >> "$M/log"
+rm -f "$M/ubus/ifstatus.$1.json"
+exit 0
+EOF
+  cat > "$B/pristine/tc-sim/shims/ubus" <<'EOF'
+#!/bin/sh
+# Canned ubus: what netifd (network.*) and rpcd's iwinfo object answer — the same calls
+# travelmate makes. A missing file is "object not found". `service set` is procd: the JSON is kept.
+M=/tc-sim/mock
+while [ $# -gt 0 ]; do
+	case $1 in -t) shift 2 ;; -*) shift ;; *) break ;; esac
+done
+[ "$1" = call ] || exit 1
+case $2 in
+network.wireless) exec cat "$M/ubus/wireless.json" 2>/dev/null ;;
+network.interface.*)
+	name=${2#network.interface.}
+	case $name in
+	wg_*)
+		[ -f "$M/ubus/ifstatus.$name.json" ] && exec cat "$M/ubus/ifstatus.$name.json"
+		echo '{"up":false,"pending":false,"ipv4-address":[]}' ;;
+	*) exec cat "$M/ubus/ifstatus.json" 2>/dev/null ;;
+	esac ;;
+iwinfo)
+	case $3 in
+	info) exec cat "$M/ubus/info.json" 2>/dev/null ;;
+	scan) dev=$(printf '%s' "$4" | sed -n 's/.*"device"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+		echo "scan $dev" >> "$M/log"
+		[ -f "$M/ubus/scan-$dev.json" ] && exec cat "$M/ubus/scan-$dev.json"
+		exit 4 ;;
+	esac ;;
+service) echo "$4" >> "$M/procd.log" ;;
+esac
+exit 4
+EOF
+  cat > "$B/pristine/tc-sim/shims/apk" <<'EOF'
+#!/bin/sh
+# Scripted apk. `update` fails when $M/apk-update says fail (tc-storage refreshes the index before it
+# adds Tailscale). add/del tailscale installs/removes a stub command + init script (the real apk does the same).
+M=/tc-sim/mock
+case $1 in
+update) echo "apk update" >> "$M/log"; [ "$(cat "$M/apk-update" 2>/dev/null)" != fail ] ;;
+	add)
+	shift; echo "apk add $*" >> "$M/log"
+	if [ -f "$M/slow-apk" ]; then sleep "$(cat "$M/slow-apk" 2>/dev/null || echo 3)"; fi
+	[ -f "$M/apk-add-fail" ] && exit 1
+	pkg=''
+	for a in "$@"; do case "$a" in -*) ;; *) pkg=$a ;; esac; done
+	if [ "$pkg" = tailscale ]; then
+		mkdir -p /usr/sbin /etc/init.d /etc/rc.d
+		printf '#!/bin/sh\nexec /tc-sim/shims/tailscale "$@"\n' > /usr/sbin/tailscale
+		cp /usr/sbin/tailscale /usr/sbin/tailscaled
+		chmod 755 /usr/sbin/tailscale /usr/sbin/tailscaled
+		cat > /etc/init.d/tailscale <<'TSEOF'
+#!/bin/sh
+case "$1" in
+enable) ln -sf ../init.d/tailscale /etc/rc.d/S90tailscale ;;
+disable) rm -f /etc/rc.d/S??tailscale ;;
+esac
+exec /tc-sim/shims/initd tailscale "$@"
+TSEOF
+		chmod 755 /etc/init.d/tailscale
+	fi
+	exit 0 ;;
+del)
+	shift; echo "apk del $*" >> "$M/log"
+	rm -f /usr/sbin/tailscale /usr/sbin/tailscaled /etc/init.d/tailscale /etc/rc.d/S??tailscale
+	exit 0 ;;
+*) exit 1 ;;
+esac
+EOF
+  cat > "$B/pristine/tc-sim/shims/block" <<'EOF'
+#!/bin/sh
+# Read-only block info shim: per-partition uuid/label live in $M/block-{uuid,label}-<dev>.
+M=/tc-sim/mock
+echo "block $*" >> "$M/log"
+case $1 in
+info)
+	dev=${2##*/}
+	u=$(cat "$M/block-uuid-$dev" 2>/dev/null || true)
+	l=$(cat "$M/block-label-$dev" 2>/dev/null || true)
+	[ -n "$u$l" ] || exit 1
+	printf '/dev/%s: UUID="%s" LABEL="%s" TYPE="ext4"\n' "$dev" "$u" "$l"
+	exit 0 ;;
+esac
+exit 0
+EOF
+  cat > "$B/pristine/tc-sim/shims/sfdisk" <<'EOF'
+#!/bin/sh
+M=/tc-sim/mock
+echo "sfdisk $*" >> "$M/log"
+[ -f "$M/sfdisk-fail" ] && exit 1
+dev=''
+for a in "$@"; do case "$a" in /dev/sd*) dev=$a ;; esac; done
+cat > "$M/sfdisk.stdin" 2>/dev/null || true
+[ -n "$dev" ] || exit 1
+name=${dev##*/}
+: > "/dev/${name}1" 2>/dev/null || true
+exit 0
+EOF
+  cat > "$B/pristine/tc-sim/shims/mke2fs" <<'EOF'
+#!/bin/sh
+M=/tc-sim/mock
+echo "mke2fs $*" >> "$M/log"
+[ -f "$M/mke2fs-fail" ] && exit 1
+if [ -f "$M/slow-format" ]; then sleep "$(cat "$M/slow-format" 2>/dev/null || echo 3)"; fi
+dev='' label='' prev=''
+for a in "$@"; do
+	case "$prev" in -L) label=$a ;; esac
+	case "$a" in /dev/sd*) dev=$a ;; esac
+	prev=$a
+done
+[ -n "$dev" ] || exit 1
+name=${dev##*/}
+printf '%s\n' '11111111-2222-3333-4444-555555555555' > "$M/block-uuid-$name"
+printf '%s\n' "${label:-ext4}" > "$M/block-label-$name"
+: > "$M/mke2fs-done"
+exit 0
+EOF
+  cat > "$B/pristine/tc-sim/shims/ksmbd.adduser" <<'EOF'
+#!/bin/sh
+# Stands in for ksmbd.adduser: records the call without ever writing the password to the log.
+M=/tc-sim/mock
+echo "ksmbd.adduser action=${1:-}" >> "$M/log"
+exit 0
+EOF
+  chmod 755 "$B/pristine/tc-sim/shims/ksmbd.adduser"
+  cat > "$B/pristine/tc-sim/shims/mount" <<'EOF'
+#!/bin/sh
+M=/tc-sim/mock
+echo "mount $*" >> "$M/log"
+[ -f "$M/mount-fail" ] && exit 1
+if [ "$1" = -t ] && [ "$2" = jffs2 ]; then   # internal rootfs_data: its contents are the host's $M/internal-upper
+	[ -d "$M/internal-upper" ] || exit 1
+	for a in "$@"; do target=$a; done
+	rm -rf "$target"; mkdir -p "$target"; cp -a "$M/internal-upper/." "$target/"
+	exit 0
+fi
+if [ -f "$M/slow-mount" ]; then sleep "$(cat "$M/slow-mount" 2>/dev/null || echo 3)"; fi
+# record /srv/media mounts so the media probe sees them (the sandbox root persists the files)
+target="" src=""
+for a in "$@"; do
+	case "$a" in /dev/*) src=$a ;; /srv/media) target=$a ;; esac
+done
+if [ "$target" = /srv/media ]; then
+	[ -f /tc-sim/mounts ] || : > /tc-sim/mounts
+	grep -v ' /srv/media ' /tc-sim/mounts > /tc-sim/mounts.n 2>/dev/null || true
+	mv -f /tc-sim/mounts.n /tc-sim/mounts
+	printf '%s /srv/media ext4 rw,noatime 0 0\n' "${src:-/dev/sda1}" >> /tc-sim/mounts
+fi
+exit 0
+EOF
+  cat > "$B/pristine/tc-sim/shims/umount" <<'EOF'
+#!/bin/sh
+M=/tc-sim/mock
+echo "umount $*" >> "$M/log"
+[ -f "$M/umount-fail" ] && exit 1
+last=''; for a in "$@"; do last=$a; done
+	if [ "$last" = /mnt/tc-internal ]; then   # what the next boot would find on the internal flash
+		rm -rf "$M/internal-after"; mkdir -p "$M/internal-after"; cp -a /mnt/tc-internal/. "$M/internal-after/"
+		rm -rf /mnt/tc-internal
+	fi
+for a in "$@"; do
+	if [ "$a" = /srv/media ]; then   # EBUSY while any library daemon still holds the stick
+		for d in minidlnad lighttpd ksmbd.mountd wsdd2; do
+			if pidof "$d" >/dev/null 2>&1; then echo "umount: /srv/media busy ($d)" >> "$M/log"; exit 1; fi
+		done
+	fi
+	if [ "$a" = /srv/media ] && [ -f /tc-sim/mounts ]; then
+		grep -v ' /srv/media ' /tc-sim/mounts > /tc-sim/mounts.n 2>/dev/null || true
+		mv -f /tc-sim/mounts.n /tc-sim/mounts
+	fi
+done
+exit 0
+EOF
+  cat > "$B/pristine/tc-sim/shims/df" <<'EOF'
+#!/bin/sh
+M=/tc-sim/mock
+case "$*" in
+*"/srv/media"*)
+	total=$(cat "$M/media-total-kb" 2>/dev/null || echo 62000000)
+	free=$(cat "$M/media-free-kb" 2>/dev/null || echo 60000000)
+	used=$((total - free)); [ "$used" -ge 0 ] || used=0
+	printf 'Filesystem     1024-blocks      Used Available Capacity Mounted on\n/dev/sda1        %s    %s %s 1%% /srv/media\n' "$total" "$used" "$free"
+	exit 0 ;;
+*"/overlay"*)
+	kb=$(cat "$M/overlay-free-kb" 2>/dev/null || echo 123456)
+	printf 'Filesystem     1024-blocks      Used Available Capacity Mounted on\n/dev/sda1        61000000    123000 %s 1%% /overlay\n' "$kb"
+	exit 0 ;;
+esac
+exec /bin/df "$@" 2>/dev/null || exit 0
+EOF
+  cat > "$B/pristine/tc-sim/shims/tailscale" <<'EOF'
+#!/bin/sh
+M=/tc-sim/mock
+echo "tailscale $*" >> "$M/log"
+case "$1" in
+up)
+	echo "To authenticate, visit: https://login.tailscale.com/a/tc-sim" >&2
+	if [ -f "$M/tailscale-hold" ]; then exec sleep 60; fi
+	: > "$M/tailscale-up"
+	exit 0 ;;
+status)
+	if [ -f "$M/tailscale-up" ] || [ -f "$M/tailscale-connected" ]; then
+		echo '{"BackendState":"Running"}'
+	else
+		echo '{"BackendState":"NeedsLogin"}'
+	fi
+	exit 0 ;;
+down)
+	rm -f "$M/tailscale-up" "$M/tailscale-connected"
+	exit 0 ;;
+version) echo 1.106.4 ;;
+esac
+exit 0
+EOF
+  printf '#!/bin/sh\necho "reboot" >> /tc-sim/mock/log\n' > "$B/pristine/tc-sim/shims/reboot"
+  printf '#!/bin/sh\necho "log: $*" >> /tc-sim/mock/log\n' > "$B/pristine/tc-sim/shims/logger"
+  chmod 755 "$B/pristine/tc-sim/guest.sh" "$B/pristine/tc-sim/shims/"*
+  slider_binding
+}
+
+SLIDER_JSON=$B/slider-binding.json; SLIDER_BUTTON= SLIDER_TYPE= SLIDER_HANDLER=
+slider_binding() {   # what a flip reaches, read out of the staged image (tools/slider-binding.py): the name
+  # the kernel module reports (BUTTON=…, TYPE=…), and the handler procd's rule execs for it. A handler
+  # filed under a name this kernel never reports fails the staging (the slider shipped dead that way).
+  local out switches
+  out=$(python3 tools/slider-binding.py "$IMG" "$B/pristine" files/etc/rc.button) || { echo "$out" >&2; exit 1; }
+  printf '%s\n' "$out" > "$SLIDER_JSON"
+  switches=$(jq -c '[.buttons[] | select(.type == "EV_SW") | .label]' "$SLIDER_JSON")
+  [[ $switches == '["mode"]' ]] || { echo "slider-binding: the board's switches are $switches, not the one mode slider" >&2; exit 1; }
+  read -r SLIDER_BUTTON SLIDER_TYPE SLIDER_HANDLER < <(jq -r '.buttons[] | select(.type == "EV_SW") | "\(.BUTTON) \(.TYPE) \(.handler)"' "$SLIDER_JSON")
+}
+slider() {   # slider <pressed|released> [SEEN] — the command procd runs for a flip: the kernel module's
+  # uevent (SUBSYSTEM=button, ACTION, BUTTON, TYPE, SEEN, SEQNUM) handed to the handler its rule names
+  printf 'SUBSYSTEM=button ACTION=%s BUTTON=%s TYPE=%s SEEN=%s SEQNUM=1 %s' "$1" "$SLIDER_BUTTON" "$SLIDER_TYPE" "${2:-0}" "$SLIDER_HANDLER"
+}
+
+# ---- the bench: start a fresh device, drive it, assert ---------------------------------------------------
+MOCK=$B/mock; LOG=$MOCK/log; LEDS=$B/leds; WHITE="$LEDS/white:status"
+STATE=$B/tmp/run/travelcat/state.json; SPOOL=$B/tmp/run/travelcat/cmd; RUNH=$B/tmp/run/travelcat
+ENGINE_PID=; PASS=0; FAIL=0; OUT=; RC=
+
+ck() {   # ck <label> <got> <want>
+  if [[ $2 == "$3" ]]; then PASS=$((PASS + 1)); echo "  PASS $1"
+  else FAIL=$((FAIL + 1)); echo "  FAIL $1: got '$2' want '$3'"; fi
+}
+has() {   # has <label> <seconds> <command...> — until it succeeds
+  local label=$1 secs=$2 end=$((SECONDS + $2)); shift 2
+  while ((SECONDS < end)); do "$@" >/dev/null 2>&1 && { PASS=$((PASS + 1)); echo "  PASS $label"; return 0; }; sleep 0.1; done
+  FAIL=$((FAIL + 1)); echo "  FAIL $label (after ${secs}s)"; return 1
+}
+at_state() {   # at_state <label> <seconds> <jq filter on state.json>
+  local end=$((SECONDS + $2))
+  while ((SECONDS < end)); do
+    if [[ -f $STATE ]] && jq -e "$3" "$STATE" >/dev/null 2>&1; then PASS=$((PASS + 1)); echo "  PASS $1"; return 0; fi
+    sleep 0.1
+  done
+  FAIL=$((FAIL + 1)); echo "  FAIL $1 after ${2}s (state.json: $(cat "$STATE" 2>/dev/null))"; return 1
+}
+still() {   # still <label> <seconds> <jq filter> — holds for that long (no periodic transition)
+  local end=$((SECONDS + $2)) ok=yes
+  while ((SECONDS < end)); do jq -e "$3" "$STATE" >/dev/null 2>&1 || { ok=no; break; }; sleep 0.2; done
+  ck "$1" "$ok" yes
+}
+sval() { jq -r "$1" "$STATE" 2>/dev/null; }
+log_line() { grep -n -m1 -- "$1" "$LOG" | cut -d: -f1; }
+log_count() { grep -c -- "$1" "$LOG" || true; }
+spool_count() { find "$SPOOL" -maxdepth 1 -name '*.json' 2>/dev/null | wc -l; }
+rc_links() { find "$B/root/etc/rc.d" -maxdepth 1 -name "*$1*" | wc -l | tr -d ' '; }   # boot/shutdown links of a service
+count_reaches() { [[ $(log_count "$1") -ge $2 ]]; }   # for has: re-read every poll
+spool_empties() { [[ $(spool_count) -eq 0 ]]; }
+uptime_passes() { [[ $(sval .uptime) -gt $1 ]]; }
+
+shq() { printf "'%s'" "${1//\'/\'\\\'\'}"; }
+console() {   # console <tag> <command>: run inside the sandbox; OUT = stdout+stderr, RC = status
+  local tag=$1 cmd=$2 i line
+  rm -f "$MOCK/out/$tag"
+  # shellcheck disable=SC2016   # the quoting is the sandbox shell's to interpret
+  timeout 15 bash -c 'printf "%s\t%s\n" "$1" "$2" > "$3"' _ "$tag" "$cmd" "$MOCK/console.in" || { OUT=''; RC=timeout; return 1; }
+  for ((i = 0; i < 400; i++)); do
+    if [[ -f $MOCK/out/$tag ]]; then
+      line=$(tail -n 1 "$MOCK/out/$tag" 2>/dev/null)
+      if [[ $line == rc=?* ]]; then
+        RC=${line#rc=}; OUT=$(head -n -1 "$MOCK/out/$tag"); return 0
+      fi
+    fi
+    sleep 0.05
+  done
+  OUT=$(cat "$MOCK/out/$tag" 2>/dev/null); RC=timeout; return 1
+}
+drop_action() {   # drop_action <op> <body-json> — straight into the spool, the shape tc-api writes
+  (umask 077; printf '{"op":"%s","body":%s,"ts":%s}\n' "$1" "$2" "$(date +%s)" > "$SPOOL/9$(date +%s%N)-$$-$1.json")   # tc-api's umask
+}
+cgi() {   # cgi <tag> <op> [body] [method] — the real tc-api, the way uhttpd hands it a request
+  local tag=$1 op=$2 body=${3:-'{}'} method=${4:-POST}
+  if [[ $method == GET ]]; then console "$tag" "REQUEST_METHOD=GET QUERY_STRING=op=$op /www/cgi-bin/tc-api"
+  else console "$tag" "printf %s $(shq "$body") | REQUEST_METHOD=$method QUERY_STRING=op=$op /www/cgi-bin/tc-api"; fi
+  OUT=$(echo "$OUT" | tail -n 1)   # the JSON body; the CGI headers are above it
+}
+captive() { echo "$1" > "$MOCK/captive"; }
+doh() { echo "$1" > "$MOCK/doh"; }
+ifstatus() {   # the travelmate uplink interface: a lease or none
+  if [[ $1 == up ]]; then echo '{"up":true,"pending":false,"ipv4-address":[{"address":"10.1.2.3","mask":24}]}' > "$MOCK/ubus/ifstatus.json"
+  else echo '{"up":false,"pending":false,"ipv4-address":[]}' > "$MOCK/ubus/ifstatus.json"; fi
+}
+wifi() {   # wifi none | nosig | assoc [ssid] — what network.wireless status and iwinfo info report
+  rm -f "$MOCK/ubus/info.json"
+  local sta='' ssid="${2:-Hilton Honors}"
+  if [[ $1 != none ]]; then
+    sta='{"section":"trm_uplink1","ifname":"phy1-sta0","config":{"mode":"sta","ssid":"'"$ssid"'","network":["trm_wwan"]}}'
+    if [[ $1 == assoc ]]; then echo '{"phyname":"phy1","signal":-52}' > "$MOCK/ubus/info.json"; else echo '{"phyname":"phy1","signal":-256}' > "$MOCK/ubus/info.json"; fi
+  fi
+  printf '{"radio0":{"up":true,"pending":false,"interfaces":[{"section":"default_radio0","ifname":"phy0-ap0","config":{"mode":"ap","ssid":"%s"}}]},"radio1":{"up":true,"pending":false,"interfaces":[%s]}}\n' "$ID_SSID" "$sta" > "$MOCK/ubus/wireless.json"
+}
+scan_results() {   # two radios' iwinfo scan: same SSID on both bands, one hidden, one open network
+  cat > "$MOCK/ubus/scan-radio0.json" <<'EOF'
+{"results":{"00:11:22:33:44:00":{"ssid":"Hilton Honors","signal":-67,"channel":6,"encryption":{"enabled":true,"wpa":[2],"authentication":["PSK"],"ciphers":["CCMP"]}},"00:11:22:33:44:01":{"ssid":"","signal":-50,"channel":11,"encryption":{"enabled":false}}}}
+EOF
+  cat > "$MOCK/ubus/scan-radio1.json" <<'EOF'
+{"results":[{"ssid":"Hilton Honors","ssid_hidden":false,"signal":-48,"channel":36,"encryption":{"enabled":true,"wpa":[2,3],"authentication":["PSK","SAE"],"ciphers":["CCMP"]}},{"ssid":"Cafe Free","signal":-77,"channel":40,"encryption":{"enabled":false}}]}
+EOF
+}
+stick_on() {   # stick_on [model] [sectors] [removable] [usb] — fake /sys/block/sda USB stick
+  local model=${1:-"PNY USB 3.0 FD"} sectors=${2:-125000000} removable=${3:-1} usb=${4:-1}
+  local dir="$B/root/tc-sim/sys/block/sda" rel base
+  rm -rf "$dir"
+  if [[ $usb == 1 ]]; then
+    rel="devices/platform/ehci-platform/usb1/1-1/1-1:1.0/host0/target0:0:0/0:0:0:0"
+  else
+    rel="devices/platform/ahci/host0/target0:0:0/0:0:0:0"
+  fi
+  base="$B/root/tc-sim/sys/$rel"
+  mkdir -p "$dir/device" "$base"
+  printf '%s\n' "$removable" > "$dir/removable"
+  printf '%s\n' "$sectors" > "$dir/size"
+  printf '%s\n' "$model" > "$base/model"
+  printf '%s\n' 'PNY' > "$base/vendor"
+  rmdir "$dir/device"
+  ln -s "../../$rel" "$dir/device"
+  printf '%s\n' '11111111-2222-3333-4444-555555555555' > "$MOCK/block-uuid-sda1"
+  printf '%s\n' 'travelcat-extroot' > "$MOCK/block-label-sda1"
+  printf '61000000\n' > "$MOCK/overlay-free-kb"
+}
+stick_off() { rm -rf "$B/root/tc-sim/sys/block/sda"; }
+overlay_extroot() {   # fake /proc/mounts as after a reboot into the USB extroot
+  printf '/dev/sda1 /overlay ext4 rw,noatime 0 0\noverlayfs:/overlay / overlayfs rw,noatime,lowerdir=/rom,upperdir=/overlay/upper 0 0\n' > "$B/root/tc-sim/mounts"
+}
+overlay_internal() {
+  printf '/dev/mtdblock4 /overlay jffs2 rw,noatime 0 0\noverlayfs:/overlay / overlayfs rw,noatime,lowerdir=/rom,upperdir=/overlay/upper 0 0\n' > "$B/root/tc-sim/mounts"
+}
+free_kb() { printf '%s\n' "$1" > "$MOCK/overlay-free-kb"; }
+media_free_kb() { printf '%s\n' "$1" > "$MOCK/media-free-kb"; }
+media_total_kb() { printf '%s\n' "$1" > "$MOCK/media-total-kb"; }
+media_mount_on() {   # fake the block hotplug mount of the media label
+  grep -v ' /srv/media ' "$B/root/tc-sim/mounts" > "$B/root/tc-sim/mounts.n" 2>/dev/null || true
+  mv -f "$B/root/tc-sim/mounts.n" "$B/root/tc-sim/mounts" 2>/dev/null || true
+  printf '/dev/sda1 /srv/media ext4 rw,noatime 0 0\n' >> "$B/root/tc-sim/mounts"
+}
+media_mount_off() {
+  grep -v ' /srv/media ' "$B/root/tc-sim/mounts" > "$B/root/tc-sim/mounts.n" 2>/dev/null || true
+  if [ -f "$B/root/tc-sim/mounts.n" ]; then mv -f "$B/root/tc-sim/mounts.n" "$B/root/tc-sim/mounts"; fi
+}
+vpn_up() {   # vpn_up up | down — fake tunnel state for the ifup/ifdown/wg shims
+  if [[ $1 == up ]]; then
+    printf '{"up":true,"pending":false,"ipv4-address":[]}\n' > "$MOCK/vpn-up.json"; : > "$MOCK/wg-up"
+  else rm -f "$MOCK/vpn-up.json" "$MOCK/wg-up"; fi
+}
+mullvad_fixture() {   # what api.mullvad.net/wg + the relay list answer in the sandbox
+  printf '10.67.0.2/32,fc00:bbbb::2/128\n' > "$MOCK/mullvad-wg"
+  local k
+  k="$(printf 'B%.0s' {1..43})="
+  printf '{"countries":[{"name":"Sweden","code":"se","cities":[{"name":"Gothenburg","code":"got","relays":[{"hostname":"se-got-wg-001","ipv4_addr_in":"185.65.134.1","public_key":"%s"}]}]},{"name":"USA","code":"us","cities":[{"name":"New York","code":"nyc","relays":[{"hostname":"us-nyc-wg-001","ipv4_addr_in":"185.65.134.2","public_key":"%s"}]}]}]}\n' "$(printf 'C%.0s' {1..43})=" "$k" > "$MOCK/relays.json"
+}
+reset_world() {   # a pristine device: fresh rootfs, empty tmpfs, defaults, LED off
+  rm -rf "$B/root" "$B/tmp" "$B/mock" "$B/leds" "$B/noleds"
+  cp -a "$B/pristine" "$B/root"
+  mkdir -p "$B/root/tc-sim/sys/block" "$B/root/overlay/upper/etc/travelcat"
+  printf 'mtd0: 000a0000 00010000 "boot"\nmtd6: 00300000 00ea0000 "rootfs"\nmtd6: 00300000 00ea0000 "rootfs_data"\n' > "$B/root/tc-sim/mtd"
+  echo overlay-marker > "$B/root/overlay/upper/etc/travelcat/overlay-marker"
+  printf '/dev/mtdblock4 /overlay jffs2 rw,noatime 0 0\noverlayfs:/overlay / overlayfs rw,noatime,lowerdir=/rom,upperdir=/overlay/upper 0 0\n' > "$B/root/tc-sim/mounts"
+  mkdir -p "$B/tmp/run/travelcat/cmd" "$B/mock/ubus" "$B/noleds" "$WHITE"
+  mkfifo "$MOCK/console.in"; : > "$LOG"
+  printf '0\n' > "$WHITE/brightness"; printf '255\n' > "$WHITE/max_brightness"; printf 'none\n' > "$WHITE/trigger"
+  mkdir -p "$LEDS/red:power"; printf '255\n' > "$LEDS/red:power/brightness"; printf 'boot\n' > "$LEDS/red:power/trigger"
+  captive fail; doh ok; wifi none; ifstatus down; scan_results
+}
+boot_box() {   # a device on the bench: the image's own userland, sealed, with a console
+  bwrap --die-with-parent --new-session --unshare-all \
+    --bind "$B/root" / --proc /proc --dev /dev --bind "$B/tmp" /tmp \
+    --bind "${LEDS_MOUNT:-$LEDS}" /sys/class/leds --bind "$MOCK" /tc-sim/mock \
+    --setenv PATH /tc-sim/shims:/usr/sbin:/usr/bin:/sbin:/bin --setenv LC_ALL C \
+    ${CONSOLE_ONLY:+--setenv TC_SIM_CONSOLE_ONLY 1} \
+    --setenv TC_TICK "$TICK" --setenv TC_PROBE_EVERY "$PROBE_EVERY" --setenv TC_DOH_EVERY "$DOH_EVERY" --setenv TC_SCAN_CACHE "$SCAN_CACHE" --setenv TC_JOIN_TIMEOUT "$JOIN_TIMEOUT" --setenv TC_VPN_TIMEOUT "$VPN_TIMEOUT" --setenv TC_TAILSCALE_TIMEOUT "$TAILSCALE_TIMEOUT" --setenv TC_OVERLAY_REBOOT_AFTER "$OVERLAY_WAIT" \
+    --setenv TC_SIM_SYSFS /tc-sim/sys --setenv TC_SIM_MOUNTS /tc-sim/mounts --setenv TC_SIM_MTD /tc-sim/mtd \
+    --chdir / \
+    /bin/sh /tc-sim/guest.sh > "$B/engine.out" 2>&1 &
+  ENGINE_PID=$!
+}
+boot_bench() { CONSOLE_ONLY=1 boot_box; }   # no engine: for driving tc-api and tc-api alone
+boot_engine() { CONSOLE_ONLY='' boot_box; }   # the engine, exactly as procd starts it
+stop_engine() { [[ -n $ENGINE_PID ]] && { kill "$ENGINE_PID" 2>/dev/null || true; wait "$ENGINE_PID" 2>/dev/null || true; }; ENGINE_PID=; }
+led_seen() {   # led_seen <samples>, 50 ms apart: what the white LED showed — "both" (blinking), "0", "255"
+  local i v seen=''
+  for ((i = 0; i < $1; i++)); do
+    v=$(head -c 3 "$WHITE/brightness" 2>/dev/null); v=${v//$'\n'/}
+    [[ $v == 0 || $v == 255 ]] && [[ " $seen " != *" $v "* ]] && seen="$seen $v"
+    sleep 0.05
+  done
+  case "$seen" in
+  ' 0 255' | ' 255 0') echo both ;;
+  ' 0') echo 0 ;;
+  ' 255') echo 255 ;;
+  *) echo "?($seen)" ;;
+  esac
+}
+online() {   # a normal online device, as fast as the engine gets there
+  wifi assoc; ifstatus up; captive ok
+  at_state "reaches ONLINE" 12 '.state == "ONLINE"'
+}
+run() {   # run <scenario>: a fresh device for each
+  local name=$1 p=$PASS f=$FAIL
+  echo "== $name"
+  stop_engine; reset_world
+  PROBE_EVERY=3 DOH_EVERY=3
+  if "scenario_$name"; then :; else echo "  (scenario aborted)"; fi
+  stop_engine
+  if ((FAIL > f)); then echo "  --- trace (mock/log, tail):"; tail -n 25 "$LOG" | cut -c1-200 | sed 's/^/    /'; fi
+  echo "RESULT $name: pass=$((PASS - p)) fail=$((FAIL - f))"
+}
+
+# ---- scenarios -------------------------------------------------------------------------------------------
+scenario_walk() {
+  boot_engine
+  at_state "no station → OFFLINE" 12 '.state == "OFFLINE"'
+  ck "state.json is a single line without newline breaks (tc-api embeds it whole)" "$(tr -cd '\n' < "$STATE" | wc -l | tr -d ' ')" 0
+  ck "state.json carries exactly the law's keys + onboarding/net-protect/admin/AP security/storage — the updater's own status is not the engine's" "$(sval 'keys | sort | join(",")')" "admin,blocklist,cat,dns_degraded,dns_profile,family_name,joining,led_night,portal_url,protection,saved_networks,state,storage,tier,uplink_ssid,uplink_trusted,uptime,vpn,walkthrough_done,wifi_password_rev,wifi_password_set"
+  ck "state.json carries the join/settings truth for the PWA" "$(sval '[.joining, .tier, .led_night, .family_name, .walkthrough_done] | map(tostring) | join(" ")')" "null simple false null false"
+  ck "state.json carries the net-protect idle shape" "$(sval '[.uplink_trusted, .protection, .saved_networks, .blocklist.active, .blocklist.source, .blocklist.entries, .vpn.connected, .vpn.busy, .vpn.active, (.vpn.profiles|length)] | map(tostring) | join(" ")')" "null paused [] false off 0 false false null 0"
+  ck "state.json carries the idle AP security + admin grant shape" "$(sval '[.wifi_password_set, .wifi_password_rev, .admin.unlocked, (.admin.seconds_left == 0)] | map(tostring) | join(" ")')" "false 0 false true"
+  ck "OFFLINE shape" "$(sval '[.uplink_ssid, .portal_url, .dns_profile, .dns_degraded, .cat] | map(tostring) | join(" ")')" "null null adguard false $ID_CAT"
+  ck "uptime is seconds since boot" "$(sval '(.uptime | type) + " " + (.uptime > 10 | tostring)')" "number true"
+  has "engine start logged" 5 grep -q 'log: -t tc-state engine started' "$LOG"
+
+  wifi assoc; ifstatus down
+  at_state "associated, no lease → ASSOCIATED" 8 '.state == "ASSOCIATED"'
+  ck "uplink_ssid is the station's SSID" "$(sval .uplink_ssid)" "Hilton Honors"
+  has "transition logged" 3 grep -q 'OFFLINE -> ASSOCIATED' "$LOG"
+
+  ifstatus up; captive portal
+  at_state "lease + redirect → PORTAL" 8 '.state == "PORTAL"'
+  ck "portal_url is the redirect Location" "$(sval .portal_url)" "http://portal.example.net/login"
+  has "transition logged" 3 grep -q 'ASSOCIATED -> PORTAL' "$LOG"
+
+  local up0; up0=$(sval .uptime)
+  captive ok
+  at_state "sign-in done → ONLINE within seconds" 6 '.state == "ONLINE"'
+  ck "portal_url clears on ONLINE" "$(sval .portal_url)" "null"
+  ck "dns_degraded false" "$(sval .dns_degraded)" "false"
+  sleep 2.5
+  ck "state.json keeps being rewritten every pass" "$([[ $(sval .uptime) -ge $((up0 + 2)) ]] && echo yes || echo no)" yes
+
+  wifi none
+  at_state "wifi lost → OFFLINE" 6 '.state == "OFFLINE"'
+  has "transition logged" 3 grep -q 'ONLINE -> OFFLINE' "$LOG"
+
+  wifi nosig; ifstatus up; captive ok
+  still "a station that is not associated (no signal) is OFFLINE, lease or not" 3 '.state == "OFFLINE"'
+
+  wifi assoc
+  at_state "back → ONLINE" 8 '.state == "ONLINE"'
+  ck "no edge skips ASSOCIATED: entered first, then judged" "$(grep -- '->' "$LOG" | tail -n 2 | tr '\n' ';')" "log: -t tc-state OFFLINE -> ASSOCIATED;log: -t tc-state ASSOCIATED -> ONLINE;"
+
+  ifstatus down
+  at_state "lease lost → ASSOCIATED" 6 '.state == "ASSOCIATED"'
+  has "transition logged" 3 grep -q 'ONLINE -> ASSOCIATED' "$LOG"
+
+  ifstatus up; captive fail
+  still "probe unreachable → ASSOCIATED" 5 '.state == "ASSOCIATED"'
+  captive portal; at_state "redirect → PORTAL" 8 '.state == "PORTAL"'
+  captive fail
+  still "one lost probe keeps PORTAL" 2 '.state == "PORTAL"'
+  at_state "two lost probes → ASSOCIATED" 8 '.state == "ASSOCIATED"'
+  captive ok; at_state "→ ONLINE" 8 '.state == "ONLINE"'
+  captive portal; at_state "portal session expires → PORTAL" 8 '.state == "PORTAL"'
+  has "transition logged" 3 grep -q 'ONLINE -> PORTAL' "$LOG"
+  wifi none; at_state "wifi lost from PORTAL → OFFLINE" 6 '.state == "OFFLINE"'
+}
+
+scenario_adopt() {   # the engine makes itself the only writer of dnsmasq and the DoH proxy
+  reset_world; boot_bench   # what a boot leaves when the stock DoH service ran first
+  console s0 'uci set dhcp.@dnsmasq[0].noresolv=1; uci add_list dhcp.@dnsmasq[0].server="/use-application-dns.net/"; uci add_list dhcp.@dnsmasq[0].server="127.0.0.1#5053"; uci add_list dhcp.@dnsmasq[0].doh_server="127.0.0.1#5053"; uci set dhcp.@dnsmasq[0].doh_backup_noresolv=-1; uci commit dhcp'
+  ck "the setup: service enabled, its Cloudflare + Google instances, dnsmasq bent to them" "$(rc_links https-dns-proxy) $(grep -c '^config https-dns-proxy' "$B/root/etc/config/https-dns-proxy") $(grep -c -E 'doh_|noresolv|list server' "$B/root/etc/config/dhcp")" "2 2 5"
+  stop_engine; boot_engine
+  at_state "engine is up" 12 '.state == "OFFLINE"'
+  local order; order=$(grep -n -E '^https-dns-proxy (stop|disable)$' "$LOG" | cut -d: -f2- | tr '\n' ' ')
+  ck "stock DoH service stopped, then disabled at start" "$order" "https-dns-proxy stop https-dns-proxy disable "
+  ck "its boot and shutdown links are gone" "$(rc_links https-dns-proxy)" 0
+  ck "its instances are gone while not ONLINE" "$(grep -c '^config https-dns-proxy' "$B/root/etc/config/https-dns-proxy")" 0
+  ck "it will not rewrite dnsmasq any more" "$(sed -n "s/^	option dnsmasq_config_update '\(.*\)'$/\1/p" "$B/root/etc/config/https-dns-proxy")" ""
+  has "dnsmasq switched to DHCP-learned" 5 grep -q 'dnsmasq-conf noresolv= server=' "$LOG"
+  ck "dhcp has no DoH leftovers" "$(grep -c -E 'doh_|noresolv|list server' "$B/root/etc/config/dhcp")" 0
+  ck "dnsmasq was told: DHCP-learned" "$(log_count 'dnsmasq-conf noresolv= server=')" 1
+  ck "travel.cat record survives" "$(grep -c "list address '/travel.cat/192.168.77.1'" "$B/root/etc/config/dhcp")" 1
+  ck "action spool is anyone-writable, only the engine consumes" "$(stat -c %a "$SPOOL")" 1777
+}
+
+scenario_dns() {   # DESIGN §3: five profiles, one DoH instance, dnsmasq forwards only to it
+  boot_engine; online
+  has "AdGuard proxy running" 6 grep -q 'doh-instance url=https://dns.adguard-dns.com/dns-query bootstrap=94.140.14.14,94.140.15.15 port=5353 instances=1' "$LOG"
+  has "dnsmasq on AdGuard" 6 grep -q 'dnsmasq-conf noresolv=1 server=127.0.0.1#5353' "$LOG"
+  ck "AdGuard is the default, on 127.0.0.1:5353" "$(log_count 'doh-instance url=https://dns.adguard-dns.com/dns-query bootstrap=94.140.14.14,94.140.15.15 port=5353 instances=1')" 1
+  ck "dnsmasq forwards only to it" "$(log_count 'dnsmasq-conf noresolv=1 server=127.0.0.1#5353')" 1
+  console c1 'uci -q get dhcp.@dnsmasq[0].noresolv; uci -q get dhcp.@dnsmasq[0].server; uci -q get dhcp.@dnsmasq[0].address; uci -q get dhcp.@dnsmasq[0].resolvfile'
+  ck "in uci: noresolv / server / both pinned names / resolvfile kept" "$(echo "$OUT" | tr '\n' ' ')" "1 127.0.0.1#5353 /travel.cat/192.168.77.1 /travelcat.tyler-browning.com/192.168.77.1 /tmp/resolv.conf.d/resolv.conf.auto "
+  local p name url boot n=1
+  for p in 'cloudflare https://cloudflare-dns.com/dns-query 1.1.1.1,1.0.0.1' 'google https://dns.google/dns-query 8.8.8.8,8.8.4.4' \
+           'quad9 https://dns.quad9.net/dns-query 9.9.9.9,149.112.112.112'; do
+    read -r name url boot <<<"$p"; n=$((n + 1))
+    drop_action dns.set "{\"profile\":\"$name\"}"
+    at_state "dns.set $name lands in state.json" 6 ".dns_profile == \"$name\""
+    has "…the DoH instance for $name is up" 6 grep -q "doh-instance url=$url bootstrap=$boot port=5353 instances=1" "$LOG"
+    has "…dnsmasq on the $name profile" 6 bash -c "test \$(grep -c 'dnsmasq-conf noresolv=1 server=127.0.0.1#5353' '$LOG') -ge $n"
+    ck "…and the DoH instance is $name" "$(log_count "doh-instance url=$url bootstrap=$boot port=5353 instances=1")" 1
+    ck "…still one instance, dnsmasq still on it" "$(log_count 'dnsmasq-conf noresolv=1 server=127.0.0.1#5353')" "$n"
+  done
+  local st0 dh0
+  st0=$(log_count '^https-dns-proxy stop$'); dh0=$(log_count 'dnsmasq-conf noresolv= server=')
+  drop_action dns.set '{"profile":"router"}'
+  at_state "router's own = DHCP-learned" 6 '.dns_profile == "router"'
+  has "proxy stopped for router DNS" 6 bash -c "test \$(grep -c '^https-dns-proxy stop$' '$LOG') -gt $st0"
+  has "dnsmasq back to DHCP DNS for router" 6 bash -c "test \$(grep -c 'dnsmasq-conf noresolv= server=' '$LOG') -gt $dh0"
+  ck "proxy stopped after the switch back to DHCP DNS" "$(grep -n -E '^https-dns-proxy (stop|start)$' "$LOG" | tail -n 1 | cut -d: -f2)" "https-dns-proxy stop"
+  ck "one new DHCP-learned dnsmasq apply" "$(( $(log_count 'dnsmasq-conf noresolv= server=') - dh0 ))" 1
+  ck "not degraded (there is nothing to degrade)" "$(sval .dns_degraded)" "false"
+  drop_action dns.set '{"profile":"adguard"}'
+  at_state "back to AdGuard" 6 '.dns_profile == "adguard" and .dns_degraded == false'
+  has "AdGuard re-asserted" 6 bash -c "test \$(grep -c 'doh-instance url=https://dns.adguard-dns.com/dns-query' '$LOG') -ge 2"
+  ck "re-asserted" "$(log_count 'doh-instance url=https://dns.adguard-dns.com/dns-query')" 2
+  local n_quad; n_quad=$(log_count 'curl https://dns.quad9.net'); sleep 3
+  ck "no DoH check while on 'router'" "$(log_count 'curl https://dns.quad9.net')" "$n_quad"
+}
+
+scenario_portal_dance() {   # DESIGN §3.1: DHCP DNS while ASSOCIATED/PORTAL, the profile back on ONLINE
+  boot_engine; wifi assoc; ifstatus down
+  at_state "ASSOCIATED" 8 '.state == "ASSOCIATED"'
+  has "ASSOCIATED applies DHCP-learned DNS" 5 grep -q 'dnsmasq-conf noresolv= server=' "$LOG"
+  ck "ASSOCIATED: DHCP-learned DNS, proxy stopped" "$(log_count 'dnsmasq-conf noresolv= server=') $(log_count '^https-dns-proxy start$')" "1 0"
+  ifstatus up; captive portal; at_state "PORTAL" 8 '.state == "PORTAL"'
+  ck "PORTAL: still no encrypted DNS" "$(log_count '^https-dns-proxy start$')" 0
+  captive ok; at_state "ONLINE" 6 '.state == "ONLINE"'
+  has "ONLINE starts the proxy" 6 grep -q '^https-dns-proxy start$' "$LOG"
+  has "ONLINE points dnsmasq at the proxy" 6 grep -q 'dnsmasq-conf noresolv=1 server=127.0.0.1#5353' "$LOG"
+  ck "ONLINE: proxy started" "$(log_count '^https-dns-proxy start$')" 1
+  ck "ONLINE: dnsmasq on the proxy" "$(log_count 'dnsmasq-conf noresolv=1 server=127.0.0.1#5353')" 1
+  ck "dns_degraded false" "$(sval .dns_degraded)" "false"
+  captive portal; at_state "session expires → PORTAL" 8 '.state == "PORTAL"'
+  has "PORTAL clears forwarders again" 6 bash -c "test \$(grep -c 'dnsmasq-conf noresolv= server=' '$LOG') -ge 2"
+  has "PORTAL stops the proxy again" 6 bash -c "test \$(grep -c '^https-dns-proxy stop$' '$LOG') -ge 2"
+  ck "PORTAL: forwarders cleared again" "$(log_count 'dnsmasq-conf noresolv= server=')" 2
+  ck "PORTAL: proxy stopped again" "$(log_count '^https-dns-proxy stop$')" 2
+  local s1 d1 d2 k2 order=no
+  s1=$(grep -n '^https-dns-proxy start$' "$LOG" | head -n 1 | cut -d: -f1); d1=$(grep -n 'dnsmasq-conf noresolv=1' "$LOG" | head -n 1 | cut -d: -f1)
+  d2=$(grep -n 'dnsmasq-conf noresolv= server=' "$LOG" | tail -n 1 | cut -d: -f1); k2=$(grep -n '^https-dns-proxy stop$' "$LOG" | tail -n 1 | cut -d: -f1)
+  [[ $s1 -lt $d1 && $d1 -lt $d2 && $d2 -lt $k2 ]] && order=yes
+  ck "in: the proxy listens before dnsmasq points at it; out: dnsmasq leaves before it stops" "$order (lines $s1 $d1 $d2 $k2)" "yes (lines $s1 $d1 $d2 $k2)"
+  captive ok; at_state "ONLINE again" 6 '.state == "ONLINE"'
+  has "proxy starts again" 6 bash -c "test \$(grep -c '^https-dns-proxy start$' '$LOG') -ge 2"
+  has "AdGuard instance again" 6 bash -c "test \$(grep -c 'doh-instance url=https://dns.adguard-dns.com/dns-query' '$LOG') -ge 2"
+  ck "profile re-asserted" "$(log_count '^https-dns-proxy start$') $(log_count 'doh-instance url=https://dns.adguard-dns.com/dns-query')" "2 2"
+}
+
+scenario_degraded() {   # DESIGN §3.2: two failures → the network's DNS + the chip; two recoveries → back
+  boot_engine; wifi assoc; ifstatus up; captive ok; doh ok
+  at_state "ONLINE with the endpoint answering" 12 '.state == "ONLINE"' and .dns_degraded == false
+  has "initial AdGuard proxy up" 6 grep -q '^https-dns-proxy start$' "$LOG"
+  has "initial dnsmasq on proxy" 6 grep -q 'dnsmasq-conf noresolv=1 server=127.0.0.1#5353' "$LOG"
+  local n0; n0=$(log_count 'curl https://dns.adguard-dns.com')
+  doh fail
+  has "first failed check happens" 8 count_reaches 'curl https://dns.adguard-dns.com' "$((n0 + 1))"
+  ck "one failure is not a verdict" "$(sval .dns_degraded)" "false"
+  at_state "second failure → degraded" 8 '.dns_degraded == true'
+  ck "dnsmasq fell back to DHCP-learned DNS" "$(log_count 'dnsmasq-conf noresolv= server=')" 1
+  ck "proxy stopped" "$(log_count '^https-dns-proxy stop$')" 2
+  has "logged for the owner" 2 grep -q 'private DNS unreachable' "$LOG"
+  still "still ONLINE (the user keeps browsing)" 2 '.state == "ONLINE" and .dns_degraded == true'
+  doh ok
+  at_state "endpoint back → profile re-asserted" 12 '.dns_degraded == false'
+  has "proxy started again" 6 bash -c "test \$(grep -c '^https-dns-proxy start$' '$LOG') -ge 2"
+  ck "proxy started again" "$(log_count '^https-dns-proxy start$')" 2
+  has "logged for the owner" 2 grep -q 'private DNS is back' "$LOG"
+
+  wifi none; at_state "offline" 6 '.state == "OFFLINE"'
+  doh fail; captive ok; wifi assoc; ifstatus up
+  at_state "endpoint dead on arrival: ONLINE, degraded, never a dead DNS" 12 '.state == "ONLINE" and .dns_degraded == true'
+  ck "the profile was never switched in" "$(log_count '^https-dns-proxy start$') $(log_count 'dnsmasq-conf noresolv=1')" "2 2"
+  ck "state still names the chosen profile" "$(sval '[.dns_profile, .dns_degraded] | join(" ")')" "adguard true"
+  has "spool empty" 1 spool_empties
+}
+
+scenario_actions() {
+  # Part A — the engine is not running: what tc-api leaves in the spool can be inspected before tc-state drains it
+  reset_world; boot_bench
+  drop_action network.scan '{}'
+  console x0 '/usr/bin/tc-state drain'   # so the first join knows which radio hears the network
+  has "picker list from a scan" 10 jq -e 'length > 0' "$B/tmp/run/travelcat/networks.json"
+  cgi a1 dns.set '{"profile":"cloudflare"}'
+  ck "POST dns.set is queued" "$OUT" '{"ok":true,"queued":true}'
+  cgi a2 walkthrough.done '{}'; ck "POST walkthrough.done is queued (the CGI commits nothing itself)" "$OUT" '{"ok":true,"queued":true}'
+  cgi a3 network.join '{"ssid":"Hilton Honors","psk":"hotel-psk-123"}'
+  cgi a4 network.join '{"ssid":"Bad Pass","psk":"short"}'
+  cgi a5 rename '{"family_name":"Miller"}'
+  cgi a6 tier.set '{"tier":"basic"}'
+  cgi a7 tier.set '{"tier":"boss"}'
+  cgi a8 led.set '{"night":true}'
+  cgi a11 reboot '{}'
+  drop_action dns.set '{"profile":"nope"}'
+  cgi a10 speedtest '{}'; ck "an op no engine implements is not queued" "$OUT" '{"error":"unknown op"}'
+  cgi a12 state '{}' GET
+  ck "GET state before any engine ran still answers a complete shape" "$(echo "$OUT" | jq -c '[.state, .walkthrough_done, .dns_profile, .cat, (.networks | length)]')" "$(jq -cn --arg cat "$ID_CAT" '["OFFLINE",false,"adguard",$cat,2]')"
+  ck "ten actions wait in the spool" "$(spool_count)" 10
+  ck "spool files are private (a join carries a PSK)" "$(find "$SPOOL" -name '*.json' -perm /044 | wc -l)" 0
+  ck "spool file is the JSON tc-state parses" "$(cat "$SPOOL"/*-walkthrough.done.json | jq -c '[.op, .body, (.ts | type)]')" '["walkthrough.done",{},"number"]'
+  ck "and each is complete: written under a hidden name, renamed whole" "$(find "$SPOOL" -name '.*' | wc -l)" 0
+  stop_engine
+
+  # Part B — the engine drains: applied or refused, never left behind
+  boot_engine
+  has "spool drained" 10 spool_empties
+  at_state "first pass published" 10 '.state == "OFFLINE"'
+  ck "dns.set applied: state.json" "$(sval .dns_profile)" "cloudflare"
+  ck "dns.set applied: uci" "$(sed -n "s/^	option dns_profile '\(.*\)'$/\1/p" "$B/root/etc/config/travelcat")" "cloudflare"
+  ck "bad profile refused: uci keeps one profile, the log says why" "$(grep -c "dns_profile" "$B/root/etc/config/travelcat") $(log_count 'action refused: dns.set with an unknown profile')" "1 1"
+  ck "settings file stays readable by the unprivileged CGI" "$(stat -c %a "$B/root/etc/config/travelcat")" 644
+  ck "walkthrough.done persisted by the engine" "$(grep -c "walkthrough_done '1'" "$B/root/etc/config/travelcat")" 1
+  ck "rename + tier.set persisted" "$(grep -c -E "family_name 'Miller'|option tier 'basic'" "$B/root/etc/config/travelcat")" 2
+  ck "bad tier refused" "$(grep -c "option tier 'boss'" "$B/root/etc/config/travelcat") $(log_count 'action refused: tier.set with an unknown tier')" "0 1"
+  ck "led.set persisted (night)" "$(grep -c "led_night '1'" "$B/root/etc/config/travelcat")" 1
+  ck "night mode: LED off, and says so" "$(tr -d '\n' < "$WHITE/brightness") $(tr -d '\n' < "$B/tmp/run/travelcat/led.mode")" "0 NIGHT"
+  # shellcheck disable=SC2016   # quoted for the sandbox shell: $(…) and \n are its business
+  console b1 'for s in $(uci show travelmate | sed -n "s/^travelmate\.\([^.]*\)=uplink$/\1/p"); do echo "uplink $s $(uci -q get travelmate.$s.device) $(uci -q get travelmate.$s.ssid) $(uci -q get travelmate.$s.enabled)"; done; for s in $(uci show wireless | sed -n "s/^wireless\.\([^.]*\)=wifi-iface$/\1/p"); do echo "sta $s $(uci -q get wireless.$s.device) $(uci -q get wireless.$s.mode) $(uci -q get wireless.$s.ssid) $(uci -q get wireless.$s.encryption) key=$(uci -q get wireless.$s.key) net=$(uci -q get wireless.$s.network) disabled=$(uci -q get wireless.$s.disabled)"; done'
+  ck "network.join: travelmate set up on first use" "$(log_count 'travelmate setup') $(sed -n "s/^	option trm_enabled '\(.*\)'$/\1/p" "$B/root/etc/config/travelmate") $(sed -n "s/^	option trm_iface '\(.*\)'$/\1/p" "$B/root/etc/config/travelmate")" "1 1 trm_wwan"
+  # shellcheck disable=SC2016   # quoted for the sandbox shell: $(…) and \n are its business
+  ck "network.join: travelmate's own shape — an uplink section and a station, on the radio the scan heard best" "$(echo "$OUT" | grep -E '^(uplink|sta trm_uplink)')" "$(printf 'uplink @uplink[0] radio1 Hilton Honors 1\nsta trm_uplink1 radio1 sta Hilton Honors psk2 key=hotel-psk-123 net=trm_wwan disabled=0')"
+  ck "the AP interfaces are not touched" "$(echo "$OUT" | grep -c '^sta default_radio')" 2
+  ck "the PSK never reaches the log" "$(grep -c 'hotel-psk' "$LOG")" 0
+  ck "network.join with a short PSK refused, nothing added" "$(cat "$B/root/etc/config/travelmate" "$B/root/etc/config/wireless" | grep -c 'Bad Pass') $(log_count 'action refused: network.join psk must be 8..63 characters')" "0 1"
+  ck "direct join: travelmate paused, station enabled, joining logged" "$(log_count '^travelmate stop$') $(log_count '^travelmate disable$') $(log_count "joining 'Hilton Honors' on radio1 (direct)")" "1 1 1"
+  has "direct join reloads wifi once" 4 bash -c "test \$(grep -c '^wifi reload$' '$LOG') -eq 1"
+  at_state "join is visible immediately as joining" 4 '.joining == "Hilton Honors" and .state == "OFFLINE"'
+  wifi assoc; ifstatus up; captive ok
+  at_state "join ready (assoc + lease) → ONLINE, joining cleared" 5 '.state == "ONLINE" and .joining == null and .uplink_ssid == "Hilton Honors"'
+  has "travelmate handed back after join ready" 4 grep -q '^travelmate start$' "$LOG"
+  has "direct join restores travelmate's service link for handback" 4 grep -q '^travelmate enable$' "$LOG"
+  wifi none; ifstatus down
+  at_state "back to OFFLINE for the rest of the scenario" 5 '.state == "OFFLINE"'
+  for _ in $(seq 1 50); do [[ -f $B/tmp/run/travelcat/scan.running ]] || break; sleep 0.1; done
+  ck "reboot: straight" "$(log_count 'log: -t tc-state rebooting') $(log_count '^reboot$')" "1 1"
+
+  cgi b2 led.set '{"night":false}'
+  has "night mode off: the state's pattern is back" 6 grep -q '^OFFLINE$' "$B/tmp/run/travelcat/led.mode"
+  local n0; n0=$(log_count '^scan radio1$')
+  # offline idle: ticks pass, no scan ever starts on its own (a scan kicks associated clients off the APs)
+  sleep 6
+  has "offline idle: no automatic scan" 10 bash -c "test \$(grep -c '^scan radio1$' '$LOG') -eq $n0"
+  cgi b3 network.scan '{}'
+  has "scan asked of both radios" 10 bash -c "grep -q '^scan radio0$' '$LOG' && test \$(grep -c '^scan radio1$' '$LOG') -gt $n0"
+  has "no scan is re-run while results are fresh" 10 bash -c "test \$(grep -c '^scan radio1$' '$LOG') -eq $((n0 + 1))"
+  sleep $((SCAN_CACHE + 1))
+  cgi b3b network.scan '{}'
+  has "a request after the cache window scans again" 10 bash -c "test \$(grep -c '^scan radio1$' '$LOG') -ge $((n0 + 2))"
+  for _ in $(seq 1 50); do [[ -f $B/tmp/run/travelcat/scan.running ]] || break; sleep 0.1; done
+  has "picker list: one entry per SSID, strongest hit, four bars" 10 jq -e '. == [{"ssid":"Hilton Honors","bars":4,"locked":true,"radio":"radio1"},{"ssid":"Cafe Free","bars":2,"locked":false,"radio":"radio1"}]' "$B/tmp/run/travelcat/networks.json"
+  cgi b4 state '{}' GET
+  ck "GET state serves the picker list through the CGI (saved/trusted annotated)" "$(echo "$OUT" | jq -c '.networks')" '[{"ssid":"Hilton Honors","bars":4,"locked":true,"radio":"radio1","current":false,"saved":true,"trusted":false},{"ssid":"Cafe Free","bars":2,"locked":false,"radio":"radio1","current":false,"saved":false,"trusted":false}]'
+  cgi b5 network.join '{"ssid":"Cafe Free"}'
+  at_state "open network join in progress" 4 '.joining == "Cafe Free"'
+  has "direct join reloaded wifi again" 4 bash -c "test \$(grep -c '^wifi reload$' '$LOG') -ge 2"
+  wifi assoc "Cafe Free"; ifstatus up; captive ok
+  at_state "open network joined and ONLINE" 5 '.state == "ONLINE" and .joining == null and .uplink_ssid == "Cafe Free"'
+  has "travelmate handed back again" 4 bash -c "test \$(grep -c '^travelmate start$' '$LOG') -ge 2"
+  # shellcheck disable=SC2016   # quoted for the sandbox shell: $(…) and \n are its business
+  console b6 'for s in $(uci show travelmate | sed -n "s/^travelmate\.\([^.]*\)=uplink$/\1/p"); do echo "uplink $s $(uci -q get travelmate.$s.device) $(uci -q get travelmate.$s.ssid)"; done; for s in $(uci show wireless | sed -n "s/^wireless\.\([^.]*\)=wifi-iface$/\1/p"); do echo "sta $s $(uci -q get wireless.$s.device) $(uci -q get wireless.$s.ssid) $(uci -q get wireless.$s.encryption) key=$(uci -q get wireless.$s.key)"; done'
+  # shellcheck disable=SC2016   # quoted for the sandbox shell: $(…) and \n are its business
+  ck "open uplink: encryption none, no key, on the radio it was heard on" "$(echo "$OUT" | grep -E '^(uplink|sta trm_uplink)' | sort)" "$(printf 'sta trm_uplink1 radio1 Hilton Honors psk2 key=hotel-psk-123\nsta trm_uplink2 radio1 Cafe Free none key=\nuplink @uplink[0] radio1 Hilton Honors\nuplink @uplink[1] radio1 Cafe Free')"
+  cgi b7 network.forget '{"ssid":"Hilton Honors"}'
+  has "forgotten" 10 grep -q "uplink forgotten: 'Hilton Honors'" "$LOG"
+  # shellcheck disable=SC2016   # quoted for the sandbox shell: $(…) and \n are its business
+  console b8 'echo "$(uci show travelmate | grep -c "Hilton Honors") $(uci show wireless | grep -c "Hilton Honors") $(uci show travelmate | grep -c "Cafe Free")"'
+  ck "its uplink and station are gone; the other network stays" "$OUT" "0 0 1"
+  ck "travelmate restarted after the forget" "$(log_count 'travelmate restart')" 1
+
+  # portal.check: a forced probe with nothing else changed (PROBE_EVERY is far away here)
+  wifi none; ifstatus down
+  at_state "offline before the portal test" 5 '.state == "OFFLINE"'
+  PROBE_EVERY=600; stop_engine; boot_engine
+  online
+  captive portal
+  still "no periodic probe due: ONLINE stays until asked" 2 '.state == "ONLINE"'
+  drop_action portal.check '{}'
+  at_state "portal.check forces the probe → PORTAL" 5 '.state == "PORTAL"'
+}
+
+scenario_led() {   # the DESIGN §2.3 table, on the white LED; the red one is never touched
+  boot_engine
+  has "OFFLINE pattern" 8 grep -q '^OFFLINE$' "$B/tmp/run/travelcat/led.mode"
+  ck "OFFLINE: slow double-blink (a background process toggles the LED)" "$(led_seen 68)" both
+  ck "the stock trigger is detached" "$(tr -d '\n' < "$WHITE/trigger")" none
+  wifi assoc; ifstatus down
+  has "ASSOCIATED pattern" 8 grep -q '^ASSOCIATED$' "$B/tmp/run/travelcat/led.mode"
+  ck "ASSOCIATED: slow pulse" "$(led_seen 48)" both
+  ifstatus up; captive portal; at_state "PORTAL" 8 '.state == "PORTAL"'
+  ck "PORTAL pattern" "$(tr -d '\n' < "$B/tmp/run/travelcat/led.mode")" PORTAL
+  ck "PORTAL: quick double-blink" "$(led_seen 48)" both
+  captive ok; at_state "ONLINE" 6 '.state == "ONLINE"'
+  ck "ONLINE pattern" "$(tr -d '\n' < "$B/tmp/run/travelcat/led.mode")" ONLINE
+  ck "ONLINE: solid, no blinker left running" "$(led_seen 30)" 255
+  drop_action led.set '{"night":true}'
+  has "night mode" 6 grep -q '^NIGHT$' "$B/tmp/run/travelcat/led.mode"
+  ck "night mode: LED off entirely" "$(led_seen 24)" 0
+  drop_action led.set '{"night":false}'
+  has "morning again" 6 grep -q '^ONLINE$' "$B/tmp/run/travelcat/led.mode"
+  ck "red power LED untouched" "$(tr -d '\n' < "$LEDS/red:power/brightness") $(tr -d '\n' < "$LEDS/red:power/trigger")" "255 boot"
+}
+
+ota_recorder() {   # tc-ota stands in for itself: it records what the engine asked of it, and raises the flag the
+  printf '#!/bin/sh\necho "tc-ota $*" >> /tc-sim/mock/log\ncase " $* " in " run --force ") cat /proc/uptime | cut -d. -f1 > /var/run/travelcat/update.running ;; esac\n' > "$B/root/usr/bin/tc-ota"   # updater raises at the flash (tc-state reads it: LED, reboot guard)
+  chmod 755 "$B/root/usr/bin/tc-ota"
+}
+scenario_ota() {   # the firmware update as the PWA asks for it: ota.check, ota.install, ota.auto — the signature is the gate, never the slider
+  boot_engine; ota_recorder
+  console u0 'rm -f /var/run/travelcat/admin.token'   # the side switch was never touched in this scenario
+  at_state "no admin grant on this cat" 4 '.admin.unlocked == false'
+  at_state "one update, the firmware's: no package list in the state" 4 'has("update") | not'
+  cgi u1 ota.check '{}'
+  ck "no slider: tc-api queues the check" "$OUT" '{"ok":true,"queued":true}'
+  cgi u2 ota.install '{}'
+  ck "no slider: tc-api queues the install too — what gets flashed is whatever the release key signed" "$OUT" '{"ok":true,"queued":true}'
+  has "…the check goes to tc-ota check" 6 grep -q '^tc-ota check$' "$LOG"
+  has "…and the install to the nightly pass on demand, exactly: tc-ota run --force" 6 grep -q '^tc-ota run --force$' "$LOG"
+  has "the flag is up while the updater flashes" 4 test -s "$B/tmp/run/travelcat/update.running"
+  has "…and the engine, on its next tick, renders the update pattern" 4 bash -c "grep -qx UPDATE '$B/tmp/run/travelcat/led.mode'"
+  ck "rapid blink while the firmware update flashes" "$(tr -d '\n' < "$B/tmp/run/travelcat/led.mode") $(led_seen 20)" "UPDATE both"
+  drop_action reboot '{}'
+  has "reboot refused during the flash" 4 grep -q 'action refused: reboot during a firmware update' "$LOG"
+  console u3 'rm -f /var/run/travelcat/update.running'
+  has "…and once the flash is over, the LED is the state's again" 4 bash -c "test \"\$(cat '$B/tmp/run/travelcat/led.mode')\" != UPDATE"
+  drop_action reboot '{}'
+  has "a reboot goes through again" 4 grep -q '^reboot$' "$LOG"
+  cgi u4 ota.auto '{"auto":false}'
+  ck "the automatic-update control is queued" "$OUT" '{"ok":true,"queued":true}'
+  has "…and switched off where it lives" 4 bash -c "grep -q \"option ota_auto '0'\" '$B/root/etc/config/travelcat'"
+  has "…and no package tool, nor the removed install command, was ever asked" 2 bash -c "! grep -q -E '^tc-ota install$|^apk (list|upgrade)' '$LOG'"
+  ck "the engine itself still flashes nothing: that is the updater's" "$(grep -c -E '^sysupgrade' "$LOG" || true)" 0
+}
+
+scenario_init() {   # /etc/init.d/tc-state: syntax, boot order, and what it hands procd
+  boot_bench
+  console i1 'sh -n /etc/init.d/tc-state; echo "syntax=$?"; /etc/init.d/tc-state enabled; echo "enabled=$?"; ls /etc/rc.d | sort | sed -n "/^S96led$/,/^S98sysntpd$/p" | tr "\n" " "'
+  ck "init script parses and is enabled" "$(echo "$OUT" | head -n 2 | tr '\n' ' ')" "syntax=0 enabled=0 "
+  ck "it starts after the stock led service (so nothing re-claims the status LED)" "$(echo "$OUT" | sed -n '3p' | sed 's/ $//')" "S96led S97tc-state S98sysntpd"
+  rm -f "$MOCK/procd.log"
+  console i2 '/etc/init.d/tc-state start; echo "start=$?"'
+  ck "start hands procd one instance" "$OUT" "start=0"
+  ck "…that runs the engine, with respawn, stderr to syslog" "$(jq -c '.instances | to_entries[0].value | {command, respawn, stderr}' "$MOCK/procd.log" 2>/dev/null)" '{"command":["/usr/bin/tc-state"],"respawn":["3600","5","5"],"stderr":true}'
+  stop_engine; boot_engine
+  at_state "and the engine it starts runs" 10 '.state == "OFFLINE"'
+}
+
+scenario_api() {   # web/js/app.js is the contract: every field it reads and op it posts exists in tc-api
+  boot_engine; scan_results
+  drop_action network.scan '{}'
+  online
+  has "scan done" 10 test -s "$B/tmp/run/travelcat/networks.json"
+  drop_action dns.set '{"profile":"quad9"}'; drop_action rename '{"family_name":"Miller"}'; drop_action tier.set '{"tier":"basic"}'; drop_action walkthrough.done '{}'
+  has "settings actions drained" 10 spool_empties
+  at_state "…and published" 6 '.dns_profile == "quad9"'
+  console s0 '/usr/bin/tc-ota status >/dev/null 2>&1; echo done'   # what tc-ota's boot service leaves on every cat
+  cgi s1 state '{}' GET
+  local body; body=$(echo "$OUT" | tail -n 1)
+  ck "GET state answers JSON" "$(echo "$body" | jq -r 'type' 2>/dev/null)" object
+  local f missing=''
+  while IFS= read -r f; do   # st.<field> as the render functions read it
+    echo "$body" | jq -e "has(\"$f\")" >/dev/null 2>&1 || missing="$missing $f"
+  done < <(grep -o -E '\bst\.[a-z_]+' web/js/app.js | cut -d. -f2 | sort -u)
+  while IFS= read -r f; do   # S.state.<field>: what tick() merges and the rest reads
+    echo "$body" | jq -e "has(\"$f\")" >/dev/null 2>&1 || missing="$missing $f"
+  done < <(grep -o -E '\bS\.state\.[a-z_]+' web/js/app.js | cut -d. -f3 | sort -u)
+  ck "every state field app.js reads is in the answer" "${missing:-none}" none
+  ck "…with the shapes it assumes: the updater's status, network rows, booleans" "$(echo "$body" | jq -c '[(.ota | has("available") and has("busy") and has("problem") and has("auto") and has("supported")), (.networks | map(has("ssid") and has("bars") and has("locked") and has("current")) | all), (.dns_degraded | type), (.walkthrough_done | type), (.led_night | type)]')" '[true,true,"boolean","boolean","boolean"]'
+  ck "the engine's own values came through untouched" "$(echo "$body" | jq -c '{state, uplink_ssid, dns_profile, dns_degraded, cat}')" "$(jq -c '{state, uplink_ssid, dns_profile, dns_degraded, cat}' "$STATE")"
+  ck "the uci the engine wrote came through" "$(echo "$body" | jq -c '{tier, family_name, walkthrough_done, led_night}')" '{"tier":"basic","family_name":"Miller","walkthrough_done":true,"led_night":false}'
+  ck "unit info came through" "$(echo "$body" | jq -c '{cat, display_name, hostname}')" "$(jq -cn --arg cat "$ID_CAT" --arg host "$ID_HOST" '{cat:$cat, display_name:$cat, hostname:$host}')"
+  ck "the connected network is marked" "$(echo "$body" | jq -c '.networks | map({ssid, current})')" '[{"ssid":"Hilton Honors","current":true},{"ssid":"Cafe Free","current":false}]'
+  local op bad=''
+  while IFS= read -r op; do
+    [[ $op == state ]] && continue
+    case $op in   # what app.js would send for it
+      dns.set) cgi "op_$op" "$op" '{"profile":"quad9"}' ;;
+      rename) cgi "op_$op" "$op" '{"family_name":"Miller"}' ;;
+      tier.set) cgi "op_$op" "$op" '{"tier":"basic"}' ;;
+      extras.install|extras.connect|extras.disconnect|extras.remove) cgi "op_$op" "$op" '{"name":"tailscale"}' ;;
+      wifi.password.set) cgi "op_$op" "$op" '{"password":"api-test-pass"}' ;;
+      wifi.password.clear) cgi "op_$op" "$op" '{}' ;;
+      network.forget) cgi "op_$op" "$op" '{"ssid":"Nobody Knows"}' ;;
+      *) cgi "op_$op" "$op" '{}' ;;
+    esac
+    if [[ $op == speedtest || $op == reset.armed ]]; then   # scaffold ops: nothing behind them yet (DESIGN §8 speed chip, slider token)
+      echo "$OUT" | grep -q '"error":"unknown op"' || bad="$bad $op(answer)"
+    elif [[ $op == admin.request ]]; then
+      echo "$OUT" | grep -q '"granted":false' || bad="$bad $op"
+    elif [[ $op == storage.enable ]]; then
+      echo "$OUT" | grep -q '"error":"admin"' || bad="$bad $op"
+    else
+      echo "$OUT" | grep -q '"queued":true' || bad="$bad $op"
+    fi
+  done < <(grep -o -E "api\('[a-z.]+'" web/js/app.js | cut -d"'" -f2 | sort -u)
+  ck "every op app.js posts is answered by name by tc-api" "${bad:-none}" none
+  ck "…and what they asked for is in uci" "$(grep -c -E "dns_profile 'quad9'|family_name 'Miller'|option tier 'basic'|walkthrough_done '1'" "$B/root/etc/config/travelcat")" 4
+  has "…walkthrough.done among them" 3 grep -q "walkthrough_done '1'" "$B/root/etc/config/travelcat"
+  local dns_ids
+  dns_ids=$(sed -n '/^const DNS_PROFILES = \[/,/^\];/p' web/js/app.js | grep -o -E "id: '[a-z0-9]+'" | cut -d"'" -f2 | sort | tr '\n' ' ')
+  ck "five profiles, and app.js's list is the engine's list" "$dns_ids" "adguard cloudflare google quad9 router "
+}
+
+scenario_generic() {   # the identity-less image, a board without the LED: the engine still works
+  rm -f "$B/root/etc/travelcat/unit.json" "$B/root/etc/travelcat/unit.conf" "$B/root/etc/travelcat/identity-override.conf"
+  LEDS_MOUNT=$B/noleds boot_engine
+  at_state "runs without a status LED and without identity" 12 '.state == "OFFLINE"'
+  ck "cat is honestly null" "$(sval '.cat')" null
+  ck "the pattern is still decided (for the PWA/diagnostics)" "$(tr -d '\n' < "$B/tmp/run/travelcat/led.mode")" OFFLINE
+  local u0; u0=$(sval .uptime)
+  has "state.json keeps being rewritten" 6 uptime_passes "$u0"
+  online
+  ck "reaches ONLINE the same" "$(sval '.state')" ONLINE
+  cgi g1 state '{}' GET
+  ck "CGI: no unit info, still a complete answer" "$(echo "$OUT" | tail -n 1 | jq -c '{cat, display_name, hostname, state, walkthrough_done}')" '{"cat":null,"display_name":null,"hostname":null,"state":"ONLINE","walkthrough_done":false}'
+}
+
+scenario_restart() {   # nothing needs saving: a restarted engine rebuilds everything from uci + the live system
+  boot_engine; online
+  has "online with AdGuard" 6 grep -q 'doh-instance url=https://dns.adguard-dns.com/dns-query' "$LOG"
+  ck "online with AdGuard" "$(log_count 'doh-instance url=https://dns.adguard-dns.com/dns-query')" 1
+  drop_action dns.set '{"profile":"quad9"}'
+  at_state "profile changed" 6 '.dns_profile == "quad9"'
+  has "quad9 asserted before the restart" 6 grep -q 'doh-instance url=https://dns.quad9.net/dns-query' "$LOG"
+  stop_engine
+  ck "a stale state file is what the CGI serves meanwhile" "$(sval .state)" ONLINE
+  boot_engine
+  has "the new engine is up" 10 count_reaches 'log: -t tc-state engine started' 2
+  has "…and asserts the profile it finds in uci" 12 count_reaches 'doh-instance url=https://dns.quad9.net/dns-query' 2
+  at_state "ONLINE, same profile, not degraded" 6 '.state == "ONLINE" and .dns_profile == "quad9" and .dns_degraded == false'
+  ck "the DoH service is adopted again, then the chosen profile asserted" "$(grep -E '^https-dns-proxy (stop|disable|start)$' "$LOG" | tail -n 3 | tr '\n' ' ')" "https-dns-proxy stop https-dns-proxy disable https-dns-proxy start "
+}
+
+scenario_drain() {   # tc-state drain: the spool consumed once, no engine, no network, no LED
+  reset_world; boot_bench
+  drop_action walkthrough.done '{}'
+  drop_action dns.set '{"profile":"google"}'
+  drop_action network.scan '{}'
+  console d1 '/usr/bin/tc-state drain; echo "drain=$?"'
+  ck "drain exits 0" "$OUT" "drain=0"
+  ck "applied through the image's own uci" "$(grep -c -E "walkthrough_done '1'|dns_profile 'google'" "$B/root/etc/config/travelcat")" 2
+  ck "spool empty" "$(spool_count)" 0
+  ck "no service was touched" "$(grep -c -E '^(dnsmasq|https-dns-proxy|travelmate|reboot) ' "$LOG")" 0
+  ck "LED untouched" "$(tr -d '\n' < "$WHITE/trigger") $(tr -d '\n' < "$WHITE/brightness")" "none 0"
+}
+
+scenario_connect() {   # onboarding/uplink reliability: direct join readiness, idempotency, retries, timeout, durable done
+  boot_engine
+  # walkthrough.done is durable within the 2 s wake window and survives an engine restart
+  drop_action walkthrough.done '{}'
+  at_state "walkthrough.done lands in state.json promptly" 3 '.walkthrough_done == true'
+  has "walkthrough.done is committed to uci" 2 grep -q "walkthrough_done '1'" "$B/root/etc/config/travelcat"
+  stop_engine; boot_engine
+  at_state "walkthrough_done survives an engine restart" 5 '.walkthrough_done == true'
+
+  drop_action network.scan '{}'
+  has "picker list ready" 5 test -s "$B/tmp/run/travelcat/networks.json"
+
+  # join: associated w/o lease keeps joining; lease + first probe miss is ASSOCIATED (never OFFLINE);
+  # the one-miss probe retries next pass (not 60 s later) and reaches ONLINE
+  captive fail
+  drop_action network.join '{"ssid":"Hilton Honors","psk":"hotel-psk-123"}'
+  at_state "join visible immediately" 4 '.joining == "Hilton Honors" and .state == "OFFLINE"'
+  wifi assoc; ifstatus down
+  at_state "associated, no lease: ASSOCIATED while joining continues" 4 '.state == "ASSOCIATED" and .joining == "Hilton Honors"'
+  ifstatus up
+  at_state "lease + probe miss: ASSOCIATED (never OFFLINE), joining cleared" 4 '.state == "ASSOCIATED" and .joining == null and .uplink_ssid == "Hilton Honors"'
+  has "travelmate handed back once leased" 4 grep -q '^travelmate start$' "$LOG"
+  captive ok
+  at_state "one-probe miss retried quickly → ONLINE" 4 '.state == "ONLINE"'
+
+  # duplicate tap while joining: no second reload/stop/station, no lost position
+  wifi none; ifstatus down
+  at_state "offline between joins" 5 '.state == "OFFLINE" and .joining == null'
+  local w0 s0
+  w0=$(log_count '^wifi reload$'); s0=$(log_count '^travelmate stop$')
+  drop_action network.join '{"ssid":"Cafe Free"}'
+  at_state "Cafe Free joining" 10 '.joining == "Cafe Free"'
+  has "first join reloads wifi" 8 bash -c "test \$(grep -c '^wifi reload$' '$LOG') -gt $w0"
+  drop_action network.join '{"ssid":"Cafe Free"}'
+  has "duplicate join logged as already in progress" 3 grep -q "network.join: 'Cafe Free' already in progress" "$LOG"
+  ck "duplicate join makes no second reload/stop/pause/station" "$(( $(log_count '^wifi reload$') - w0 )) $(($(log_count '^travelmate stop$') - s0)) $(log_count '^travelmate disable$') $(grep -c "option ssid 'Cafe Free'" "$B/root/etc/config/wireless")" "1 1 2 1"
+  # changed credential on the same SSID updates the one station and retries
+  drop_action network.join '{"ssid":"Cafe Free","psk":"now-locked-1"}'
+  has "changed credential retries the same station" 4 grep -q "network.join: retrying 'Cafe Free' with new credentials on radio1" "$LOG"
+  console cc 'for s in $(uci show wireless | sed -n "s/^wireless\.\([^.]*\)=wifi-iface$/\1/p"); do [ "$(uci -q get wireless.$s.ssid)" = "Cafe Free" ] && echo "$s $(uci -q get wireless.$s.encryption) $(uci -q get wireless.$s.disabled)"; done'
+  ck "still exactly one station for the SSID, now psk2" "$OUT" "trm_uplink2 psk2 0"
+  wifi assoc "Cafe Free"; ifstatus up; captive ok
+  at_state "Cafe Free associations + lease → ONLINE" 5 '.state == "ONLINE" and .joining == null and .uplink_ssid == "Cafe Free"'
+  # join while already online on the same SSID: pure no-op
+  local w1 s1
+  w1=$(log_count '^wifi reload$'); s1=$(log_count '^travelmate stop$')
+  drop_action network.join '{"ssid":"Cafe Free"}'
+  has "join while online is a no-op" 3 grep -q "network.join: already connected to 'Cafe Free'" "$LOG"
+  ck "online duplicate does not reload or stop travelmate" "$(( $(log_count '^wifi reload$') - w1 )) $(($(log_count '^travelmate stop$') - s1))" "0 0"
+
+  # timeout: no association → joining clears, travelmate gets the wheel back
+  wifi none; ifstatus down
+  at_state "offline before timeout test" 5 '.state == "OFFLINE" and .joining == null'
+  local t0
+  t0=$(log_count '^travelmate start$')
+  drop_action network.join '{"ssid":"Wall-E","psk":"wall-e-pass"}'
+  at_state "Wall-E joining" 4 '.joining == "Wall-E"'
+  at_state "join timeout clears joining and stays OFFLINE" 7 '.joining == null and .state == "OFFLINE"'
+  has "timeout logged" 2 grep -q "join timed out: 'Wall-E'" "$LOG"
+  has "travelmate takes over after timeout" 3 bash -c "test \$(grep -c '^travelmate start$' '$LOG') -gt $t0"
+  # forgetting the network in use applies the station removal (no orphan live STA left behind)
+  wifi assoc "Cafe Free"; ifstatus up; captive ok
+  at_state "back online on Cafe Free before forget" 5 '.state == "ONLINE" and .uplink_ssid == "Cafe Free"'
+  local wf tf
+  wf=$(log_count '^wifi reload$'); tf=$(log_count '^travelmate restart$')
+  drop_action network.forget '{"ssid":"Cafe Free"}'
+  has "active uplink forgotten" 4 grep -q "uplink forgotten: 'Cafe Free'" "$LOG"
+  has "active forget reloads wifi to drop the live station" 4 bash -c "test \$(grep -c '^wifi reload$' '$LOG') -gt $wf"
+  has "active forget restarts travelmate" 4 bash -c "test \$(grep -c '^travelmate restart$' '$LOG') -gt $tf"
+  wifi none; ifstatus down
+  at_state "offline after forgetting the active uplink" 5 '.state == "OFFLINE" and .uplink_ssid == null'
+}
+
+scenario_trust() {   # saved-network trust toggle + blocklist gating (DESIGN §4)
+  boot_engine
+  scan_results
+  drop_action network.join '{"ssid":"Hilton Honors","psk":"hotel-psk-123"}'
+  at_state "first saved uplink" 10 '(.saved_networks | map(.ssid)) == ["Hilton Honors"]'
+  drop_action network.join '{"ssid":"HomeNet","psk":"home-psk-123"}'
+  at_state "second saved uplink" 10 '(.saved_networks | length) == 2'
+  at_state "saved networks default untrusted" 6 '((.saved_networks | length) == 2) and (([.saved_networks[].trusted] | any) == false)'
+  wifi assoc; ifstatus up; captive ok
+  at_state "ONLINE on untrusted → strict + fallback blocklist" 12 '.state == "ONLINE" and .protection == "strict" and .uplink_trusted == false and .blocklist.active == true and .blocklist.source == "fallback"'
+  at_state "auto blocklist refresh failure recorded (busy cleared, plain error, never updated)" 8 '.blocklist.busy == false and .blocklist.updated == 0 and (.blocklist.error | test("Could not download the blocklist"))'
+  printf 'busy=0\nlast_success=1700000000\nlast_error=\n' > "$RUNH/blocklist.status"
+  at_state "blocklist.status timestamp published as updated" 5 '.blocklist.updated == 1700000000 and .blocklist.busy == false and .blocklist.error == null'
+  ck "fallback linked into dnsmasq confdir" "$(head -1 "$B/tmp/dnsmasq.d/travelcat-block" 2>/dev/null | cut -c1-20)" "# Travel Cat bundled"
+  ck "fallback entry count in state" "$(sval '.blocklist.entries > 5000')" true
+  has "DNS worker has applied the online profile" 8 grep -q 'dnsmasq-conf noresolv=1' "$LOG"
+  local n0; n0=$(log_count 'dnsmasq-conf noresolv=1')
+  cgi t1 network.trust.set '{"ssid":"Hilton Honors","trusted":true}'
+  ck "network.trust.set queued" "$OUT" '{"ok":true,"queued":true}'
+  at_state "trusted uplink → lenient, blocklist paused" 8 '.protection == "lenient" and .uplink_trusted == true and .blocklist.active == false and .blocklist.source == "off"'
+  ck "blocklist link removed" "$([ -e "$B/tmp/dnsmasq.d/travelcat-block" ] && echo present || echo gone)" gone
+  ck "trust choice persisted in uci" "$(grep -c "option trusted '1'" "$B/root/etc/config/travelcat")" 1
+  has "DNS worker restarted dnsmasq for the blocklist switch" 8 bash -c "test \$(grep -c 'dnsmasq-conf noresolv=1' '$LOG') -gt $n0"
+  ck "dnsmasq restarted once for the blocklist switch" "$(log_count 'dnsmasq-conf noresolv=1')" "$((n0 + 1))"
+  cgi t2 network.trust.set '{"ssid":"Hilton Honors","trusted":false}'
+  at_state "untrusted again → strict fallback" 8 '.protection == "strict" and .uplink_trusted == false and .blocklist.active == true and .blocklist.source == "fallback"'
+  printf '# live list test\nlocal=/ads.example/\n' > "$RUNH/blocklist.live"
+  echo 236496 > "$RUNH/blocklist.entries"
+  touch "$RUNH/blocklist.new"
+  at_state "cron-updated live list picked up" 8 '.blocklist.source == "live" and .blocklist.entries == 236496'
+  ck "confdir link serves the live list" "$(grep -c 'ads.example' "$B/tmp/dnsmasq.d/travelcat-block")" 1
+  captive portal
+  at_state "PORTAL → paused, blocklist off for sign-in" 8 '.state == "PORTAL" and .protection == "paused" and .blocklist.active == false'
+  captive ok
+  at_state "back ONLINE → strict live again" 8 '.state == "ONLINE" and .protection == "strict" and .blocklist.source == "live"'
+  drop_action network.scan '{}'
+  has "scan done" 10 bash -c "test ! -f '$RUNH/scan.running' && jq -e 'any(.[]; .ssid == \"Hilton Honors\")' '$RUNH/networks.json' >/dev/null"
+  cgi s1 state '{}' GET
+  ck "GET state: saved list + trust annotation + protection" "$(echo "$OUT" | jq -c '{sn:(.saved_networks|map({ssid,trusted,current})|sort_by(.ssid)), cur:(.networks[]|select(.ssid=="Hilton Honors")|{current,saved,trusted}), prot:.protection}')" '{"sn":[{"ssid":"Hilton Honors","trusted":false,"current":true},{"ssid":"HomeNet","trusted":false,"current":false}],"cur":{"current":true,"saved":true,"trusted":false},"prot":"strict"}'
+  cgi t3 network.trust.set '{"ssid":"Not Saved","trusted":true}'
+  has "unknown network trust refused" 6 grep -q 'action refused: network.trust.set for an unknown network' "$LOG"
+  cgi t4 network.forget '{"ssid":"HomeNet"}'
+  has "forgotten" 10 grep -q "uplink forgotten: 'HomeNet'" "$LOG"
+  at_state "forgotten network leaves the saved list" 6 '.saved_networks | map(.ssid) == ["Hilton Honors"]'
+  ck "forgotten network's trust record removed" "$(grep -c "option ssid 'HomeNet'" "$B/root/etc/config/travelcat")" 0
+  echo 2 > "$MOCK/blocklist-delay"
+  cgi bu blocklist.update '{}'
+  ck "manual blocklist update queued" "$OUT" '{"ok":true,"queued":true}'
+  at_state "manual update: busy visible in state" 5 '.blocklist.busy == true and .blocklist.error == null'
+  at_state "manual update failed: busy cleared, plain error, last success kept" 12 '.blocklist.busy == false and (.blocklist.error | test("Could not download the blocklist")) and .blocklist.updated == 1700000000'
+  has "manual blocklist update requested" 5 grep -q 'blocklist update requested' "$LOG"
+  awk 'BEGIN{for(i=0;i<50000;i++) printf "local=/d%d.example/\n", i}' > "$MOCK/blocklist-fixture"
+  rm -f "$MOCK/blocklist-delay" "$MOCK/blocklist-delayed"
+  cgi bu2 blocklist.update '{}'
+  at_state "manual update success: error cleared, timestamp advanced, entries updated" 30 '.blocklist.busy == false and .blocklist.error == null and .blocklist.updated > 1700000000 and .blocklist.entries == 100000 and .blocklist.source == "live"'
+  ck "successful update replaced the live list" "$(grep -c 'd0.example' "$B/tmp/dnsmasq.d/travelcat-block" 2>/dev/null)" 2
+}
+
+scenario_vpn() {   # WireGuard import + Mullvad account flow + kill switch
+  local key pub cfg body
+  key="$(printf 'A%.0s' {1..43})="
+  pub="$(printf 'B%.0s' {1..43})="
+  boot_engine
+  online
+  ck "vpn idle in state" "$(sval '.vpn | "\(.connected) \(.busy) \(.active) \(.profiles|length)"')" "false false null 0"
+  cgi v1 vpn.import '{"provider":"wireguard","name":"Bad","config":"[Interface]\nPrivateKey = nope\n"}'
+  local rid1 rid2
+  rid1=$(echo "$OUT" | jq -r '.request_id // empty')
+  ck "bad import queued with request id" "$(echo "$OUT" | jq -c '[.ok, .queued, (.request_id | type)]')" '[true,true,"string"]'
+  ck "request id matches the spool ts-pid shape" "$([[ $rid1 =~ ^[0-9]+-[0-9]+$ ]] && echo yes || echo no)" yes
+  at_state "bad import action busy correlates request id" 6 '.vpn.action.status == "busy" and .vpn.action.type == "import" and .vpn.action.id == "'"$rid1"'"'
+  at_state "bad import action error correlates request id with plain reason" 8 '.vpn.action.status == "error" and .vpn.action.id == "'"$rid1"'" and .vpn.action.profile_id == null and (.vpn.action.error | test("private key")) and .vpn.error != null and (.vpn.profiles|length) == 0'
+  has "bad config refused" 8 grep -q 'action refused: vpn.import' "$LOG"
+
+  cfg="[Interface]
+PrivateKey = $key
+Address = 10.8.0.2/32, fd00:8::2/128
+DNS = 10.8.0.1
+MTU = 1380
+
+[Peer]
+PublicKey = $pub
+Endpoint = vpn.example.net:51820
+AllowedIPs = 0.0.0.0/0, ::/0
+PersistentKeepalive = 25
+"
+  body=$(jq -nc --arg c "$cfg" '{provider:"wireguard",name:"Home",config:$c}')
+  cgi i1 vpn.import "$body"
+  rid2=$(echo "$OUT" | jq -r '.request_id // empty')
+  ck "valid import queued with request id" "$(echo "$OUT" | jq -c '[.ok, .queued, (.request_id | type)]')" '[true,true,"string"]'
+  at_state "valid import action busy" 6 '.vpn.action.status == "busy" and .vpn.action.id == "'"$rid2"'"'
+  at_state "imported profile listed inactive + action done with profile id" 10 '(.vpn.profiles|length) == 1 and (.vpn.profiles[0] | .id == "home" and .provider == "wireguard" and .name == "Home" and (.active == false) and (.connected == false) and .endpoint == "vpn.example.net:51820") and .vpn.error == null and .vpn.action.status == "done" and .vpn.action.id == "'"$rid2"'" and .vpn.action.profile_id == "home" and .vpn.action.error == null'
+  console n1 'echo "$(uci -q get network.wg_home.proto)|$(uci -q get network.wg_home.auto)|$(uci -q get network.wg_home.metric)|$(uci -q get network.wg_home.addresses)|$(uci -q get network.wg_home_peer.endpoint_host)|$(uci -q get network.wg_home_peer.endpoint_port)|$(uci -q get network.wg_home_peer.route_allowed_ips)|$(ls -l /etc/config/network | awk "{print \$1}")|$(uci -q get firewall.zone_vpn.network)"'
+  ck "wireguard uci shape (netifd proto, auto=0, metric 10, addresses, endpoint, 0600)" "$OUT" "wireguard|0|10|10.8.0.2/32 fd00:8::2/128|vpn.example.net|51820|1|-rw-------|wg_home"
+  ck "private key never in the log" "$(grep -c "$key" "$LOG" || true)" 0
+
+  vpn_up up
+  cgi c1 vpn.connect '{"id":"home"}'
+  at_state "connected: active + connected" 8 '.vpn.state == "connected" and .vpn.connected == true and .vpn.active == "home" and (.vpn.profiles[0] | (.active == true) and (.connected == true))'
+  has "kill switch logged" 6 grep -q 'VPN kill switch on' "$LOG"
+  has "interface brought up" 6 grep -q '^ifup wg_home$' "$LOG"
+  console k1 'echo "$(uci -q get firewall.lan_wan.enabled)/$(uci -q get firewall.lan_vpn.enabled)"'
+  ck "kill switch: lan_wan off, lan_vpn on" "$OUT" "0/1"
+
+  cgi c2 vpn.disconnect '{}'
+  at_state "disconnected, no active profile" 8 '.vpn.state == "off" and .vpn.connected == false and .vpn.active == null and .vpn.error == null and .vpn.failed_id == null and (.vpn.profiles[0].active == false)'
+  has "interface brought down" 6 grep -q '^ifdown wg_home$' "$LOG"
+  console k2 'echo "$(uci -q get firewall.lan_wan.enabled)/$(uci -q get firewall.lan_vpn.enabled)"'
+  ck "firewall normal again" "$OUT" "1/0"
+
+  mullvad_fixture
+  cgi m1 vpn.mullvad.setup '{"account":"1234567890123456","country":"us"}'
+  ck "mullvad setup queued" "$OUT" '{"ok":true,"queued":true}'
+  at_state "mullvad profile created from account number" 20 '(.vpn.profiles|length) == 2 and (.vpn.profiles[] | select(.id == "mullvad") | .provider == "mullvad" and .name == "Mullvad VPN" and .endpoint == "185.65.134.2:51820" and .country == "us")'
+  console m2 'echo "$(uci -q get network.wg_mullvad.proto)|$(uci -q get network.wg_mullvad.private_key)|$(uci -q get network.wg_mullvad.addresses)|$(uci -q get network.wg_mullvad_peer.endpoint_host)|$(uci -q get network.wg_mullvad_peer.public_key)"'
+  ck "mullvad profile stored as netifd wireguard" "$OUT" "wireguard|$key|10.67.0.2/32 fc00:bbbb::2/128|185.65.134.2|$(printf 'B%.0s' {1..43})="
+  ck "mullvad account number never logged" "$(grep -c '1234567890123456' "$LOG" || true)" 0
+  ck "mullvad POST body sends account + pubkey form fields (not literal @path)" "$(cat "$MOCK/mullvad-body" 2>/dev/null)" "account=1234567890123456&pubkey=$(printf 'A%.0s' {1..43})%3D"
+  rm -f "$MOCK/mullvad-wg"
+  cgi m2b vpn.mullvad.setup '{"account":"1234567890123456"}'
+  at_state "non-200 API response → account not accepted" 20 '.vpn.error | test("not accepted")'
+  mullvad_fixture
+  cgi m3 vpn.mullvad.setup '{"account":"123"}'
+  at_state "short account number → error" 6 '.vpn.error | test("16-digit")'
+  cgi m4 vpn.mullvad.setup '{"account":"1234567890123456"}'
+  at_state "good setup clears the error (default country)" 20 '.vpn.error == null and (.vpn.profiles[] | select(.id == "mullvad") | .country == "us")'
+
+  cgi c3 vpn.connect '{"id":"mullvad"}'
+  at_state "mullvad connected" 8 '.vpn.state == "connected" and .vpn.connected == true and .vpn.active == "mullvad" and (.vpn.profiles[] | select(.id == "mullvad") | .connected == true)'
+  captive portal
+  at_state "captive portal suspends the kill switch for sign-in" 8 '.state == "PORTAL"'
+  console k3 'echo "$(uci -q get firewall.lan_wan.enabled)/$(uci -q get firewall.lan_vpn.enabled)"'
+  ck "PORTAL: LAN -> WAN open so the portal page loads" "$OUT" "1/0"
+  captive ok
+  at_state "back ONLINE → VPN kill switch re-armed" 8 '.state == "ONLINE"'
+  console k4 'echo "$(uci -q get firewall.lan_wan.enabled)/$(uci -q get firewall.lan_vpn.enabled)"'
+  ck "ONLINE again: LAN -> VPN only" "$OUT" "0/1"
+  cgi f1 vpn.forget '{"id":"home"}'
+  at_state "home profile forgotten" 8 '(.vpn.profiles|map(.id)) == ["mullvad"]'
+  console f2 'echo "$(uci -q get network.wg_home || echo gone)|$(uci -q get network.wg_home_peer || echo gone)|$(uci -q show firewall.zone_vpn.network | grep -c wg_home || true)|$(uci -q show firewall.zone_vpn.network | grep -c wg_mullvad || true)"'
+  ck "forgotten profile's network + zone membership removed" "$OUT" "gone|gone|0|1"
+  cgi f3 vpn.forget '{"id":"mullvad"}'
+  at_state "forgetting the active profile disconnects it" 8 '(.vpn.profiles|length) == 0 and .vpn.connected == false and .vpn.active == null and .vpn.state == "off" and .vpn.error == null and .vpn.failed_id == null'
+  console f4 'echo "$(uci -q get firewall.lan_wan.enabled)/$(uci -q get firewall.lan_vpn.enabled)"'
+  ck "firewall restored after forgetting active VPN" "$OUT" "1/0"
+}
+
+scenario_vpn_timeout() {   # terminal connect failure, retry, disconnect reset (DESIGN §4)
+  local key pub cfg body
+  key="$(printf 'A%.0s' {1..43})="
+  pub="$(printf 'B%.0s' {1..43})="
+  boot_engine; online
+  cfg="[Interface]
+PrivateKey = $key
+Address = 10.8.0.2/32
+[Peer]
+PublicKey = $pub
+Endpoint = vpn.example.net:51820
+AllowedIPs = 0.0.0.0/0
+"
+  body=$(jq -nc --arg c "$cfg" '{provider:"wireguard",name:"Home",config:$c}')
+  cgi i1 vpn.import "$body"
+  at_state "profile ready for timeout test" 8 '.vpn.action.status == "done" and .vpn.action.profile_id == "home"'
+  vpn_up down
+  cgi c1 vpn.connect '{"id":"home"}'
+  at_state "connect waits while the tunnel never handshakes" 6 '.vpn.state == "connecting" and .vpn.active == "home" and .vpn.connected == false and (.vpn.profiles[0] | .active == true and .connected == false)'
+  console k1 'echo "$(uci -q get firewall.lan_wan.enabled)/$(uci -q get firewall.lan_vpn.enabled)"'
+  ck "kill switch armed while connecting" "$OUT" "0/1"
+  at_state "terminal failure after timeout: error state, plain reason, active cleared" 12 '.vpn.state == "error" and .vpn.connected == false and .vpn.active == null and .vpn.failed_id == "home" and (.vpn.error | test("did not connect in time")) and (.vpn.profiles[0] | .active == false and .connected == false)'
+  has "timeout logged" 4 grep -q 'vpn connect timed out: home' "$LOG"
+  has "interface torn down on failure" 4 grep -q '^ifdown wg_home$' "$LOG"
+  console k2 'echo "$(uci -q get firewall.lan_wan.enabled)/$(uci -q get firewall.lan_vpn.enabled)"'
+  ck "kill switch released after failure (internet keeps working)" "$OUT" "1/0"
+  vpn_up up
+  cgi c2 vpn.connect '{"id":"home"}'
+  at_state "retry succeeds: connected, error and failed cleared" 8 '.vpn.state == "connected" and .vpn.connected == true and .vpn.active == "home" and .vpn.error == null and .vpn.failed_id == null and (.vpn.profiles[0] | .active == true and .connected == true)'
+  console k3 'echo "$(uci -q get firewall.lan_wan.enabled)/$(uci -q get firewall.lan_vpn.enabled)"'
+  ck "kill switch re-armed on retry" "$OUT" "0/1"
+  cgi c3 vpn.disconnect '{}'
+  at_state "disconnect clears state/error/failed" 8 '.vpn.state == "off" and .vpn.connected == false and .vpn.active == null and .vpn.error == null and .vpn.failed_id == null'
+  vpn_up down
+  cgi c4 vpn.connect '{"id":"home"}'
+  at_state "second attempt waits again" 6 '.vpn.state == "connecting" and .vpn.active == "home"'
+  cgi c5 vpn.disconnect '{}'
+  at_state "disconnect while connecting cancels the countdown" 6 '.vpn.state == "off" and .vpn.connected == false and .vpn.error == null and .vpn.failed_id == null'
+  sleep 5
+  ck "no late timeout error after manual disconnect" "$(sval '"\(.vpn.state) \(.vpn.error) \(.vpn.failed_id)"')" "off null null"
+}
+
+scenario_wifi_password() {   # owner sets/changes/clears the AP passphrase; WPA2-PSK on both radios (DESIGN §1/§5)
+  local pass=UnitA-Wifi-2026 rev
+  boot_engine
+  at_state "fresh AP is open and unversioned" 10 '.wifi_password_set == false and .wifi_password_rev == 0'
+  cgi w1 wifi.password.set '{"password":"short"}'
+  ck "tc-api rejects a short Wi-Fi password without queuing" "$(echo "$OUT" | jq -r '.error + " " + .hint') $(spool_count)" "password Wi-Fi passwords must be 8–63 printable characters. 0"
+  cgi w2 wifi.password.set "{\"password\":\"$(printf 'x%.0s' {1..64})\"}"
+  ck "tc-api rejects a 64-character Wi-Fi password" "$(echo "$OUT" | jq -r '.error + " " + .hint') $(spool_count)" "password Wi-Fi passwords must be 8–63 printable characters. 0"
+  cgi w3 wifi.password.set '{"password":"has\tcontrol"}'
+  ck "tc-api rejects control characters in a Wi-Fi password" "$(echo "$OUT" | jq -r '.error + " " + .hint') $(spool_count)" "password Wi-Fi passwords must be 8–63 printable characters. 0"
+  cgi w4 wifi.password.set "{\"password\":\"$pass\"}"
+  ck "valid Wi-Fi password is queued" "$OUT" '{"ok":true,"queued":true}'
+  at_state "both AP radios become WPA2-PSK and state bumps the revision" 8 '.wifi_password_set == true and .wifi_password_rev == 1'
+  console u1 'for s in $(uci show wireless | sed -n "s/^wireless\.\([^.]*\)=wifi-iface$/\1/p"); do [ "$(uci -q get wireless.$s.mode)" = ap ] && echo "$s $(uci -q get wireless.$s.encryption) match=$([ "$(uci -q get wireless.$s.key)" = "'"$pass"'" ] && echo yes || echo no) pmf=$(uci -q get wireless.$s.ieee80211w)"; done'
+  ck "both radios are psk2 with the chosen key and PMF off" "$(echo "$OUT" | sort)" "$(printf 'default_radio0 psk2 match=yes pmf=0\ndefault_radio1 psk2 match=yes pmf=0')"
+  ck "the Wi-Fi password never reaches the log" "$(grep -c "$pass" "$LOG" || true)" 0
+  has "engine reloads wifi after setting the password" 4 grep -q '^wifi reload$' "$LOG"
+  console h1 'ACTION=add DEVPATH=/devices/virtual/ieee80211/phy0 HOTPLUG_TYPE=ieee80211 /sbin/hotplug-call ieee80211 2>/dev/null; for s in default_radio0 default_radio1; do echo "$s $(uci -q get wireless.$s.encryption) match=$([ "$(uci -q get wireless.$s.key)" = "'"$pass"'" ] && echo yes || echo no)"; done'
+  ck "a user-set WPA2 password survives ieee80211 add (reboot/OTA identity)" "$(echo "$OUT" | sort)" "$(printf 'default_radio0 psk2 match=yes\ndefault_radio1 psk2 match=yes')"
+  rev=$(sval .wifi_password_rev)
+  drop_action wifi.password.set '{"password":"bad"}'
+  has "engine refuses an invalid direct password" 4 grep -q 'action refused: wifi.password.set needs 8..63 printable characters' "$LOG"
+  ck "refused password leaves uci and revision unchanged" "$(sval .wifi_password_set) $(sval .wifi_password_rev)" "true $rev"
+  cgi w5 wifi.password.clear '{}'
+  ck "revert-to-open is queued" "$OUT" '{"ok":true,"queued":true}'
+  at_state "engine clears the password on both radios and bumps revision" 8 '.wifi_password_set == false and .wifi_password_rev == 2'
+  console u2 'for s in $(uci show wireless | sed -n "s/^wireless\.\([^.]*\)=wifi-iface$/\1/p"); do [ "$(uci -q get wireless.$s.mode)" = ap ] && echo "$s $(uci -q get wireless.$s.encryption) key=$(uci -q show wireless.$s | grep -c "\.key=") pmf=$(uci -q get wireless.$s.ieee80211w)"; done'
+  ck "both radios are open again with no key option" "$(echo "$OUT" | sort)" "$(printf 'default_radio0 none key=0 pmf=0\ndefault_radio1 none key=0 pmf=0')"
+  has "engine reloads wifi after clearing the password" 4 bash -c "test \$(grep -c '^wifi reload$' '$LOG') -ge 2"
+}
+
+scenario_admin() {   # physical side slider -> 60 s admin.token -> state.admin + gated ops (DESIGN §4)
+  reset_world; boot_bench
+  cgi a1 admin.request '{}'
+  ck "admin.request is false without a slider grant" "$OUT" '{"granted":false,"hint":"flip the side switch (60s)"}'
+  cgi a3 ota.install '{}'
+  ck "ota.install is queued by tc-api without a grant" "$OUT" '{"ok":true,"queued":true}'
+  cgi a4 tier.set '{"tier":"advanced"}'
+  ck "Advanced is refused by tc-api without a grant" "$OUT" '{"error":"admin","hint":"flip the side switch (60s)"}'
+  cgi a5 tier.set '{"tier":"basic"}'
+  ck "non-admin tier changes keep working without the slider" "$OUT" '{"ok":true,"queued":true}'
+  # the binding, out of the image's own kernel module, device tree and procd rule. The kernel names a
+  # button by its code's entry in the module's table, never by the DT label: a handler filed as "mode"
+  # is never exec'd, which is how the slider shipped answering nothing.
+  ck "the shipped kernel reports the slider as BTN_0, and the handler procd's rule names is in the image" \
+    "$(jq -c '.buttons[] | select(.type == "EV_SW") | {label, BUTTON, TYPE, handler, shipped}' "$SLIDER_JSON")" \
+    '{"label":"mode","BUTTON":"BTN_0","TYPE":"switch","handler":"/etc/rc.button/BTN_0","shipped":true}'
+  console b0 "$(slider released); [ -f /var/run/travelcat/admin.token ] && echo token=yes || echo token=no; grep -c travelcat-admin /tc-sim/mock/log"
+  ck "a release with no grant to cancel is silent — no token, no log line about a grant that never existed" "$OUT" $'token=no\n0'
+  console b1 "$(slider pressed); [ -f /var/run/travelcat/admin.token ] && echo token=yes || echo token=no"
+  ck "slider pressed creates admin.token" "$OUT" token=yes
+  cgi a6 admin.request '{}'
+  ck "admin.request grants while the slider token is fresh" "$OUT" '{"granted":true}'
+  cgi a8 tier.set '{"tier":"advanced"}'
+  ck "Advanced is queued with a fresh grant" "$OUT" '{"ok":true,"queued":true}'
+  ck "…all three in the spool: the install asked for no grant, the tiers are one each way" "$(spool_count)" 3
+  console b2 "$(slider pressed 1); echo ok"
+  touch -d '5 seconds ago' "$B/tmp/run/travelcat/admin.token"   # from the host: the slider was held for five seconds
+  console b2b "$(slider released 1); [ -f /var/run/travelcat/admin.token ] && echo token=yes || echo token=no"
+  ck "a slider held, then slid back, cancels the grant early" "$OUT" token=no
+  ck "…and each of the three is a line in logread, where a bench probe looks for them" \
+    "$(grep -o 'side switch [a-z :0-9]*' "$LOG" | tr '\n' '|')" \
+    'side switch on: admin grant for 60 s|side switch on: admin grant for 60 s|side switch off: admin grant cancelled|'
+  cgi a9 admin.request '{}'
+  ck "admin.request is false again after that release" "$OUT" '{"granted":false,"hint":"flip the side switch (60s)"}'
+  # the flick: the slider pressed and released at once is a tap, and grants the whole 60 s. Cancelled
+  # at once it granted only the instant the slider was over — missed by a page polling for it, or
+  # caught and then refused by an engine that looked a second later (the owner's "wouldn't work").
+  console b3 "$(slider pressed 2); $(slider released 2); [ -f /var/run/travelcat/admin.token ] && echo token=yes || echo token=no"
+  ck "a flip — pressed and released at once — keeps its token" "$OUT" token=yes
+  cgi a10 admin.request '{}'
+  ck "…so a flip unlocks for the full 60 s, not for the instant the slider was over" "$OUT" '{"granted":true}'
+  ck "…and logread tells a flip from a slide back" "$(grep -c 'side switch off after a flip: the grant runs its 60 s' "$LOG")" 1
+  touch -d '61 seconds ago' "$B/tmp/run/travelcat/admin.token"
+  console b4 "$(slider released 3); [ -f /var/run/travelcat/admin.token ] && echo token=yes || echo token=no"
+  ck "…and once that grant has run out, a release clears it like any other" "$OUT" token=no
+  stop_engine
+
+  reset_world; boot_engine
+  at_state "engine publishes the locked admin shape" 10 '.admin.unlocked == false and .admin.seconds_left == 0'
+  drop_action tier.set '{"tier":"advanced"}'
+  has "engine refuses Advanced without a grant" 5 grep -q 'action refused: tier.set advanced without an admin grant' "$LOG"
+  drop_action ota.install '{}'
+  has "…but hands ota.install to the updater without one: the updater's own gates decide" 6 grep -q 'ota install requested' "$LOG"
+  ck "the refused admin action leaves tier at simple" "$(sed -n "s/^	option tier '\(.*\)'$/\1/p" "$B/root/etc/config/travelcat")" simple
+  console p1 "$(slider pressed); echo ok"
+  at_state "slider pressed publishes state.admin.unlocked with a countdown" 6 '.admin.unlocked == true and .admin.seconds_left > 0 and .admin.seconds_left <= 60'
+  cgi s1 state '{}' GET
+  ck "GET state carries admin.unlocked for the PWA" "$(echo "$OUT" | jq -c '.admin | {unlocked: .unlocked, positive: (.seconds_left > 0)}')" '{"unlocked":true,"positive":true}'
+  drop_action tier.set '{"tier":"advanced"}'
+  at_state "engine accepts Advanced while the slider grant is live" 6 '.tier == "advanced" and .admin.unlocked == true'
+  console r1 "$(slider released 1); echo ok"
+  at_state "slider released clears admin.unlocked and seconds_left" 6 '.admin.unlocked == false and .admin.seconds_left == 0'
+  cgi s2 admin.request '{}'
+  ck "admin.request is false after release in the running engine" "$OUT" '{"granted":false,"hint":"flip the side switch (60s)"}'
+  console p2 "$(slider pressed); echo ok"
+  touch -d '2 minutes ago' "$B/tmp/run/travelcat/admin.token"
+  at_state "an expired token (older than 60 s) relocks state" 6 '.admin.unlocked == false and .admin.seconds_left == 0'
+  cgi s3 admin.request '{}'
+  ck "admin.request refuses an expired token" "$OUT" '{"granted":false,"hint":"flip the side switch (60s)"}'
+  cgi s4 ota.install '{}'
+  ck "ota.install is queued after expiry too — it never asked for the grant" "$OUT" '{"ok":true,"queued":true}'
+}
+
+scenario_storage() {   # USB extroot detection, safety gates, format worker, state transitions
+  boot_engine
+  at_state "no stick → storage none" 10 '.storage.present == false and .storage.device == null and .storage.size == 0 and .storage.extroot.configured == false and .storage.extroot.active == false and .storage.extroot.state == "none" and .storage.extroot.busy == null'
+  cgi s0 state '{}' GET
+  ck "GET state carries the storage defaults shape" "$(echo "$OUT" | jq -c '[.storage.present, .storage.extroot.state, .storage.extroot.label, .storage.extras.tailscale.installed, .storage.extras.tailscale.state, .storage.extras.adguardhome.running]')" '[false,"none","travelcat-extroot",false,"not_installed",false]'
+  ck "probe on no stick ran no destructive command" "$(grep -cE '^(sfdisk|mke2fs|mount|umount) ' "$LOG" || true)" 0
+
+  stick_on 'SATA disk' 125000000 1 0
+  at_state "a non-USB removable disk is ignored" 4 '.storage.present == false and .storage.extroot.state == "none"'
+  stick_on 'Fixed USB' 125000000 0 1
+  at_state "a non-removable USB disk is ignored" 4 '.storage.present == false and .storage.extroot.state == "none"'
+  stick_off
+  stick_on
+  at_state "removable USB stick → offer with model/size" 6 '.storage.present == true and .storage.device == "sda" and .storage.model == "PNY USB 3.0 FD" and .storage.size == 64000000000 and .storage.extroot.state == "offer" and .storage.extroot.configured == false'
+  sleep 2
+  ck "hotplug never auto-formats/auto-mounts" "$(grep -cE '^(sfdisk|mke2fs|mount|umount) ' "$LOG" || true)" 0
+  ck "stick insert did not silently mark storage configured" "$(sed -n "s/^	option storage_enabled '\(.*\)'$/\1/p" "$B/root/etc/config/travelcat" | wc -l | tr -d ' ')" 0
+
+  cgi a1 storage.enable '{"device":"sda","confirm":"erase"}'
+  ck "storage.enable refused by tc-api without an admin grant" "$OUT" '{"error":"admin","hint":"flip the side switch (60s)"}'
+  touch "$B/tmp/run/travelcat/admin.token"
+  cgi a2 storage.enable '{"device":"sdaa","confirm":"erase","size":64000000000}'
+  ck "tc-api refuses a device that is not sd[a-z]" "$(echo "$OUT" | jq -r .error)" storage
+  cgi a3 storage.enable '{"device":"sda","confirm":"yes","size":64000000000}'
+  ck "tc-api refuses a missing confirm=erase" "$(echo "$OUT" | jq -r .error)" storage
+  cgi a4 storage.enable '{"device":"sda","confirm":"erase","size":64000000000,"extras":["adguardhome"]}'
+  ck "tc-api refuses extras outside the whitelist" "$(echo "$OUT" | jq -r .error)" storage
+  cgi a5 storage.enable '{"device":"sda","confirm":"erase","size":"big"}'
+  ck "tc-api refuses a non-numeric size" "$(echo "$OUT" | jq -r .error)" storage
+  cgi a5b storage.enable '{"device":"sda","confirm":"erase"}'
+  ck "tc-api refuses a request with no size" "$(echo "$OUT" | jq -r .error)" storage
+
+  rm -f "$B/tmp/run/travelcat/admin.token"
+  drop_action storage.enable '{"device":"sda","confirm":"erase","size":64000000000}'
+  has "engine refuses storage.enable without a grant (defence in depth)" 5 grep -q 'action refused: storage.enable without an admin grant' "$LOG"
+  touch "$B/tmp/run/travelcat/admin.token"
+  drop_action storage.enable '{"device":"sda","confirm":"no","size":64000000000}'
+  has "engine refuses a bad confirm" 5 grep -q 'action refused: storage.enable without confirm=erase' "$LOG"
+  drop_action storage.enable '{"device":"sdaa","confirm":"erase","size":64000000000}'
+  has "engine refuses a device name outside sd[a-z]" 5 grep -q 'action refused: storage.enable bad device' "$LOG"
+  drop_action storage.enable '{"device":"sda","confirm":"erase","size":64000000000,"extras":["adguardhome"]}'
+  has "engine refuses non-whitelisted extras" 5 grep -q 'action refused: storage.enable unknown extra' "$LOG"
+  drop_action storage.enable '{"device":"sda","confirm":"erase","size":12345}'
+  has "engine refuses a size that does not match the stick" 5 grep -q 'action refused: storage.enable size does not match the detected stick' "$LOG"
+  ck "no format command from any rejected request" "$(grep -cE '^(sfdisk|mke2fs|mount|umount) ' "$LOG" || true)" 0
+
+  echo 3 > "$MOCK/slow-format"
+  cgi a6 storage.enable '{"device":"sda","confirm":"erase","size":64000000000}'
+  ck "valid storage.enable (grant+confirm+size) is queued" "$OUT" '{"ok":true,"queued":true}'
+  at_state "worker enters formatting/busy=format" 8 '.storage.extroot.state == "formatting" and .storage.extroot.busy == "format" and .storage.present == true'
+  has "sfdisk ran on the whole disk" 8 grep -q '^sfdisk .*/dev/sda' "$LOG"
+  ck "GPT script: one partition at 2048s with 1 MiB tail reservation" "$(tr '\n' '|' < "$MOCK/sfdisk.stdin")" "label: gpt|start=2048, size=$((125000000-4096)), type=linux|"
+  has "mke2fs formatted ext4 with label travelcat-extroot, -m 1" 12 grep -q '^mke2fs .*-t ext4 -L travelcat-extroot -m 1 -F /dev/sda1' "$LOG"
+  at_state "after format: configured, reboot_required, uuid published" 15 '.storage.extroot.configured == true and .storage.extroot.active == false and .storage.extroot.state == "reboot_required" and .storage.extroot.uuid == "11111111-2222-3333-4444-555555555555" and .storage.extroot.busy == null'
+  console f1 'uci -q get fstab.extroot.uuid; uci -q get fstab.extroot.label; uci -q get fstab.extroot.target; uci -q get fstab.extroot.options; uci -q get fstab.extroot.enabled; uci -q get fstab.global.anon_mount; uci -q get travelcat.config.storage_enabled'
+  ck "image uci wrote fstab extroot uuid+label /overlay noatime enabled + anon_mount 0 + storage_enabled" "$(echo "$OUT" | head -n 7 | tr '\n' ' ')" "11111111-2222-3333-4444-555555555555 travelcat-extroot /overlay noatime 1 0 1 "
+  ck "overlay upper was copied and work/ created before unmount" "$([ "$(cat "$B/root/mnt/usb-setup/upper/etc/travelcat/overlay-marker" 2>/dev/null)" = overlay-marker ] && echo yes || echo no) $([ -d "$B/root/mnt/usb-setup/work" ] && echo work || echo nowork)" "yes work"
+  has "fstab mounted under /overlay then unmounted (mount log order)" 4 bash -c "grep -q '^mount -t ext4 /dev/sda1 /mnt/usb-setup' '$LOG' && grep -q '^umount /mnt/usb-setup' '$LOG'"
+  ck "worker did not reboot on its own" "$(grep -c '^reboot$' "$LOG" || true)" 0
+  ck "format lock released" "$([ -d "$B/tmp/run/travelcat/storage.lock" ] && echo yes || echo no)" no
+
+  stick_off
+  at_state "configured stick unplugged → missing" 6 '.storage.present == false and .storage.extroot.configured == true and .storage.extroot.state == "missing"'
+  stick_on
+  at_state "stick back after boot but not mounted → reboot_required" 6 '.storage.extroot.state == "reboot_required" and .storage.extroot.configured == true'
+  printf '99999999-8888-7777-6666-555555555555\n' > "$MOCK/block-uuid-sda1"
+  printf 'other-stick\n' > "$MOCK/block-label-sda1"
+  at_state "a different stick (uuid/label mismatch) → missing" 6 '.storage.extroot.state == "missing"'
+  printf '11111111-2222-3333-4444-555555555555\n' > "$MOCK/block-uuid-sda1"
+  printf 'travelcat-extroot\n' > "$MOCK/block-label-sda1"
+  at_state "the configured stick returns → reboot_required" 6 '.storage.extroot.state == "reboot_required"'
+
+  console lab '/usr/bin/tc-storage detect >/tmp/detect.out 2>&1; echo "rc=$? label=$(sed -n "s/^label=//p" /tmp/detect.out) uuid=$(sed -n "s/^uuid=//p" /tmp/detect.out) unbound=$(grep -c "parameter not set" /tmp/detect.out)"'
+  ck "tc-storage detect exits 0 with label/uuid (no unbound st_label)" "$OUT" "rc=0 label=travelcat-extroot uuid=11111111-2222-3333-4444-555555555555 unbound=0"
+
+  free_kb 60000000
+  overlay_extroot
+  at_state "active extroot reports state active + free bytes" 6 '.storage.extroot.active == true and .storage.extroot.configured == true and .storage.extroot.state == "active" and .storage.extroot.free == 61440000000'
+  # the internal flash the next boot reads: 25.12 rootfs_data = upper/ + work/, still carrying the extroot
+  rm -rf "$MOCK/internal-upper" "$MOCK/internal-after"
+  mkdir -p "$MOCK/internal-upper/upper/etc/config" "$MOCK/internal-upper/work"
+  printf "config mount 'extroot'\n\toption target '/overlay'\n\toption enabled '1'\n\nconfig mount 'media'\n\toption target '/srv/media'\n\toption label 'travelcat-media'\n" > "$MOCK/internal-upper/upper/etc/config/fstab"
+  printf "config travelcat 'config'\n\toption storage_enabled '1'\n" > "$MOCK/internal-upper/upper/etc/config/travelcat"
+  ck "internal-flash fixture carries the extroot entry + storage_enabled" "$(grep -c "config mount 'extroot'" "$MOCK/internal-upper/upper/etc/config/fstab")/$(grep -c "storage_enabled '1'" "$MOCK/internal-upper/upper/etc/config/travelcat")" "1/1"
+
+  rm -f "$B/tmp/run/travelcat/admin.token"
+  cgi d1 storage.disable '{}'
+  ck "storage.disable is queued without an admin grant" "$OUT" '{"ok":true,"queued":true}'
+  at_state "disable on active stick → reboot_required pending restart" 10 '.storage.extroot.active == true and .storage.extroot.configured == false and .storage.extroot.state == "reboot_required"'
+  console f2 'echo "mounts=$(uci -q show fstab | grep -c "=mount$") extroot=$(uci -q show fstab | grep -c "^fstab.extroot=mount$") media=$(uci -q get fstab.media.target) flag=$(uci -q get travelcat.config.storage_enabled)"'
+  ck "disable removed the extroot mount entry and storage_enabled; baked media mount stays" "$OUT" "mounts=1 extroot=0 media=/srv/media flag="
+  ck "disable reached the internal flash too (upper/etc/config): extroot + storage_enabled gone, media mount kept, storage-state.json written" "$(grep -c "config mount" "$MOCK/internal-after/upper/etc/config/fstab" 2>/dev/null)/$(grep -c "travelcat-media" "$MOCK/internal-after/upper/etc/config/fstab" 2>/dev/null)/$(grep -c 'storage_enabled' "$MOCK/internal-after/upper/etc/config/travelcat" 2>/dev/null)/$(jq -c . "$MOCK/internal-after/upper/etc/travelcat/storage-state.json" 2>/dev/null)" "1/1/0/{\"schema\":1,\"storage_enabled\":false,\"library_enabled\":false}"
+  ck "the internal copy was unmounted afterwards" "$([ -d "$B/root/mnt/tc-internal" ] && echo left || echo gone)" gone
+  # the older layout (etc/ at the rootfs_data mount root) is synced the same way
+  rm -rf "$MOCK/internal-upper" "$MOCK/internal-after"; mkdir -p "$MOCK/internal-upper/etc/config"
+  printf "config mount 'extroot'\n\toption target '/overlay'\n\toption enabled '1'\n\nconfig mount 'media'\n\toption target '/srv/media'\n\toption label 'travelcat-media'\n" > "$MOCK/internal-upper/etc/config/fstab"
+  printf "config travelcat 'config'\n\toption storage_enabled '1'\n" > "$MOCK/internal-upper/etc/config/travelcat"
+  console isync '. /usr/lib/travelcat/storage.sh; storage_sync_internal_disable; c=/tc-sim/mock/internal-after/etc; echo "rc=$? mounts=$(grep -c "config mount" $c/config/fstab) extroot=$(grep -c extroot $c/config/fstab) flag=$(grep -c storage_enabled $c/config/travelcat) state=$([ -s $c/travelcat/storage-state.json ] && echo 1 || echo 0)"'
+  ck "legacy rootfs_data (no upper/): extroot + storage_enabled dropped there too, media mount + state file kept" "$OUT" "rc=0 mounts=1 extroot=0 flag=0 state=1"
+  rm -rf "$MOCK/internal-upper" "$MOCK/internal-after"
+  overlay_internal; rm -f "$B/tmp/run/travelcat/storage.pending_disable"
+  at_state "after restart to internal overlay the stick is an offer again" 6 '.storage.extroot.active == false and .storage.extroot.configured == false and .storage.extroot.state == "offer"'
+}
+
+scenario_storage_resume() {   # enable → pivot → reboot: storage_enabled/library_enabled re-asserted from storage-state.json
+  boot_engine
+  stick_on
+  touch "$B/tmp/run/travelcat/admin.token"
+  cgi e1 storage.enable '{"device":"sda","confirm":"erase","size":64000000000}'
+  ck "storage.enable queued" "$OUT" '{"ok":true,"queued":true}'
+  at_state "format finishes → reboot_required" 15 '.storage.extroot.state == "reboot_required" and .storage.extroot.configured == true'
+  ck "stick upper carries storage-state.json with storage_enabled=true" "$(jq -c . "$B/root/mnt/usb-setup/upper/etc/travelcat/storage-state.json" 2>/dev/null)" '{"schema":1,"storage_enabled":true,"library_enabled":false}'
+  ck "running overlay carries the same storage-state.json" "$(jq -c . "$B/root/etc/travelcat/storage-state.json" 2>/dev/null)" '{"schema":1,"storage_enabled":true,"library_enabled":false}'
+  stop_engine
+  overlay_extroot
+  # the pivot boot comes from the stick upper: state file present, post-copy uci flag absent
+  boot_bench
+  console pivot 'cp /mnt/usb-setup/upper/etc/travelcat/storage-state.json /etc/travelcat/storage-state.json; uci -q delete travelcat.config.storage_enabled; uci commit travelcat; chmod 644 /etc/config/travelcat; echo "flag=$(uci -q get travelcat.config.storage_enabled)"'
+  ck "before the post-pivot boot the uci storage_enabled flag is gone" "$OUT" "flag="
+  stop_engine
+  boot_engine
+  at_state "post-pivot first boot re-asserts storage_enabled=1 (active/configured)" 10 '.storage.extroot.active == true and .storage.extroot.configured == true and .storage.extroot.state == "active"'
+  console r1 'echo "flag=$(uci -q get travelcat.config.storage_enabled)"'
+  ck "uci storage_enabled restored to 1" "$OUT" "flag=1"
+  has "resume logged the re-assert" 5 grep -q 're-asserted uci flags from storage-state.json' "$LOG"
+
+  # library_enabled uses the same flash state through the same resume path
+  stop_engine; reset_world; boot_engine; stick_on
+  console lf '/usr/bin/tc-media format sda --confirm erase --size 64000000000 >/dev/null 2>&1; echo rc=$?'
+  ck "library format succeeded" "$OUT" "rc=0"
+  ck "storage-state.json records library_enabled=true" "$(jq -c . "$B/root/etc/travelcat/storage-state.json" 2>/dev/null)" '{"schema":1,"storage_enabled":false,"library_enabled":true}'
+  stop_engine
+  boot_bench
+  console los 'uci -q delete travelcat.config.library_enabled; uci commit travelcat; chmod 644 /etc/config/travelcat; echo "flag=$(uci -q get travelcat.config.library_enabled)"'
+  ck "before the reboot the uci library_enabled flag is gone" "$OUT" "flag="
+  stop_engine
+  boot_engine
+  at_state "post-pivot/reboot first boot re-asserts library_enabled=1 (library active)" 10 '.storage.library.mode == "active" and .storage.library.configured == true'
+  console r2 'echo "flag=$(uci -q get travelcat.config.library_enabled)"'
+  ck "uci library_enabled restored to 1" "$OUT" "flag=1"
+}
+
+scenario_storage_safety() {   # mounted/system/small disks and formatter failure errors
+  boot_engine
+  stick_on
+  printf '/dev/sda1 /mnt/storage vfat rw 0 0\n' >> "$B/root/tc-sim/mounts"
+  at_state "a mounted stick is reported in use (error, not offer)" 6 '.storage.extroot.state == "error" and (.storage.extroot.error | test("in use"))'
+  touch "$B/tmp/run/travelcat/admin.token"
+  drop_action storage.enable '{"device":"sda","confirm":"erase","size":64000000000}'
+  has "engine refuses enable while the stick is mounted" 5 grep -q 'action refused: storage.enable device is mounted' "$LOG"
+  console w1 '/usr/bin/tc-storage format sda --confirm erase; echo rc=$?'
+  ck "worker itself revalidates mounted disks" "$(echo "$OUT" | tail -n 1)" "rc=1"
+  ck "mounted disk was never partitioned" "$(grep -cE '^(sfdisk|mke2fs) ' "$LOG" || true)" 0
+  overlay_internal
+  at_state "unmounted stick is offer again" 6 '.storage.extroot.state == "offer"'
+
+  stick_on 'Tiny stick' 1000000 1 1
+  at_state "a sub-1 GiB stick is refused (too small)" 6 '.storage.extroot.state == "error" and (.storage.extroot.error | test("too small"))'
+  drop_action storage.enable '{"device":"sda","confirm":"erase","size":64000000000}'
+  has "engine refuses enable for the too-small stick" 5 grep -q 'action refused: storage.enable stick is too small' "$LOG"
+  ck "too-small stick was never partitioned" "$(grep -cE '^(sfdisk|mke2fs) ' "$LOG" || true)" 0
+
+  stick_on
+  echo fail > "$MOCK/mke2fs-fail"
+  cgi f1 storage.enable '{"device":"sda","confirm":"erase","size":64000000000}'
+  ck "enable queued for failure-path test" "$OUT" '{"ok":true,"queued":true}'
+  at_state "format failure → error state with plain sentence" 15 '.storage.extroot.state == "error" and .storage.extroot.error == "That stick could not be formatted — try another USB stick." and .storage.extroot.configured == false and .storage.extroot.busy == null'
+  console f2 'echo "flag=$(uci -q get travelcat.config.storage_enabled) extroot=$(uci -q show fstab | grep -c "^fstab.extroot=mount$") media=$(uci -q show fstab | grep -c "^fstab.media=mount$")"'
+  ck "failed format left no storage_enabled and no extra mount entry (baked extroot+media stay)" "$OUT" "flag= extroot=1 media=1"
+  rm -f "$MOCK/mke2fs-fail"
+  cgi f3 storage.enable '{"device":"sda","confirm":"erase","size":64000000000}'
+  at_state "retry after failure succeeds → reboot_required" 15 '.storage.extroot.state == "reboot_required" and .storage.extroot.configured == true and .storage.extroot.error == null'
+  ck "worker lock is gone after retry" "$([ -d "$B/tmp/run/travelcat/storage.lock" ] && echo yes || echo no)" no
+}
+
+scenario_storage_yank() {   # extroot yanked: live read-only storage.degraded + idle-gated grace reboot + safety gate + sda→sdb rename window
+  boot_engine
+  cgi o0 state '{}' GET
+  ck "GET state storage defaults carry degraded=false" "$(echo "$OUT" | jq -r .storage.degraded)" false
+
+  # safety: an active overlay with no configured extroot (no storage_enabled, no state file, no fstab entry) never trips it
+  overlay_extroot
+  stick_off
+  sleep $((OVERLAY_WAIT + 1))
+  ck "unconfigured overlay is never degraded" "$(sval '.storage.degraded')" false
+  ck "unconfigured overlay never reboots" "$(grep -c '^reboot$' "$LOG" || true)" 0
+  overlay_internal
+  stick_on
+  sleep 1
+
+  touch "$B/tmp/run/travelcat/admin.token"
+  cgi o1 storage.enable '{"device":"sda","confirm":"erase","size":64000000000}'
+  ck "storage.enable queued for storage_yank scenario" "$OUT" '{"ok":true,"queued":true}'
+  at_state "format finishes → reboot_required" 15 '.storage.extroot.state == "reboot_required" and .storage.extroot.configured == true'
+  overlay_extroot
+  at_state "healthy active extroot has degraded false" 8 '.storage.extroot.active == true and .storage.degraded == false'
+  sleep $((OVERLAY_WAIT + 1))
+  ck "healthy active extroot never triggers the watchdog" "$(grep -c '^reboot$' "$LOG" || true)" 0
+
+  # transient glitch shorter than grace: sysfs disappears then returns; degraded clears, no reboot
+  stick_off
+  at_state "extroot backing device gone → storage.degraded true" 6 '.storage.degraded == true'
+  sleep 1
+  stick_on
+  at_state "backing device returns within grace → degraded clears" 6 '.storage.degraded == false'
+  sleep $((OVERLAY_WAIT + 1))
+  ck "brief overlay glitch did not reboot" "$(grep -c '^reboot$' "$LOG" || true)" 0
+  has "watchdog logs the degraded loss and grace" 3 grep -q 'storage degraded: USB extroot backing device gone' "$LOG"
+
+  # idle yank lasting past grace: watchdog restarts to recover (sim reboot shim logs and returns)
+  rm -f "$B/tmp/run/travelcat/ui/active"
+  stick_off
+  at_state "yanked active extroot stays degraded" 6 '.storage.degraded == true'
+  has "idle watchdog reboots after the grace" $((OVERLAY_WAIT + 6)) grep -q '^reboot$' "$LOG"
+  has "watchdog logs the idle recovery reason" 3 grep -q 'storage degraded for .* user idle: restarting to recover' "$LOG"
+
+  # active user (tc-api state poll touches ui/active): banner state stays, no reboot until idle
+  stick_on
+  at_state "stick returns → degraded clears" 6 '.storage.degraded == false'
+  : > "$LOG"
+  mkdir -p "$B/tmp/run/travelcat/ui"
+  : > "$B/tmp/run/travelcat/ui/active"
+  stick_off
+  at_state "yank with user active stays degraded" 6 '.storage.degraded == true'
+  sleep $((OVERLAY_WAIT + 2))
+  ck "active user: keeps degraded banner and defers reboot" "$(sval '.storage.degraded')/$(grep -c '^reboot$' "$LOG" || true)" "true/0"
+  rm -f "$B/tmp/run/travelcat/ui/active"
+  has "once idle, the deferred restart happens" $((OVERLAY_WAIT + 6)) grep -q '^reboot$' "$LOG"
+
+  # reinsert under a new device letter (sda→sdb), same uuid/label: matched, no degraded, no reboot loop
+  overlay_internal
+  at_state "back on internal overlay → degraded false" 6 '.storage.degraded == false'
+  stick_on
+  printf '%s\n' '11111111-2222-3333-4444-555555555555' > "$MOCK/block-uuid-sdb1"
+  printf '%s\n' 'travelcat-extroot' > "$MOCK/block-label-sdb1"
+  mv "$B/root/tc-sim/sys/block/sda" "$B/root/tc-sim/sys/block/sdb"
+  : > "$LOG"
+  at_state "reinserted as sdb with same label/uuid → reboot_required, not degraded" 8 '.storage.device == "sdb" and .storage.extroot.configured == true and .storage.extroot.state == "reboot_required" and .storage.degraded == false'
+  sleep $((OVERLAY_WAIT + 1))
+  ck "renamed stick (sda→sdb) did not trigger the watchdog" "$(grep -c '^reboot$' "$LOG" || true)" 0
+}
+
+scenario_extras() {   # Tailscale install/connect/login-URL/reconnect, whitelist, VPN exclusivity
+  stick_on
+  overlay_extroot
+  free_kb 50000000
+  boot_bench
+  console setup 'uci set travelcat.config.storage_enabled=1; uci commit travelcat; chmod 644 /etc/config/travelcat; echo ok'
+  stop_engine
+  boot_engine
+  at_state "active extroot published" 10 '.storage.extroot.active == true and .storage.extroot.configured == true and .storage.extroot.state == "active" and .storage.extroot.free == 51200000000'
+  ck "tailscale not installed yet" "$(sval '[.storage.extras.tailscale.installed, .storage.extras.tailscale.connected, .storage.extras.tailscale.state] | map(tostring) | join(" ")')" "false false not_installed"
+
+  drop_action extras.install '{"name":"tailscale"}'
+  at_state "offline install refusal surfaces the ONLINE gate" 8 '.storage.extras.tailscale.error != null and (.storage.extras.tailscale.error | test("No internet")) and .storage.extras.tailscale.state == "error"'
+  has "offline install logged refusal" 4 grep -q 'action refused: extras.install while not ONLINE' "$LOG"
+  ck "no apk call while offline" "$(grep -c '^apk ' "$LOG" || true)" 0
+
+  online
+  cgi e1 extras.install '{"name":"adguardhome"}'
+  ck "tc-api rejects a non-whitelisted extra name" "$(echo "$OUT" | jq -r .error)" extras
+  drop_action extras.install '{"name":"bogus"}'
+  has "engine rejects an unknown extra" 4 grep -q 'action refused: extras.install unknown extra' "$LOG"
+
+  echo 3 > "$MOCK/slow-apk"
+  cgi e2 extras.install '{"name":"tailscale"}'
+  ck "extras.install tailscale queued (no admin needed)" "$OUT" '{"ok":true,"queued":true}'
+  at_state "install in progress publishes extroot.busy=install" 8 '.storage.extroot.busy == "install" and .storage.extroot.state == "active"'
+  at_state "tailscale installed (state installed, busy cleared)" 15 '.storage.extras.tailscale.installed == true and .storage.extras.tailscale.state == "installed" and .storage.extroot.busy == null'
+  has "apk update + apk add tailscale" 5 bash -c "grep -q '^apk update' '$LOG' && grep -q '^apk add .*tailscale' '$LOG'"
+  console x1 'uci -q get network.tailscale.proto; uci -q get network.tailscale.device; uci -q get firewall.zone_tailscale.name; uci -q get firewall.zone_tailscale.masq; uci -q get firewall.zone_tailscale.mtu_fix; uci -q get firewall.ts_lan.src; uci -q get firewall.ts_lan.dest; uci -q get firewall.lan_ts.src; uci -q get firewall.lan_ts.dest; uci -q get travelcat.config.tailscale; ls /etc/rc.d/S??tailscale 2>/dev/null | wc -l'
+  ck "Tailscale uci: tailscale0 interface, zone+masq/MSS, both forwardings, config=1, init link" "$(echo "$OUT" | head -n 11 | tr '\n' ' ')" "none tailscale0 tailscale 1 1 tailscale lan lan tailscale 1 1 "
+  has "firewall reloaded after zone changes" 4 grep -q '^firewall reload' "$LOG"
+
+  : > "$MOCK/tailscale-hold"
+  cgi c1 extras.connect '{"name":"tailscale"}'
+  ck "extras.connect queued" "$OUT" '{"ok":true,"queued":true}'
+  at_state "login flow publishes needs_login + auth_url" 8 '.storage.extras.tailscale.state == "needs_login" and (.storage.extras.tailscale.auth_url | startswith("https://login.tailscale.com/")) and .storage.extras.tailscale.connected == false'
+  at_state "sign-in timeout → plain error, not connected" 12 '.storage.extras.tailscale.state == "error" and (.storage.extras.tailscale.error | test("timed out")) and .storage.extras.tailscale.connected == false'
+  rm -f "$MOCK/tailscale-hold"
+  cgi c2 extras.connect '{"name":"tailscale"}'
+  at_state "connect succeeds → connected=true, auth_url cleared" 10 '.storage.extras.tailscale.connected == true and .storage.extras.tailscale.state == "connected" and .storage.extras.tailscale.auth_url == null'
+  has "tailscale up --accept-dns=false was run" 4 grep -q '^tailscale up --accept-dns=false' "$LOG"
+
+  # reconnect after a clean boot: engine starts with tailscale installed + enabled, tmpfs status gone
+  stop_engine
+  rm -f "$MOCK/tailscale-up" "$MOCK/tailscale-connected"
+  rm -f "$B/tmp/run/travelcat/extras.status" "$B/tmp/run/travelcat/extras.lock"
+  boot_engine
+  online
+  has "engine reconnects Tailscale after boot" 8 grep -q 'extras: reconnecting Tailscale after boot' "$LOG"
+  at_state "reconnected after boot" 10 '.storage.extras.tailscale.connected == true'
+
+  # VPN exclusivity: vpn.connect refused while Tailscale is enabled
+  console v1 'uci set travelcat.vpn_test=vpn; uci set travelcat.vpn_test.provider=wireguard; uci set travelcat.vpn_test.name=Test; uci set travelcat.vpn_test.active=0; uci set travelcat.vpn_test.endpoint=1.2.3.4:51820; uci set network.wg_test=interface; uci set network.wg_test.proto=wireguard; uci commit travelcat; uci commit network; echo ok'
+  drop_action vpn.connect '{"id":"test"}'
+  has "vpn.connect refused while Tailscale is enabled" 5 grep -q 'action refused: vpn.connect while Tailscale is enabled' "$LOG"
+  at_state "vpn state carries the plain exclusivity error" 6 '.vpn.connected == false and (.vpn.error | test("Disconnect Tailscale"))'
+
+  cgi d1 extras.disconnect '{"name":"tailscale"}'
+  at_state "extras.disconnect stops Tailscale without removing it" 8 '.storage.extras.tailscale.installed == true and .storage.extras.tailscale.connected == false and .storage.extras.tailscale.enabled == false'
+  has "tailscale down was called" 4 grep -q '^tailscale down' "$LOG"
+
+  drop_action vpn.connect '{"id":"test"}'
+  at_state "VPN connect is allowed once Tailscale is disabled" 6 '.vpn.active == "test"'
+  cgi c3 extras.connect '{"name":"tailscale"}'
+  has "extras.connect refused while a VPN profile is active" 6 grep -q 'action refused: extras.connect while VPN is active' "$LOG"
+  at_state "refusal surfaces the VPN exclusivity message" 8 '.storage.extras.tailscale.state == "error" and (.storage.extras.tailscale.error | test("Disconnect the VPN"))'
+  drop_action vpn.disconnect '{}'
+  has "vpn disconnected" 4 grep -q 'vpn disconnected' "$LOG"
+
+  cgi r1 extras.remove '{"name":"tailscale"}'
+  at_state "extras.remove uninstalls Tailscale" 10 '.storage.extras.tailscale.installed == false and .storage.extras.tailscale.state == "not_installed" and .storage.extras.tailscale.connected == false'
+  console x2 'echo "net=$(uci -q get network.tailscale) zone=$(uci -q get firewall.zone_tailscale) ts_lan=$(uci -q get firewall.ts_lan) lan_ts=$(uci -q get firewall.lan_ts) cfg=$(uci -q get travelcat.config.tailscale) rc=$(ls /etc/rc.d/S??tailscale 2>/dev/null | wc -l)"'
+  ck "remove cleaned network/firewall/config/init link" "$OUT" "net= zone= ts_lan= lan_ts= cfg= rc=0"
+  has "apk del tailscale ran" 4 grep -q '^apk del .*tailscale' "$LOG"
+
+  # extras selected in storage.enable are stored as a pending option; the engine installs
+  # them automatically once extroot is active (after the reboot) and ONLINE.
+  rm -f "$MOCK/slow-apk"
+  console ep1 'uci set travelcat.config.storage_extras=tailscale; uci commit travelcat; chmod 644 /etc/config/travelcat; echo ok'
+  at_state "pending extra from storage.enable auto-installs when ONLINE+active" 12 '.storage.extras.tailscale.installed == true and .storage.extras.tailscale.state == "installed"'
+  console ep2 'echo "pending=$(uci -q get travelcat.config.storage_extras)"'
+  ck "pending extra option is consumed once" "$OUT" "pending="
+
+  # same-tick VPN->Tailscale handoff: the PWA posts vpn.disconnect then extras.install
+  # immediately; even if spool filename order puts extras.install first, the engine must
+  # clear the VPN before validating the extras action (no intermittent refusal).
+  cgi e5 extras.remove '{"name":"tailscale"}'
+  at_state "tailscale removed before conflict-order test" 10 '.storage.extras.tailscale.installed == false'
+  drop_action vpn.connect '{"id":"test"}'
+  at_state "VPN active before conflict-order test" 6 '.vpn.active == "test"'
+  local nref; nref=$(log_count 'action refused: extras.install while VPN is active')
+  (umask 077; printf '{"op":"extras.install","body":{"name":"tailscale"},"ts":%s}\n' "$(date +%s)" > "$SPOOL/1-1-extras.install.json")
+  (umask 077; printf '{"op":"vpn.disconnect","body":{},"ts":%s}\n' "$(date +%s)" > "$SPOOL/2-1-vpn.disconnect.json")
+  at_state "same-tick vpn.disconnect + extras.install succeeds (Tailscale installed, VPN off)" 15 '.storage.extras.tailscale.installed == true and .vpn.active == null'
+  ck "extras.install was not refused because of the stale VPN flag" "$(log_count 'action refused: extras.install while VPN is active')" "$nref"
+}
+
+scenario_storage_race() {   # two storage.enable actions drained in ONE pass must not race the lock
+  boot_engine
+  stick_on
+  at_state "offer before the enable race" 10 '.storage.present == true and .storage.extroot.state == "offer"'
+  touch "$B/tmp/run/travelcat/admin.token"
+  echo 4 > "$MOCK/slow-format"
+  stop_engine
+  drop_action storage.enable '{"device":"sda","confirm":"erase","size":64000000000}'
+  drop_action storage.enable '{"device":"sda","confirm":"erase","size":64000000000}'
+  ck "two enable actions queued before one drain pass" "$(spool_count)" 2
+  boot_engine
+  at_state "first action starts formatting" 10 '.storage.extroot.state == "formatting" and .storage.extroot.busy == "format"'
+  ck "second spooled enable is requeued, not dropped" "$(spool_count)" 1
+  has "requeue logged for the second same-pass action" 5 grep -q 'action requeued: storage.enable waiting for storage lock' "$LOG"
+  sleep 1
+  ck "only one format worker started (one sfdisk, one mke2fs)" "$(grep -c 'log: -t tc-storage formatting USB' "$LOG" || true) $(grep -c '^sfdisk ' "$LOG" || true) $(grep -c '^mke2fs ' "$LOG" || true)" "1 1 1"
+  ck "no busy worker error clobbered storage.status" "$(grep -c 'USB storage is busy' "$LOG" || true)" 0
+  at_state "race resolves to reboot_required" 15 '.storage.extroot.state == "reboot_required" and .storage.extroot.configured == true'
+  has "requeued action is consumed and refused after format" 8 grep -q 'action refused: storage.enable state is reboot_required' "$LOG"
+  has "spool empties after the requeued action resolves" 8 spool_empties
+  ck "exactly one partition/format happened" "$(grep -c '^sfdisk ' "$LOG" || true) $(grep -c '^mke2fs ' "$LOG" || true)" "1 1"
+  ck "format lock released" "$([ -d "$B/tmp/run/travelcat/storage.lock" ] && echo yes || echo no)" no
+}
+
+scenario_storage_lock() {   # lock liveness, requeue, stale reclaim, signal safety
+  boot_engine
+  stick_on
+  at_state "offer before lock-holder cases" 10 '.storage.present == true and .storage.extroot.state == "offer"'
+  # A live holder whose /proc/<pid>/cmdline mentions tc-storage (not a format worker)
+  console hold 'mkdir -p /var/run/travelcat/storage.lock; /bin/sh -c "sleep 60; true" tc-storage >/dev/null 2>&1 & echo $! > /var/run/travelcat/storage.lock/pid; sleep 1; pid=$(cat /var/run/travelcat/storage.lock/pid); kill -0 $pid 2>/dev/null && echo alive; grep -q tc-storage /proc/$pid/cmdline 2>/dev/null && echo cmd-ok'
+  ck "precondition: live lock holder with tc-storage cmdline" "$(echo "$OUT" | tr '\n' ' ' | sed 's/ $//')" "alive cmd-ok"
+  touch "$B/tmp/run/travelcat/admin.token"
+  drop_action storage.enable '{"device":"sda","confirm":"erase","size":64000000000}'
+  has "queued enable requeues while the live lock is held" 6 grep -q 'action requeued: storage.enable waiting for storage lock' "$LOG"
+  ck "queued enable stays in the spool (not dropped or bypassed)" "$(spool_count)" 1
+  ck "no format started against the live lock" "$(grep -cE '^(sfdisk|mke2fs) ' "$LOG" || true)" 0
+  ck "live lock directory preserved" "$([ -d "$B/tmp/run/travelcat/storage.lock" ] && echo yes || echo no)" yes
+  ck "no busy error status written while waiting" "$([ -e "$B/tmp/run/travelcat/storage.status" ] && echo yes || echo no)" no
+  console direct '/usr/bin/tc-storage format sda --confirm erase --size 64000000000 >/dev/null 2>&1; echo rc=$?'
+  ck "a direct second worker exits nonzero on a live lock" "$(echo "$OUT" | tail -n 1)" "rc=75"
+  ck "direct worker did not remove the live lock" "$([ -d "$B/tmp/run/travelcat/storage.lock" ] && echo yes || echo no)" yes
+  ck "direct worker did not start a format" "$(grep -cE '^(sfdisk|mke2fs) ' "$LOG" || true)" 0
+
+  # Kill the holder: its dead pid leaves a stale lock; the requeued action must reclaim it.
+  console killh 'kill $(cat /var/run/travelcat/storage.lock/pid) 2>/dev/null || true; echo killed'
+  has "dead-pid stale lock reclaimed" 8 grep -q 'lock storage: reclaimed stale holder pid' "$LOG"
+  at_state "requeued enable proceeds once the holder dies" 15 '.storage.extroot.state == "reboot_required" and .storage.extroot.configured == true'
+  has "requeued action consumed after format" 8 spool_empties
+  ck "format lock released after success" "$([ -d "$B/tmp/run/travelcat/storage.lock" ] && echo yes || echo no)" no
+
+  # Live pid reuse: an unrelated live process's pid in lock/pid must not be treated as a live holder.
+  stop_engine; reset_world; boot_engine; stick_on
+  at_state "offer before pid-reuse case" 10 '.storage.present == true and .storage.extroot.state == "offer"'
+  console hold2 'mkdir -p /var/run/travelcat/storage.lock; sleep 60 >/dev/null 2>&1 & echo $! > /var/run/travelcat/storage.lock/pid; sleep 1; pid=$(cat /var/run/travelcat/storage.lock/pid); kill -0 $pid 2>/dev/null && echo alive'
+  ck "precondition: unrelated live pid in lock/pid" "$OUT" alive
+  touch "$B/tmp/run/travelcat/admin.token"
+  drop_action storage.enable '{"device":"sda","confirm":"erase","size":64000000000}'
+  has "stale lock with unrelated live pid is reclaimed" 8 grep -q 'lock storage: reclaimed stale holder pid' "$LOG"
+  at_state "enable succeeds despite the reused pid in lock/pid" 15 '.storage.extroot.state == "reboot_required" and .storage.extroot.configured == true'
+  ck "reused-pid lock was not treated as live (no requeue)" "$(grep -c 'action requeued: storage.enable' "$LOG" || true)" 0
+
+  # Mid-format TERM must not drop the lock while the destructive section runs.
+  stop_engine; reset_world; boot_engine; stick_on
+  at_state "offer before mid-format TERM case" 10 '.storage.present == true and .storage.extroot.state == "offer"'
+  echo 2 > "$MOCK/slow-format"
+  echo 4 > "$MOCK/slow-mount"
+  rm -f "$MOCK/mke2fs-done"
+  touch "$B/tmp/run/travelcat/admin.token"
+  cgi t1 storage.enable '{"device":"sda","confirm":"erase","size":64000000000}'
+  ck "TERM-case enable queued" "$OUT" '{"ok":true,"queued":true}'
+  at_state "TERM-case formatting started" 10 '.storage.extroot.state == "formatting" and .storage.extroot.busy == "format"'
+  has "worker holds storage lock before TERM" 6 test -s "$B/tmp/run/travelcat/storage.lock/pid"
+  console term 'kill -TERM $(cat /var/run/travelcat/storage.lock/pid) 2>/dev/null || true; echo sent'
+  ck "TERM sent to the worker shell" "$(echo "$OUT" | tail -n 1)" sent
+  has "mke2fs shim finished its destructive step" 8 test -f "$MOCK/mke2fs-done"
+  sleep 1
+  ck "lock still present while the worker continues after TERM" "$([ -d "$B/tmp/run/travelcat/storage.lock" ] && echo yes || echo no)" yes
+  at_state "TERM ignored through destructive section: format completes" 15 '.storage.extroot.state == "reboot_required" and .storage.extroot.configured == true'
+  ck "lock released only after worker completion" "$([ -d "$B/tmp/run/travelcat/storage.lock" ] && echo yes || echo no)" no
+}
+
+scenario_library() {   # Library MVP: offer/format/active/upload/index/missing/reinsert/password/dlna/disable/limits
+  boot_engine
+  at_state "no stick → library mode none with defaults" 10 '.storage.library.mode == "none" and .storage.library.mounted == false and .storage.library.password_set == false and .storage.library.dlna == true and .storage.library.share == "TravelCat"'
+  ck "dlna friendly name comes from the cat identity" "$(sval .storage.library.dlna_name)" "$ID_CAT Library"
+  ck "no library destructive command on boot" "$(grep -cE '^(sfdisk|mke2fs|mount|umount) ' "$LOG" || true)" 0
+  console initl 'sh -n /etc/init.d/tc-media; echo "syntax=$?"; /etc/init.d/tc-media enabled; echo "enabled=$?"'
+  ck "tc-media init script parses and is enabled" "$(echo "$OUT" | head -n 2 | tr '\n' ' ')" "syntax=0 enabled=0 "
+
+  stick_on 'Tiny stick' 1000000 1 1
+  at_state "sub-1 GiB stick → library error (too small)" 6 '.storage.library.mode == "error" and (.storage.library.error | test("too small"))'
+  stick_off
+
+  stick_on
+  printf 'other\n' > "$MOCK/block-label-sda1"
+  media_total_kb 62000000; media_free_kb 60000000
+  at_state "USB stick → library offer with model/size" 6 '.storage.library.mode == "offer" and .storage.library.device == "sda" and .storage.library.model == "PNY USB 3.0 FD" and .storage.library.size == 64000000000'
+  ck "detection alone never formats the library stick" "$(grep -cE '^(sfdisk|mke2fs|mount|umount) ' "$LOG" || true)" 0
+
+  cgi l1 library.enable '{"device":"sda","confirm":"erase","size":64000000000}'
+  ck "library.enable refused by tc-api without admin grant" "$OUT" '{"error":"admin","hint":"flip the side switch (60s)"}'
+  touch "$B/tmp/run/travelcat/admin.token"
+  cgi l2 library.enable '{"device":"sdaa","confirm":"erase","size":64000000000}'
+  ck "tc-api refuses library device outside sd[a-z]" "$(echo "$OUT" | jq -r .error)" library
+  cgi l3 library.enable '{"device":"sda","confirm":"yes","size":64000000000}'
+  ck "tc-api refuses library confirm != erase" "$(echo "$OUT" | jq -r .error)" library
+  cgi l4 library.enable '{"device":"sda","confirm":"erase","size":"big"}'
+  ck "tc-api refuses non-numeric library size" "$(echo "$OUT" | jq -r .error)" library
+  cgi l4b library.enable '{"device":"sda","confirm":"erase"}'
+  ck "tc-api refuses library enable with no size" "$(echo "$OUT" | jq -r .error)" library
+  cgi l4c library.enable '{"device":"sda","confirm":"erase","size":64000000000,"password":"abc"}'
+  ck "tc-api refuses a short family password" "$(echo "$OUT" | jq -r .error)" library
+  rm -f "$B/tmp/run/travelcat/admin.token"
+
+  drop_action library.enable '{"device":"sda","confirm":"erase","size":64000000000}'
+  has "engine refuses library.enable without an admin grant" 5 grep -q 'action refused: library.enable without an admin grant' "$LOG"
+  touch "$B/tmp/run/travelcat/admin.token"
+  drop_action library.enable '{"device":"sda","confirm":"no","size":64000000000}'
+  has "engine refuses library.enable without confirm=erase" 5 grep -q 'action refused: library.enable without confirm=erase' "$LOG"
+  drop_action library.enable '{"device":"sda","confirm":"erase","size":12345}'
+  has "engine refuses library.enable size mismatch" 5 grep -q 'action refused: library.enable size does not match the detected stick' "$LOG"
+  ck "no library format command from rejected requests" "$(grep -cE '^(sfdisk|mke2fs) ' "$LOG" || true)" 0
+
+  echo 3 > "$MOCK/slow-format"
+  cgi l5 library.enable '{"device":"sda","confirm":"erase","size":64000000000}'
+  DEFPW=$(echo "$OUT" | jq -r '.password // empty')
+  ck "library.enable queued with one-time generated family password" "$(echo "$OUT" | jq -r '[.ok,.queued,(.password | test("^tc-[0-9a-f]+-[0-9a-f]+$"))] | map(tostring) | join(" ")')" "true true true"
+  at_state "library enters formatting state" 8 '.storage.library.mode == "formatting" and .storage.library.busy == "format"'
+  has "library sfdisk ran on the whole disk" 8 grep -q '^sfdisk .*/dev/sda' "$LOG"
+  ck "library GPT script: one partition 2048s with 1 MiB tail" "$(tr '\n' '|' < "$MOCK/sfdisk.stdin")" "label: gpt|start=2048, size=$((125000000-4096)), type=linux|"
+  has "library ext4 labelled travelcat-media (-m 1)" 12 grep -q '^mke2fs .*-t ext4 -L travelcat-media -m 1 -F /dev/sda1' "$LOG"
+  at_state "library active after format (no reboot)" 15 '.storage.library.mode == "active" and .storage.library.mounted == true and .storage.library.total == 63488000000 and .storage.library.free == 61440000000 and .storage.library.password_set == true and .storage.library.busy == null and .storage.library.error == null'
+  has "ksmbd started by tc-media" 10 grep -q '^ksmbd start$' "$LOG"
+  has "lighttpd started by tc-media" 10 grep -q '^lighttpd start$' "$LOG"
+  has "minidlna started by tc-media (DLNA on by default)" 10 grep -q '^minidlna start$' "$LOG"
+  has "wsdd2 started by tc-media" 10 grep -q '^wsdd2 start$' "$LOG"
+  console fstabmedia 'echo "label=$(uci -q get fstab.media.label) target=$(uci -q get fstab.media.target) enabled=$(uci -q get travelcat.config.library_enabled)/$(uci -q get travelcat.config.library_dlna) schema=$(uci -q get travelcat.config.schema)"'
+  ck "fstab media label mount + library_enabled/dlna/schema set" "$(echo "$OUT" | tr '\n' ' ' | sed 's/ $//')" "label=travelcat-media target=/srv/media enabled=1/1 schema=2"
+  ck "ksmbd config: TravelCat share, guest read-only, family write-list, hidden dotfiles" "$(grep -c "'TravelCat'" "$B/root/etc/config/ksmbd")/$(grep -c "'guest_ok' 'yes'" "$B/root/etc/config/ksmbd")/$(grep -c "'write_list' 'family'" "$B/root/etc/config/ksmbd")/$(grep -c "'hide_dot_files' 'yes'" "$B/root/etc/config/ksmbd")/$(grep -c "'veto_files' '.travelcat'" "$B/root/etc/config/ksmbd")" "1/1/1/1/1"
+  ck "lighttpd config: port 8081 on LAN IP, Range static, tmp on stick, no symlinks, /dav WebDAV, CORS, auth for writes" "$(grep -c 'server.port = 8081' "$B/root/etc/lighttpd/lighttpd.conf")/$(grep -c 'server.bind = "192.168.77.1"' "$B/root/etc/lighttpd/lighttpd.conf")/$(grep -c 'server.upload-dirs = ( "/srv/media/.travelcat/tmp" )' "$B/root/etc/lighttpd/lighttpd.conf")/$(grep -c 'server.follow-symlink = "disable"' "$B/root/etc/lighttpd/lighttpd.conf")/$(grep -c 'webdav.activate = "enable"' "$B/root/etc/lighttpd/lighttpd.conf")/$(grep -c 'Access-Control-Allow-Origin.*http://travel.cat' "$B/root/etc/lighttpd/lighttpd.conf")/$(grep -c 'auth.backend.plain.userfile' "$B/root/etc/lighttpd/lighttpd.conf")/$(grep -c 'mod_webdav_min' "$B/root/etc/lighttpd/lighttpd.conf")" "1/1/1/1/1/1/1/1"
+  ck "lighttpd never stages uploads in /tmp (tmpfs guard)" "$(grep -c 'upload-dirs.*"/tmp' "$B/root/etc/lighttpd/lighttpd.conf" || true)" 0
+  ck "minidlna config: friendly name from cat, db on stick, inotify off, only Photos/Music/Videos" "$(grep -c "'friendly_name' '$ID_CAT Library'" "$B/root/etc/config/minidlna")/$(grep -c "'db_dir' '/srv/media/.travelcat/minidlna'" "$B/root/etc/config/minidlna")/$(grep -c "'inotify' '0'" "$B/root/etc/config/minidlna")/$(grep -c "list 'media_dir' 'A,/srv/media/Music'" "$B/root/etc/config/minidlna")/$(grep -c "list 'media_dir' 'P,/srv/media/Photos'" "$B/root/etc/config/minidlna")/$(grep -c "list 'media_dir' 'V,/srv/media/Videos'" "$B/root/etc/config/minidlna")/$(grep -c -E 'Backups|Files' "$B/root/etc/config/minidlna" || true)" "1/1/1/1/1/1/0"
+  ck "library directories created on stick (incl. hidden .travelcat tmp/minidlna)" "$(for d in Photos Music Videos Files Backups Shared .travelcat/minidlna .travelcat/tmp; do [ -d "$B/root/srv/media/$d" ] || echo missing:$d; done | wc -l | tr -d ' ')" 0
+  ck "password stored as salted hash, never plaintext in config/state/log" "$(grep -c 'library_password .sha256\$' "$B/root/etc/config/travelcat")/$(grep -cF "$DEFPW" "$B/root/etc/config/travelcat" || true)/$(grep -cF "$DEFPW" "$STATE" || true)/$(grep -cF "$DEFPW" "$LOG" || true)/$(stat -c %a "$B/root/etc/travelcat/library.auth")/$(stat -c %a "$B/root/etc/lighttpd/tc-media.plain")" "1/0/0/0/600/600"
+  ck "ksmbd.adduser called for family without logging the password" "$(grep -c '^ksmbd.adduser action=-a$' "$LOG")" 1
+
+  console src 'mkdir -p /tmp/src; printf "jpgdata" > /tmp/src/a.jpg; printf "mp3data" > /tmp/src/song.mp3; printf "mp4data" > /tmp/src/clip.mp4; printf "backup" > /tmp/src/bak.txt; printf "shared" > /tmp/src/sh.jpg; printf "hello" > /tmp/src/note.txt; echo ok'
+  console up1 '/usr/bin/tc-media upload Photos a.jpg /tmp/src/a.jpg'
+  ck "tc-media upload answers final name" "$OUT" "a.jpg"
+  has "upload triggers background rescan (photos=1)" 10 bash -c "grep -q '^photos=1$' '$B/root/srv/media/.travelcat/library.counts'"
+  console up2 '/usr/bin/tc-media upload Music song.mp3 /tmp/src/song.mp3; /usr/bin/tc-media upload Videos clip.mp4 /tmp/src/clip.mp4; /usr/bin/tc-media upload Backups bak.txt /tmp/src/bak.txt; /usr/bin/tc-media upload Shared sh.jpg /tmp/src/sh.jpg'
+  has "all categories indexed" 12 bash -c "grep -q '^files=5$' '$B/root/srv/media/.travelcat/library.counts' && grep -q '^songs=1$' '$B/root/srv/media/.travelcat/library.counts' && grep -q '^videos=1$' '$B/root/srv/media/.travelcat/library.counts' && grep -q '^photos=2$' '$B/root/srv/media/.travelcat/library.counts'"
+  console up3 '/usr/bin/tc-media upload Photos a.jpg /tmp/src/a.jpg'
+  ck "upload collision auto-suffixes name (2)" "$OUT" "a (2).jpg"
+
+  TOK=$(printf 'family:%s' "$DEFPW" | base64 -w0)
+  console upa "printf 'hello' | REQUEST_METHOD=POST QUERY_STRING='op=library.upload&dir=Files&name=note.txt' HTTP_AUTHORIZATION='Basic $TOK' CONTENT_LENGTH=5 /www/cgi-bin/tc-api"
+  ck "tc-api streams upload to tc-state spool" "$(echo "$OUT" | tail -n 1)" '{"ok":true,"queued":true}'
+  at_state "uploaded file counted after engine drain + rescan" 12 '.storage.library.files == 7 and .storage.library.other >= 2'
+  console upa2 "printf 'nope' | REQUEST_METHOD=POST QUERY_STRING='op=library.upload&dir=Files&name=bad.txt' HTTP_AUTHORIZATION='Basic badtoken' CONTENT_LENGTH=4 /www/cgi-bin/tc-api"
+  ck "tc-api rejects upload with wrong family password" "$(echo "$OUT" | tail -n 1 | jq -r .error)" auth
+  ck "wrong-password upload wrote nothing" "$([ -e "$B/root/srv/media/Files/bad.txt" ] && echo yes || echo no)" no
+  ck "upload temp dir stays on stick (.travelcat/tmp), no tmpfs leftovers" "$(ls "$B/root/srv/media/.travelcat/tmp" 2>/dev/null | wc -l | tr -d ' ')/$(ls "$B/tmp" 2>/dev/null | grep -c '^upload\.' || true)" "0/0"
+
+  console misc 'ln -s /etc/passwd /srv/media/Photos/link.jpg; printf x > /srv/media/Photos/.hidden.jpg; /usr/bin/tc-media rescan; echo rc=$?'
+  has "rescan excludes dotfiles/symlinks/.travelcat" 10 bash -c "grep -q '^photos=3$' '$B/root/srv/media/.travelcat/library.counts' && ! grep -q 'link.jpg' '$B/root/srv/media/.travelcat/library.json' && ! grep -q '\.hidden' '$B/root/srv/media/.travelcat/library.json' && ! grep -q '\.travelcat' '$B/root/srv/media/.travelcat/library.json'"
+  ck "library.json has version/entries/counts shape" "$(jq -r '[.version, (.entries | type), (.counts.photos), (.counts.songs), (.counts.videos)] | map(tostring) | join(" ")' "$B/root/srv/media/.travelcat/library.json")" "1 array 3 1 1"
+  console getidx2 'REQUEST_METHOD=GET QUERY_STRING=op=library.index /www/cgi-bin/tc-api'
+  ck "tc-api GET library.index serves entries + counts" "$(echo "$OUT" | tail -n 1 | jq -r '[(.entries | length), .counts.photos] | map(tostring) | join(" ")' 2>/dev/null)" "7 3"
+
+  truncate -s 4294967297 "$B/tmp/big.bin"
+  console big '/usr/bin/tc-media upload Files big.bin /tmp/big.bin; echo rc=$?'
+  ck "4 GiB upload limit refuses with plain sentence" "$(echo "$OUT" | grep -c 'Files can be up to 4 GB.')/$(echo "$OUT" | tail -n 1)" "1/rc=1"
+  rm -f "$B/tmp/big.bin"
+  media_free_kb 200000
+  console low '/usr/bin/tc-media upload Files note.txt /tmp/src/note.txt; echo rc=$?'
+  ck "256 MB free reserve refuses upload (storage full)" "$(echo "$OUT" | grep -c 'Storage full')/$(echo "$OUT" | tail -n 1)" "1/rc=1"
+  console lowapi "printf 'x' | REQUEST_METHOD=POST QUERY_STRING='op=library.upload&dir=Files&name=low.txt' HTTP_AUTHORIZATION='Basic $TOK' CONTENT_LENGTH=1 /www/cgi-bin/tc-api"
+  ck "tc-api prechecks free reserve before streaming" "$(echo "$OUT" | tail -n 1 | jq -r '.hint' | grep -c 'Storage full')" 1
+  media_free_kb 60000000
+  cp "$B/root/srv/media/.travelcat/library.counts" "$B/tmp/counts.save"
+  printf 'files=20000\nphotos=3\nsongs=1\nvideos=1\nother=3\ntruncated=0\nlast=1\n' > "$B/root/srv/media/.travelcat/library.counts"
+  console cap '/usr/bin/tc-media upload Files cap.txt /tmp/src/note.txt; echo rc=$?'
+  ck "20k index cap refuses new upload" "$(echo "$OUT" | grep -c 'Library is full (20,000 files).')/$(echo "$OUT" | tail -n 1)" "1/rc=1"
+  console capapi "printf 'x' | REQUEST_METHOD=POST QUERY_STRING='op=library.upload&dir=Files&name=cap.txt' HTTP_AUTHORIZATION='Basic $TOK' CONTENT_LENGTH=1 /www/cgi-bin/tc-api"
+  ck "tc-api prechecks index cap before streaming" "$(echo "$OUT" | tail -n 1 | jq -r '.hint' | grep -c '20,000')" 1
+  cp "$B/tmp/counts.save" "$B/root/srv/media/.travelcat/library.counts"
+  console bigapi "REQUEST_METHOD=POST QUERY_STRING='op=library.upload&dir=Files&name=big.bin' HTTP_AUTHORIZATION='Basic $TOK' CONTENT_LENGTH=4294967297 /www/cgi-bin/tc-api </dev/null"
+  ck "tc-api rejects >4 GiB before reading" "$(echo "$OUT" | tail -n 1 | jq -r '.hint')" "Files can be up to 4 GB."
+
+  rm -f "$B/tmp/run/travelcat/admin.token"
+  cgi p1 library.password '{"password":"NewPass-2026"}'
+  ck "library.password requires current auth when a password is set" "$(echo "$OUT" | jq -r .error)" auth
+  cgi p2 library.password '{"password":"abc"}'
+  ck "library.password rejects short passwords" "$(echo "$OUT" | jq -r .error)" password
+  NEWPW='NewPass-2026'
+  nlog0=$(grep -c 'library: family password updated' "$LOG")
+  console p3 "printf '{\"password\":\"$NEWPW\"}' | REQUEST_METHOD=POST QUERY_STRING=op=library.password HTTP_AUTHORIZATION='Basic $TOK' /www/cgi-bin/tc-api"
+  ck "library.password queued with current family auth" "$(echo "$OUT" | tail -n 1)" '{"ok":true,"queued":true}'
+  has "engine updates family password hash" 8 bash -c "test \$(grep -c 'library: family password updated' '$LOG') -gt $nlog0"
+  at_state "state keeps password_set true after change" 6 '.storage.library.password_set == true'
+  TOK2=$(printf 'family:%s' "$NEWPW" | base64 -w0)
+  ck "new password plaintext never in config/state/log; hash stays salted" "$(grep -cF "$NEWPW" "$B/root/etc/config/travelcat" || true)/$(grep -cF "$NEWPW" "$STATE" || true)/$(grep -cF "$NEWPW" "$LOG" || true)/$(grep -c 'library_password .sha256\$' "$B/root/etc/config/travelcat")" "0/0/0/1"
+  ck "lighttpd plain userfile updated (0600) and ksmbd.adduser repeated" "$(cat "$B/root/etc/lighttpd/tc-media.plain")/$(stat -c %a "$B/root/etc/lighttpd/tc-media.plain")/$(grep -c '^ksmbd.adduser action=-a$' "$LOG")" "family:$NEWPW/600/2"
+  console p4 "printf 'x' | REQUEST_METHOD=POST QUERY_STRING='op=library.upload&dir=Files&name=oldtok.txt' HTTP_AUTHORIZATION='Basic $TOK' CONTENT_LENGTH=1 /www/cgi-bin/tc-api"
+  ck "old family token rejected after password change" "$(echo "$OUT" | tail -n 1 | jq -r .error)" auth
+  console p5 "printf 'ok' | REQUEST_METHOD=POST QUERY_STRING='op=library.upload&dir=Files&name=newtok.txt' HTTP_AUTHORIZATION='Basic $TOK2' CONTENT_LENGTH=2 /www/cgi-bin/tc-api"
+  ck "new family token accepted" "$(echo "$OUT" | tail -n 1)" '{"ok":true,"queued":true}'
+
+  cgi d1 library.dlna '{"enabled":false}'
+  ck "library.dlna toggle queued" "$OUT" '{"ok":true,"queued":true}'
+  at_state "state dlna=false" 6 '.storage.library.dlna == false and .storage.library.services.dlna == false'
+  has "minidlna stopped when DLNA off" 8 grep -q '^minidlna stop$' "$LOG"
+  ck "minidlna config disabled when DLNA off" "$(grep -c "option 'enabled' '0'" "$B/root/etc/config/minidlna")" 1
+  cgi d2 library.dlna '{"enabled":"maybe"}'
+  ck "tc-api rejects non-boolean DLNA toggle" "$(echo "$OUT" | jq -r .error)" library
+  cgi d3 library.dlna '{"enabled":true}'
+  at_state "state dlna=true again" 8 '.storage.library.dlna == true'
+  has "minidlna started again when DLNA on" 10 bash -c "test \$(grep -c '^minidlna start$' '$LOG') -ge 2"
+
+  media_mount_off
+  at_state "unmounted but stick present → library paused, services stopped" 8 '.storage.library.mode == "paused" and .storage.library.mounted == false and .storage.library.services.smb == false and .storage.library.services.webdav == false'
+  has "services stopped on mount loss" 8 grep -q '^lighttpd stop$' "$LOG"
+  media_mount_on
+  at_state "remount resumes active" 10 '.storage.library.mode == "active" and .storage.library.services.smb == true and .storage.library.services.webdav == true'
+
+  media_mount_off; stick_off
+  at_state "stick removed → library missing, services stopped" 8 '.storage.library.mode == "missing" and .storage.library.mounted == false and .storage.library.services.smb == false and .storage.library.services.dlna == false'
+  ck "missing stick keeps media files on disk intact" "$(cat "$B/root/srv/media/Files/note.txt" 2>/dev/null)" "hello"
+  stick_on; printf 'travelcat-media\n' > "$MOCK/block-label-sda1"; media_mount_on
+  at_state "reinsert → active again (no reboot)" 10 '.storage.library.mode == "active" and .storage.library.services.smb == true and .storage.library.services.webdav == true and .storage.library.services.dlna == true'
+
+  # WebDAV is "running" only when it really serves: modules missing (bench session 15) / endpoint dead
+  touch "$MOCK/lighttpd-broken"
+  console wd0 '/usr/bin/tc-media stop; /usr/bin/tc-media sync; echo rc=$?'
+  at_state "lighttpd whose modules do not load is never reported as webdav" 8 '.storage.library.services.webdav == false and .storage.library.services.smb == true'
+  has "…and says why" 1 grep -q 'tc-media service not started: lighttpd config does not load' "$LOG"
+  rm -f "$MOCK/lighttpd-broken"; touch "$MOCK/webdav-dead"; touch "$MOCK/leak-marker"
+  n0=$(log_count 'tc-media service not serving: lighttpd')
+  console wd1 '/usr/bin/tc-media stop; TC_MEDIA_LIGHTTPD_SETTLE=2 /usr/bin/tc-media sync; echo rc=$?'   # 2 s here; the device waits 20
+  has "…the config test asked lighttpd itself (lighttpd -tt)" 1 grep -q '^lighttpd -tt' "$LOG"
+  at_state "lighttpd that starts but does not serve /dav is not webdav either" 8 '.storage.library.services.webdav == false'
+  has "…and the endpoint probe was made" 1 grep -q 'tc-media service not serving: lighttpd' "$LOG"
+  ck "…once: it waited the settle window, then said it a single time" "$(( $(log_count 'tc-media service not serving: lighttpd') - n0 ))" 1
+  n1=$(log_count 'tc-media service not serving: lighttpd')
+  # …but slow is not dead: on a cold boot lighttpd answers seconds late (bench 2026-12-19, two false
+  # warnings) — the device's 20 s window waits for it and says nothing
+  console wd1b 'touch /tc-sim/mock/webdav-dead; ( sleep 3; rm -f /tc-sim/mock/webdav-dead ) & /usr/bin/tc-media stop; /usr/bin/tc-media sync; echo "warned=$(( $(grep -c "tc-media service not serving: lighttpd" /tc-sim/mock/log) - '"$n1"' )) marker=$([ -f /var/run/travelcat/media.svc/lighttpd ] && echo yes || echo no)"'
+  ck "a lighttpd that answers 3 s late is serving: no warning, marker kept" "$(echo "$OUT" | tail -n 1)" "warned=0 marker=yes"
+  rm -f "$MOCK/webdav-dead"
+  console wd2 '/usr/bin/tc-media stop; /usr/bin/tc-media sync; echo rc=$?'
+  at_state "a serving lighttpd is webdav again" 8 '.storage.library.services.webdav == true and .storage.library.services.dlna == true'
+  has "…after asking the DAV endpoint itself" 1 grep -q '^curl http://192.168.77.1:8081/dav/$' "$LOG"
+
+  # eject: minidlna holds files.db on the stick (umount = EBUSY while it lives); a daemon alive without
+  # its marker still has to go first
+  console leak 'sleep 4; echo "marker=$([ -f /var/run/travelcat/media.svc/minidlna ] && echo yes || echo no) alive=$(pidof minidlnad >/dev/null 2>&1 && echo yes || echo no)"'
+  ck "minidlna runs without its marker (the leak fixture)" "$OUT" "marker=no alive=yes"
+  rm -f "$B/tmp/run/travelcat/admin.token"
+  cgi e1 library.disable '{}'
+  ck "library.disable queued without admin" "$OUT" '{"ok":true,"queued":true}'
+  at_state "disable unmounts and pauses; files stay" 10 '.storage.library.mode == "paused" and .storage.library.mounted == false and .storage.library.configured == false and .storage.library.services.smb == false'
+  ck "disable kept library media + index on the stick" "$(cat "$B/root/srv/media/Files/note.txt" 2>/dev/null)/$(jq -r '.counts.photos' "$B/root/srv/media/.travelcat/library.json" 2>/dev/null)" "hello/3"
+  ck "disable left fstab media mount and cleared library_enabled" "$(grep -c "option label 'travelcat-media'" "$B/root/etc/config/fstab")/$(grep -c "option library_enabled '1'" "$B/root/etc/config/travelcat" || true)" "1/0"
+  console daemons 'echo "daemons=$(for d in minidlnad lighttpd ksmbd.mountd wsdd2; do pidof $d; done | wc -l | tr -d " ") busy=$(grep -c "umount: /srv/media busy" /tc-sim/mock/log)"'
+  ck "eject stopped the marker-less minidlna before umount: no busy attempt, no daemon left" "$OUT/$(grep '^minidlna \(start\|stop\)$' "$LOG" | tail -n 1)" "daemons=0 busy=0/minidlna stop"
+  rm -f "$MOCK/leak-marker"
+  cgi e2 library.enable '{"device":"sda","confirm":"erase","size":64000000000}'
+  ck "re-preparing a stick still requires the admin switch" "$OUT" '{"error":"admin","hint":"flip the side switch (60s)"}'
+  ck "re-prepare refusal erased nothing" "$(cat "$B/root/srv/media/Files/note.txt" 2>/dev/null)" "hello"
+}
+
+# ---- the private extras channel (tc-extras) ----------------------------------------------------------------
+xstat() { jq -r "$@" "$RUNH/extras-channel.json" 2>/dev/null; }   # what tc-api serves
+xfstate() { jq -r "$@" "$B/root/etc/travelcat/extras-state.json" 2>/dev/null; }   # the record on flash
+extras_fixture() {   # extras_fixture <version> [min-build] [notes]: the channel as the host stages it — a real
+  local ver=$1 min=${2:-0} notes=${3:-"A test extra"} root=$B/extras-payload n=demo   # bundle and manifest, signed with the release key
+  rm -rf "$root" "$MOCK/channel"; mkdir -p "$root/usr/lib/travelcat/extras/$n" "$root/etc/travelcat/extras/$n" "$root/www/travelcat/extras/$n" "$MOCK/channel"
+  printf '#!/bin/sh\n. /usr/lib/travelcat/extras/%s/lib.sh\ndemo_run\n' "$n" > "$root/usr/lib/travelcat/extras/$n/run.sh"; chmod 755 "$root/usr/lib/travelcat/extras/$n/run.sh"
+  printf 'demo_lib=%s\n' "$ver" > "$root/usr/lib/travelcat/extras/$n/lib.sh"   # names its version: an upgrade is visible in the bytes
+  printf 'mode=off\n' > "$root/etc/travelcat/extras/$n/settings.conf"
+  printf 'body{}\n' > "$root/www/travelcat/extras/$n/app.css"
+  EXTRAS_BUILD=$B/extras-build extras_stage "$root" "$n" "$ver" "$notes" "$min"
+  EXTRAS_BUILD=$B/extras-build extras_manifest "$MOCK/channel"
+}
+extras_resign() {   # extras_resign <jq filter on entry.json>: a manifest the client must still refuse — properly
+  local dir=$B/extras-build/demo                                   # signed, its entry exact, but carrying what it must not
+  jq "$@" "$dir/entry.json" > "$dir/e.tmp"; mv -f "$dir/e.tmp" "$dir/entry.json"
+  EXTRAS_BUILD=$B/extras-build extras_manifest "$MOCK/channel"
+}
+extras_evil() {   # extras_evil <version> <tar-root> <tar members…>: a bundle, properly signed, that breaks the member rule
+  local ver=$1 root=$2 dir=$B/extras-build/demo; shift 2
+  rm -f "$dir"/demo-*.tar.gz "$dir"/demo-*.sig
+  tar -czf "$dir/demo-$ver.tar.gz" --numeric-owner --owner=0 --group=0 --mtime=@0 -C "$root" "$@"
+  ota_usign -S -s "$TC_OTA_KEY" -m "$dir/demo-$ver.tar.gz" -x "$dir/demo-$ver.sig" >/dev/null
+  extras_resign --arg f "demo-$ver.tar.gz" --arg ver "$ver" --arg sha "$(sha256sum "$dir/demo-$ver.tar.gz" | cut -d' ' -f1)" \
+    --argjson size "$(stat -c %s "$dir/demo-$ver.tar.gz")" --arg sig "$(sed -n 2p "$dir/demo-$ver.sig")" \
+    '.file = $f | .version = $ver | .sha256 = $sha | .size = $size | .signature = $sig'
+}
+
+scenario_extras_channel() {   # the private signed extras channel (tc-extras): the offer, the gates, install, every refusal, restore, offline
+  boot_engine; online
+  extras_fixture 1.0.0
+  local sha size other evil; sha=$(sha256sum "$MOCK/channel/demo-1.0.0.tar.gz" | cut -d' ' -f1); size=$(stat -c %s "$MOCK/channel/demo-1.0.0.tar.gz")
+  console x0 '/usr/bin/tc-extras status'
+  ck "before any check: an empty offer and no error" "$(echo "$OUT" | jq -cS .)" '{"action":null,"available":[],"busy":null,"installed":[],"last_check":null,"outcome":null,"problem":null}'
+  ck "nothing is on flash beyond the empty record" "$(xfstate 'del(.schema) | to_entries | map(select(.value != null and .value != {})) | length')" 0
+
+  # the offer
+  cgi e1 extras.check '{}'
+  ck "extras.check is queued — no grant needed" "$OUT" '{"ok":true,"queued":true}'
+  has "the offer is published" 25 jq -e '.outcome == "ok" and (.available | length) == 1 and .busy == null' "$RUNH/extras-channel.json"
+  ck "…generic fields only: name, version, size, one line of notes" "$(xstat -c '.available[0]')" "{\"name\":\"demo\",\"version\":\"1.0.0\",\"size\":$size,\"notes\":\"A test extra\",\"min_build\":0,\"needs_firmware\":false,\"installed\":false,\"update\":false,\"missing\":false}"
+  ck "the last verified offer is on flash" "$(xfstate '.seen.demo.sha256')" "$sha"
+  cgi s1 state '{}' GET
+  ck "tc-api serves it as state.extras_channel" "$(echo "$OUT" | jq -c '.extras_channel | {busy, outcome, offered: [.available[].name]}')" '{"busy":null,"outcome":"ok","offered":["demo"]}'
+  ck "the Tailscale extra's own status is untouched" "$(echo "$OUT" | jq -c '.storage.extras.tailscale.state')" '"not_installed"'
+
+  # the gates: the side switch is never flipped in this scenario — what may be added is what tc-extras
+  # verified the signatures of, and the confirm is the only thing the PWA's tap adds
+  console g0 'rm -f /var/run/travelcat/admin.token'
+  at_state "the admin lock stays shut" 4 '.admin.unlocked == false'
+  cgi i1 extras.install '{"name":"demo"}'
+  ck "no confirm: refused" "$OUT" '{"error":"extras","hint":"Confirm to add this extra."}'
+  cgi i3 extras.install '{"name":"../../etc","confirm":true}'
+  ck "a name that climbs is no extra" "$OUT" '{"error":"extras","hint":"Unknown extra."}'
+  cgi i4 extras.install '{"name":"nope","confirm":true}'
+  ck "a name the channel never offered is no extra" "$OUT" '{"error":"extras","hint":"Unknown extra."}'
+  ck "nothing of that was queued" "$(spool_count)" 0
+  ck "nothing was installed by a refused request" "$([ -e "$B/root/usr/lib/travelcat/extras/demo" ] && echo yes || echo no)" no
+
+  # the install
+  cgi i5 extras.install '{"name":"demo","confirm":true}'
+  ck "no grant, a confirm: queued" "$OUT" '{"ok":true,"queued":true}'
+  has "…and the engine hands it to the client without asking for a grant" 6 grep -q 'extras install requested (channel): demo' "$LOG"
+  has "installed under the extra's own three directories" 30 bash -c "test -f '$B/root/usr/lib/travelcat/extras/demo/run.sh' && test -f '$B/root/etc/travelcat/extras/demo/settings.conf' && test -f '$B/root/www/travelcat/extras/demo/app.css'"
+  has "…and the engine is told the set of bundles changed" 1 test -f "$RUNH/extras.gen"
+  ck "…the bytes and the modes the bundle carries" "$(tr '\n' ' ' < "$B/root/usr/lib/travelcat/extras/demo/run.sh")$(stat -c %a "$B/root/usr/lib/travelcat/extras/demo/run.sh")/$(stat -c %a "$B/root/etc/travelcat/extras/demo/settings.conf")" "#!/bin/sh . /usr/lib/travelcat/extras/demo/lib.sh demo_run 755/644"
+  ck "no staging leftovers" "$(find "$B/root/usr/lib/travelcat/extras" "$B/root/etc/travelcat/extras" "$B/root/www/travelcat/extras" -maxdepth 1 -name '.*' 2>/dev/null | wc -l)" 0
+  has "the status: installed, the action ok, nothing to warn about" 10 jq -e '.available[0].installed and .available[0].update == false and .installed[0].missing == false and .installed[0].version == "1.0.0" and .action.op == "install" and .action.status == "ok" and .problem == null and .busy == null' "$RUNH/extras-channel.json"
+  ck "the record on flash: the version and the sha256 it was verified against" "$(xfstate -c '.installed.demo | del(.installed)')" "{\"version\":\"1.0.0\",\"sha256\":\"$sha\"}"
+
+  # what must be refused, is
+  printf 'X' | dd of="$MOCK/channel/demo-1.0.0.tar.gz" bs=1 seek=64 conv=notrunc 2>/dev/null
+  cgi i6 extras.install '{"name":"demo","confirm":true}'
+  has "a tampered archive is refused: sha256" 25 grep -q 'install demo: image' "$LOG"
+  has "…said calmly; the installed files are untouched" 6 bash -c "jq -e '.action.status == \"image\" and .problem == \"That extra did not match what was signed. Nothing was changed.\"' '$RUNH/extras-channel.json' && test \"\$(cat '$B/root/usr/lib/travelcat/extras/demo/lib.sh')\" = demo_lib=1.0.0"
+  other=$B/other; echo other > "$other"; ota_usign -S -s "$TC_OTA_KEY" -m "$other" -x "$other.sig" >/dev/null
+  extras_fixture 1.0.1
+  extras_resign --arg sig "$(sed -n 2p "$other.sig")" '.signature = $sig'   # the entry carries ANOTHER file's signature
+  cgi i7 extras.install '{"name":"demo","confirm":true}'
+  has "a bundle is checked against its own signature, not trusted from the manifest" 25 grep -q 'install demo: unsigned' "$LOG"
+  ck "…still the first version" "$(xfstate '.installed.demo.version')" 1.0.0
+  evil=$B/extras-evil; rm -rf "$evil"; mkdir -p "$evil/etc/travelcat/extras/demo"; echo ok > "$evil/etc/travelcat/extras/demo/ok.sh"; echo pwn > "$evil/evil.sh"
+  extras_fixture 1.0.2
+  extras_evil 1.0.2 "$evil" etc/travelcat/extras/demo/ok.sh evil.sh
+  cgi i8 extras.install '{"name":"demo","confirm":true}'
+  has "a member outside the extra's own directories refuses the whole bundle" 25 grep -q 'install demo: malformed' "$LOG"
+  ck "…before anything was unpacked" "$([ -e "$B/root/evil.sh" ] || [ -e "$B/root/etc/travelcat/extras/demo/ok.sh" ] && echo written || echo nothing)" nothing
+  ln -s /etc/passwd "$evil/etc/travelcat/extras/demo/link"   # a member list that passes, a staged tree that must not
+  extras_evil 1.0.3 "$evil" etc/travelcat/extras/demo/link
+  cgi i8b extras.install '{"name":"demo","confirm":true}'
+  has "a link inside the bundle is refused before anything is swapped" 25 grep -q 'link or a special file' "$LOG"
+  has "…the install is recorded as failed" 4 grep -q 'install demo: failed' "$LOG"
+  ck "…nothing of it landed" "$([ -e "$B/root/etc/travelcat/extras/demo/link" ] && echo yes || echo no)" no
+  ck "…and the extra that verified is still the one installed" "$(cat "$B/root/usr/lib/travelcat/extras/demo/lib.sh")" demo_lib=1.0.0
+
+  # a new version over an installed one: the old copy aside, the new one in, nothing left behind
+  extras_fixture 1.0.1
+  cgi e2 extras.check '{}'
+  has "a newer version on the channel is an update" 25 jq -e '.available[0].version == "1.0.1" and .available[0].update == true and .available[0].installed' "$RUNH/extras-channel.json"
+  cgi i8c extras.install '{"name":"demo","confirm":true}'
+  has "installed over the old copy — the bytes are the new version's" 30 bash -c "test \"\$(cat '$B/root/usr/lib/travelcat/extras/demo/lib.sh')\" = demo_lib=1.0.1"
+  has "…recorded, and no longer an update" 8 jq -e '.installed[0].version == "1.0.1" and .available[0].update == false and .available[0].installed and .action.status == "ok"' "$RUNH/extras-channel.json"
+  ck "…no old copy left behind" "$(find "$B/root/usr/lib/travelcat/extras" "$B/root/etc/travelcat/extras" "$B/root/www/travelcat/extras" -maxdepth 1 -name '.*' 2>/dev/null | wc -l)" 0
+
+  # remove
+  cgi r1 extras.remove '{"name":"demo"}'
+  ck "remove is queued — no grant needed" "$OUT" '{"ok":true,"queued":true}'
+  has "the files are gone from all three directories" 15 bash -c "! test -e '$B/root/usr/lib/travelcat/extras/demo' && ! test -e '$B/root/etc/travelcat/extras/demo' && ! test -e '$B/root/www/travelcat/extras/demo'"
+  has "…and so is the record" 5 jq -e '.installed == [] and (.available[0].installed | not) and .action.op == "remove" and .action.status == "ok"' "$RUNH/extras-channel.json"
+  cgi r2 extras.remove '{"name":"nope"}'
+  ck "an unknown extra cannot be removed either" "$OUT" '{"error":"extras","hint":"Unknown extra."}'
+
+  # what a firmware update does: the files go with the old overlay, the record stays
+  extras_fixture 1.0.0
+  cgi i9 extras.install '{"name":"demo","confirm":true}'
+  has "installed again" 30 test -f "$B/root/www/travelcat/extras/demo/app.css"
+  has "…and recorded" 10 jq -e '.installed[0].version == "1.0.0" and .action.status == "ok" and .busy == null' "$RUNH/extras-channel.json"
+  console w1 'rm -rf /usr/lib/travelcat/extras/demo /etc/travelcat/extras/demo /www/travelcat/extras/demo'
+  console x1 '/usr/bin/tc-extras status'
+  ck "an installed extra whose files a firmware update removed is shown as missing" "$(xstat -c '.installed[0]')" '{"name":"demo","version":"1.0.0","missing":true,"on_channel":true}'
+  cgi e3 extras.check '{}'
+  has "the next check restores it from the signed channel — nobody asked" 30 test -f "$B/root/usr/lib/travelcat/extras/demo/lib.sh"
+  has "…and says so" 3 grep -q 'restoring demo: a firmware update removed its files' "$LOG"
+  has "…no longer missing" 5 jq -e '.installed[0].missing == false' "$RUNH/extras-channel.json"
+
+  # offline is normal
+  : > "$MOCK/extras-offline"
+  console w2 'rm -rf /usr/lib/travelcat/extras/demo /etc/travelcat/extras/demo /www/travelcat/extras/demo'   # as a firmware update leaves it: no root at all
+  cgi e4 extras.check '{}'
+  has "offline: the check ends unreachable, and quietly" 20 jq -e '.outcome == "unreachable" and .problem == null and (.available | length) == 1 and .busy == null' "$RUNH/extras-channel.json"
+  ck "…the last verified offer and every record stay" "$(xfstate '(.seen | keys | join(",")) + " " + (.installed | keys | join(","))')" "demo demo"
+  cgi i10 extras.install '{"name":"demo","confirm":true}'
+  has "offline: an install refuses as unreachable, nothing changes" 25 grep -q 'install demo: unreachable' "$LOG"
+  ck "…the files are not half there" "$([ -e "$B/root/usr/lib/travelcat/extras/demo" ] && echo yes || echo no)" no
+  rm -f "$MOCK/extras-offline"
+
+  # once per boot, when the clock is first trusted
+  local n0
+  has "…and the client is idle again" 10 jq -e '.busy == null' "$RUNH/extras-channel.json"
+  console h0 'rm -f /var/run/travelcat/extras.bootcheck; sleep 2'   # the last pass has let go of its lock
+  n0=$(log_count 'curl .*travelcat/extras/manifest.json$')
+  console h1 'ACTION=step stratum=2 /etc/hotplug.d/ntp/35-travelcat-extras'
+  has "the boot check asks the channel once the clock is trusted" 40 bash -c "[[ \$(grep -c 'curl .*travelcat/extras/manifest.json\$' '$LOG') -gt $n0 ]]"
+  console h2 'ACTION=step stratum=2 /etc/hotplug.d/ntp/35-travelcat-extras; sleep 3; echo "flag=$([ -e /var/run/travelcat/extras.bootcheck ] && echo yes || echo no) n=$(grep -c "curl .*travelcat/extras/manifest.json$" /tc-sim/mock/log)"'
+  ck "…exactly once per boot: a second clock event changes nothing" "$OUT" "flag=yes n=$((n0 + 1))"
+  has "…and it restored the extra the offline pass could not" 40 test -f "$B/root/usr/lib/travelcat/extras/demo/lib.sh"
+  console c1 '/usr/bin/tc-extras cron; /usr/bin/tc-extras cron; crontab -l | grep -c -E "^[0-9]{1,2} 04 \* \* \* /usr/bin/tc-extras check$"; sh -n /etc/init.d/tc-extras && echo init-ok'
+  ck "the nightly line: an hour after the firmware's, exactly once; the init script parses" "$(echo "$OUT" | tail -n 2 | tr '\n' ' ')" "1 init-ok "
+
+  # …and when the network is still coming up behind the first trusted clock (bench 2026-12-19: unreachable
+  # 30 s after ONLINE, fine two minutes later): the boot check is a ladder — three tries a minute apart on
+  # the device, 3 s here — and "unreachable" is only said after the last one
+  : > "$MOCK/extras-offline"
+  n0=$(log_count 'curl .*travelcat/extras/manifest.json$'); u0=$(log_count 'channel is unreachable')
+  console k0 'rm -f /var/run/travelcat/extras.bootcheck; TC_EXTRAS_BOOT_GAP=3 ACTION=step stratum=2 /etc/hotplug.d/ntp/35-travelcat-extras'
+  has "boot, network not ready: the first try is made at once" 5 count_reaches 'curl .*travelcat/extras/manifest.json$' $((n0 + 1))
+  sleep 1
+  ck "…and that first miss is not logged as unreachable while tries remain" "$(log_count 'channel is unreachable')" "$u0"
+  has "…three tries in all, then it is said once" 60 bash -c "test \$(( \$(grep -c 'curl .*travelcat/extras/manifest.json\$' '$LOG') - $n0 )) -ge 3 -a \$(( \$(grep -c 'channel is unreachable' '$LOG') - $u0 )) -eq 1"   # three tries are slow under qemu
+  has "…the status is current and idle again" 10 jq -e '.outcome == "unreachable" and .busy == null' "$RUNH/extras-channel.json"
+  # …the network arriving between two tries: the next one reaches the channel, nothing is ever called unreachable
+  console w3 'rm -rf /usr/lib/travelcat/extras/demo /etc/travelcat/extras/demo /www/travelcat/extras/demo'   # as a firmware update leaves it
+  n1=$(log_count 'curl .*travelcat/extras/manifest.json$'); u1=$(log_count 'channel is unreachable')
+  console k1 'rm -f /var/run/travelcat/extras.bootcheck; TC_EXTRAS_BOOT_GAP=3 ACTION=step stratum=2 /etc/hotplug.d/ntp/35-travelcat-extras'
+  has "network arriving mid-ladder: try 1 misses" 5 count_reaches 'curl .*travelcat/extras/manifest.json$' $((n1 + 1))
+  sleep 1.5; rm -f "$MOCK/extras-offline"
+  has "…try 2 reaches the channel and restores the extra" 20 test -f "$B/root/usr/lib/travelcat/extras/demo/lib.sh"
+  has "…recorded ok, idle again" 10 jq -e '.outcome == "ok" and .busy == null' "$RUNH/extras-channel.json"
+  ck "…exactly two tries" "$(( $(log_count 'curl .*travelcat/extras/manifest.json$') - n1 ))" 2
+  ck "…and no try was called unreachable" "$(log_count 'channel is unreachable')" "$u1"
+
+  # the channel's address: uci overrides the baked default, and only a signed manifest may move it
+  console u1 'uci set travelcat.extras.url=https://elsewhere.invalid/travelcat/extras; uci commit travelcat; chmod 644 /etc/config/travelcat; /usr/bin/tc-extras check; echo "$(jq -r .outcome /var/run/travelcat/extras-channel.json) $(uci -q get travelcat.extras.url)"'
+  ck "where to ask is uci's to say — and the signed manifest's to move" "$OUT" "ok https://store.tyler-browning.com/travelcat/extras"
+  console u2 'uci set travelcat.extras.url=http://plain.example/x; uci commit travelcat; chmod 644 /etc/config/travelcat; n=$(grep -c "is not https" /var/run/travelcat/extras.log); /usr/bin/tc-extras check; echo "refused=$(( $(grep -c "is not https" /var/run/travelcat/extras.log) - n )) outcome=$(jq -r .outcome /var/run/travelcat/extras-channel.json)"'
+  ck "a channel that is not https is refused before a request is made" "$OUT" "refused=1 outcome=ok"
+  console u3 'uci set travelcat.extras.url=https://store.tyler-browning.com/travelcat/extras; uci commit travelcat; chmod 644 /etc/config/travelcat'
+
+  # the manifest itself: an extra that needs a newer firmware, edited bytes, a firmware manifest
+  extras_fixture 1.0.0 999999999999 "Needs a newer firmware"
+  cgi e5 extras.check '{}'
+  has "an extra that needs a newer firmware is offered as such" 25 jq -e '.available[0].needs_firmware == true and .available[0].notes == "Needs a newer firmware"' "$RUNH/extras-channel.json"
+  cgi i11 extras.install '{"name":"demo","confirm":true}'
+  has "…and cannot be installed on this cat" 25 grep -q 'install demo: too-old' "$LOG"
+  sed -i 's/"1.0.0"/"9.9.9"/' "$MOCK/channel/manifest.json"
+  cgi e6 extras.check '{}'
+  has "a manifest edited after signing is refused" 25 jq -e '.outcome == "unsigned" and .problem == "The extras channel did not pass its security check. Nothing was changed."' "$RUNH/extras-channel.json"
+  ck "…and the last verified offer stays on show" "$(xstat '.available[0].version')" 1.0.0
+  jq '.product = "travel-cat"' "$MOCK/channel/manifest.json" > "$B/m.json"; mv -f "$B/m.json" "$MOCK/channel/manifest.json"
+  ota_usign -S -s "$TC_OTA_KEY" -m "$MOCK/channel/manifest.json" -x "$MOCK/channel/manifest.json.sig" >/dev/null
+  cgi e7 extras.check '{}'
+  has "a firmware manifest is not an extras manifest, signature or not" 25 jq -e '.outcome == "malformed"' "$RUNH/extras-channel.json"
+  extras_fixture 1.0.0
+  cgi e8 extras.check '{}'
+  has "…and the real one is accepted again, the warning gone" 25 jq -e '.outcome == "ok" and .problem == null and .available[0].installed and .available[0].needs_firmware == false' "$RUNH/extras-channel.json"
+  stop_engine
+}
+
+retry_busy_twice() { [[ $(grep -c '^demo.retry 9$' "$A") == 2 && $(spool_count) == 1 ]]; }   # asked twice, still waiting
+scenario_extras_hooks() {   # installed extras bundles: the CGI dispatch and the engine hook (extras-hook.sh)
+  local X=$B/root/usr/lib/travelcat/extras A=$RUNH/demo.actions q
+  reset_world
+  # bundles as the channel client leaves them, and records the disk does not back
+  mkdir -p "$X/demo/cgi" "$X/broken" "$X/failing" "$X/orphan/cgi"
+  cat > "$X/demo/engine.sh" <<'EOF'
+#!/bin/sh
+# definitions only, as the hook asks. The engine's shell is not this file's to keep: it may switch
+# options and change IFS while it loads, and the engine must find its own back.
+set -e; set -f; IFS=:
+demo_engine_action() {
+	echo "$1 $(jsonfilter -i "$2" -e '@.body.value' 2>/dev/null)" >> /var/run/travelcat/demo.actions
+	[ "$1" != demo.retry ] || {
+		n=$(cat /var/run/travelcat/demo.tries 2>/dev/null || echo 0); echo $((n + 1)) > /var/run/travelcat/demo.tries
+		[ "$n" -ge 2 ] || return 75   # busy twice: the engine must keep the action and ask again
+	}
+}
+EOF
+  printf '#!/bin/sh\nthis is not shell (((\n' > "$X/broken/engine.sh"   # does not parse
+  printf '#!/bin/sh\nfalse\n' > "$X/failing/engine.sh"                  # parses, fails as it loads
+  printf 'demo.admin.set\ndemo.locked\nlocked\n' > "$X/demo/admin-ops"
+  printf '#!/bin/sh\nprintf "Status: 201 Created\\r\\nContent-Type: text/plain\\r\\n\\r\\n"\nprintf "name=%%s op=%%s path=[%%s] qs=[%%s] self=%%s\\n" "$TC_EXTRA_NAME" "$TC_EXTRA_OP" "$PATH_INFO" "$QUERY_STRING" "$0"\ncat\n' > "$X/demo/cgi/echo"
+  cp "$X/demo/cgi/echo" "$X/demo/cgi/locked"; cp "$X/demo/cgi/echo" "$X/demo/cgi/noexec"; cp "$X/demo/cgi/echo" "$X/orphan/cgi/echo"
+  cp "$X/demo/cgi/echo" "$B/echo.outside"; ln -sfn "$B/echo.outside" "$X/demo/cgi/link"
+  chmod 755 "$X/demo/cgi/echo" "$X/demo/cgi/locked" "$X/orphan/cgi/echo"; chmod 644 "$X/demo/cgi/noexec"
+  jq -n '{schema:1, installed:{demo:{version:"1.0.0"}, broken:{version:"1"}, failing:{version:"1"}, gone:{version:"1"}}, seen:null, seen_at:null, last_check:null, outcome:null, problem:null, action:null}' > "$B/root/etc/travelcat/extras-state.json"
+  boot_engine; online
+  console s1 'rm -f /var/run/travelcat/admin.token; ls /usr/lib/travelcat/extras; jq -c ".installed|keys" /etc/travelcat/extras-state.json'
+  ck "the box has the bundles and their record" "$(echo "$OUT" | tr '\n' ' ')" 'broken demo failing orphan ["broken","demo","failing","gone"] '
+
+  # ---- the CGI dispatch: what tc-api hands a bundle's own CGI ----
+  console q1 'printf "post body\n" | REQUEST_METHOD=POST QUERY_STRING="op=extras/demo/cgi/echo/a/b%20c.txt&x=1" /www/cgi-bin/tc-api'
+  ck "an installed bundle's CGI is exec'd as itself: name, script, PATH_INFO, the whole query, its own path, the body" "$(echo "$OUT" | tr -d '\r\n')" 'Status: 201 CreatedContent-Type: text/plainname=demo op=echo path=[/a/b%20c.txt] qs=[op=extras/demo/cgi/echo/a/b%20c.txt&x=1] self=/usr/lib/travelcat/extras/demo/cgi/echopost body'
+  console q2 'REQUEST_METHOD=GET QUERY_STRING=op=extras%2Fdemo%2Fcgi%2Fecho /www/cgi-bin/tc-api'
+  ck "…a browser-encoded slash is the same request; no path behind the script is an empty one" "$(echo "$OUT" | tr -d '\r\n')" 'Status: 201 CreatedContent-Type: text/plainname=demo op=echo path=[] qs=[op=extras%2Fdemo%2Fcgi%2Fecho] self=/usr/lib/travelcat/extras/demo/cgi/echo'
+  for q in extras/nope/cgi/echo extras/gone/cgi/echo extras/orphan/cgi/echo extras/extras/x/cgi/echo extras/Demo/cgi/echo extras/de-mo/cgi/echo 'extras/demo/cgi/../echo' 'extras/demo/cgi/echo/../../etc/passwd' 'extras/demo/cgi/echo//x' 'extras/demo/cgi/echo/`id`' 'extras/demo/cgi/echo/$(id)' 'extras/demo/cgi/e;cho' 'extras/demo/cgi/' 'extras/demo/cgi/noexec' 'extras/demo/cgi/link' "extras/demo/cgi/echo/$(printf 'a%.0s' {1..600})"; do
+    console qx "REQUEST_METHOD=GET QUERY_STRING=$(shq "op=$q") /www/cgi-bin/tc-api"
+    ck "404: $q" "$(echo "$OUT" | tr -d '\r\n')" 'Status: 404 Not FoundContent-Type: application/jsonCache-Control: no-store{"error":"unknown extra"}'
+  done
+  console q0 'REQUEST_METHOD=GET QUERY_STRING=op=extras/demo/cgi /www/cgi-bin/tc-api; REQUEST_METHOD=GET QUERY_STRING=op=extras/demo/echo /www/cgi-bin/tc-api'
+  ck "no script named: not a bundle request at all" "$(echo "$OUT" | grep -c '{"error":"unknown op"}')" 2
+  console q3 'REQUEST_METHOD=POST QUERY_STRING=op=extras/demo/cgi/locked /www/cgi-bin/tc-api'
+  ck "a CGI the bundle marks admin needs the side switch" "$(echo "$OUT" | tail -n 1)" '{"error":"admin","hint":"flip the side switch (60s)"}'
+  console q4 'touch /var/run/travelcat/admin.token; REQUEST_METHOD=POST QUERY_STRING=op=extras/demo/cgi/locked /www/cgi-bin/tc-api'
+  ck "…and runs under a grant" "$(echo "$OUT" | sed -n 1p | tr -d '\r')" 'Status: 201 Created'
+  console q5 'rm -f /var/run/travelcat/admin.token; printf "{\"value\":1}" | REQUEST_METHOD=POST QUERY_STRING=op=demo.ping /www/cgi-bin/tc-api'
+  ck "a bundle's op is queued for the engine like any write op" "$(echo "$OUT" | tail -n 1)" '{"ok":true,"queued":true}'
+  console q6 ': | REQUEST_METHOD=POST QUERY_STRING=op=demo.admin.set /www/cgi-bin/tc-api; echo; : | REQUEST_METHOD=POST QUERY_STRING=op=demo.ping2 /www/cgi-bin/tc-api; echo; : | REQUEST_METHOD=POST QUERY_STRING=op=nope.ping /www/cgi-bin/tc-api; echo; : | REQUEST_METHOD=POST QUERY_STRING=op=gone.ping /www/cgi-bin/tc-api'
+  ck "its admin op is gated, its other ops queue, and no record means no op" "$(echo "$OUT" | grep -E '^\{' | tr '\n' ' ')" '{"error":"admin","hint":"flip the side switch (60s)"} {"ok":true,"queued":true} {"error":"unknown op"} {"error":"unknown op"} '
+  has "the running engine hands the queued op to the bundle" 6 grep -q '^demo.ping 1$' "$A"
+
+  # ---- the engine: boot with bad bundles beside a good one, the handoff, the admin law ----
+  has "it logs what it loaded" 4 grep -q 'extras: 1 engine action(s) loaded' "$LOG"
+  has "…a bundle whose engine.sh does not parse is skipped, and said so" 4 grep -q 'extras: broken engine.sh does not parse - not loaded' "$LOG"
+  has "…one that fails as it loads is logged, and the engine is up regardless" 4 grep -q 'extras: failing engine.sh failed to load' "$LOG"
+  at_state "ONLINE, the admin lock shut" 4 '.state == "ONLINE" and .admin.unlocked == false'
+  : > "$A"
+  drop_action demo.ping '{"value":42}'
+  drop_action demo.admin.set '{"value":1}'
+  drop_action gone.ping '{}'
+  has "the engine hands a bundle's op to its action: op and spool file" 6 grep -q '^demo.ping 42$' "$A"
+  has "…its admin op is refused by the engine without a grant" 4 grep -q 'action refused: demo.admin.set without an admin grant' "$LOG"
+  has "…a record the disk does not back is an unknown op" 4 grep -q "action refused: unknown op 'gone.ping'" "$LOG"
+  has "…the spool is consumed" 6 spool_empties
+  ck "…the refused op never reached the bundle" "$(grep -c 'admin.set' "$A")" 0
+  drop_action demo.admin.set '{"value":7}'
+  console g1 'sleep 1.5; touch /var/run/travelcat/admin.token'
+  has "under a grant the same op runs" 6 grep -q '^demo.admin.set 7$' "$A"
+  has "…and is consumed" 6 spool_empties
+  console g2 'rm -f /var/run/travelcat/admin.token'
+  drop_action demo.retry '{"value":9}'
+  has "an action that answers 75 stays in the spool: the engine asks again" 6 retry_busy_twice
+  has "…until it answers, and then it is consumed" 8 spool_empties
+  ck "…three passes in all, the last one consumed it" "$(grep -c '^demo.retry 9$' "$A")" 3
+  at_state "still ONLINE after all of it, the lock shut again" 4 '.state == "ONLINE" and .admin.unlocked == false'
+
+  # ---- a bundle that arrives and leaves while the engine runs: loaded again, no restart ----
+  mkdir -p "$X/late"
+  printf '#!/bin/sh\nlate_engine_action() { echo "late $1" >> /var/run/travelcat/demo.actions; }\n' > "$X/late/engine.sh"
+  drop_action late.ping '{}'
+  has "not installed yet: an unknown op" 4 grep -q "action refused: unknown op 'late.ping'" "$LOG"
+  console l1 'f=/etc/travelcat/extras-state.json; jq --arg v 1 ".installed.late = {version:\$v}" $f > $f.tmp && mv -f $f.tmp $f; echo 5 > /var/run/travelcat/extras.gen'
+  drop_action late.ping '{}'
+  has "installed: the engine loads it and its op runs" 6 grep -q '^late late.ping$' "$A"
+  console l2 'f=/etc/travelcat/extras-state.json; jq "del(.installed.late)" $f > $f.tmp && mv -f $f.tmp $f; echo 6 > /var/run/travelcat/extras.gen'
+  sleep 2
+  drop_action late.ping '{}'
+  has "removed: its action is gone with it, though the function is still in memory" 6 bash -c "test \"\$(grep -c '^late late.ping\$' '$A')\" = 1 && [[ \$(grep -c \"action refused: unknown op 'late.ping'\" '$LOG') == 2 ]]"
+  console l3 ': | REQUEST_METHOD=POST QUERY_STRING=op=late.ping /www/cgi-bin/tc-api'
+  ck "…and tc-api no longer queues for it" "$(echo "$OUT" | tail -n 1)" '{"error":"unknown op"}'
+  stop_engine; boot_engine
+  has "a restart loads what is installed at that moment: one bundle with an action" 40 count_reaches 'extras: 1 engine action(s) loaded' 3
+  ck "…and the bundle that left while the engine ran is no longer loaded" "$(grep -c 'extras: 2 engine action(s) loaded' "$LOG")" 1
+  ck "…and only what is installed: the one that left while the engine ran is not asked for" "$(grep -c "action refused: unknown op 'late.ping'" "$LOG")" 2
+}
+# ---- main -------------------------------------------------------------------------------------------------
+SCENARIOS=(walk adopt dns portal_dance degraded actions led ota init api generic restart drain connect trust vpn vpn_timeout wifi_password admin storage storage_resume storage_safety storage_yank extras extras_channel extras_hooks library storage_race storage_lock)
+if [[ ${1:-} == list ]]; then printf '%s\n' "${SCENARIOS[@]}"; exit 0; fi
+if [[ ${1:-} == bench ]]; then   # bench '<command>' — one command on a fresh device (engine off), for writing scenarios
+  [[ $# -eq 2 ]] || { echo "usage: $0 bench '<command>'" >&2; exit 2; }
+  stage; stop_engine; reset_world; boot_bench; console out "$2"; echo "$OUT"; stop_engine
+  [[ $RC != timeout ]] || { echo "console timed out" >&2; exit 1; }
+  exit 0
+fi
+want=("$@"); [[ $# -eq 0 ]] && want=("${SCENARIOS[@]}")
+stage
+BAD=0
+for s in "${want[@]}"; do
+  if ! declare -F "scenario_$s" >/dev/null; then echo "== $s: no such scenario (try: $0 list)" >&2; BAD=$((BAD + 1)); continue; fi
+  run "$s" || BAD=$((BAD + 1))
+done
+echo "== simulation: $([[ $FAIL -eq 0 && $BAD -eq 0 ]] && echo GREEN || echo "$FAIL failed check(s), $BAD bad scenario(s)") — $PASS checks passed in ${#want[@]} scenario(s)"
+[[ $FAIL -eq 0 && $BAD -eq 0 ]]

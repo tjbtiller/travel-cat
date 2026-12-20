@@ -1,0 +1,9 @@
+#!/bin/sh
+# 64-travelcat-tls — serve the PWA on https://travelcat.tyler-browning.com from uhttpd (DESIGN §install).
+#
+# Every first boot of a new ROM makes uhttpd match the pair in /etc/travelcat/tls/ — baked into a
+# real-identity ROM, kept across an upgrade, pushed by the owner (tools/tls-push.sh), or not there
+# yet: then https stays off. A newer cert in the new ROM replaces the kept one. Plain http on :80
+# stays the always-working fallback: no redirect (60-travelcat-identity keeps listen_http as it is).
+/usr/bin/tc-tls configure
+exit 0

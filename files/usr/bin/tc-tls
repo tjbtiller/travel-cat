@@ -1,0 +1,134 @@
+#!/bin/sh
+# tc-tls — the PWA's https origin: uhttpd serves https://travelcat.tyler-browning.com from
+# /etc/travelcat/tls on :443 whenever the pair there is complete (docs/DESIGN.md §install).
+#
+# One pair for every cat; its halves arrive differently (tools/tls-lib.sh):
+#   fullchain.pem  public. Every image carries it, so a renewal rides the normal OTA.
+#   privkey.pem    the secret. A real-identity ROM carries it (it re-arms after a factory reset,
+#                  like the identity); a public-identity (channel) image never does. A cat keeps
+#                  whatever pair it has across an upgrade (keep.d/travelcat), and a cat with no key
+#                  gets it pushed by the owner (tools/tls-push.sh), which runs `configure` again.
+#
+# What a new image brings for the cert is judged on the cat at the first boot of its ROM
+# (adopt_cert): the cert in /rom is taken over the kept one only if it is for THIS cat's key and
+# strictly newer with time left. Anything else is left exactly as it was — a cert for another key
+# (a rotation nobody pushed here) above all, so https goes on working on the pair the cat has.
+#
+# Plain http on :80 is never touched: it stays the always-working fallback, and nothing redirects
+# to it or away from it.
+#
+#   tc-tls configure   make uhttpd match the cat: a complete pair -> https on :443; no pair -> https off
+#   tc-tls status      "active" or "unprovisioned", then the two files' modes and sizes
+TLS_DIR=/etc/travelcat/tls
+TLS_CERT=$TLS_DIR/fullchain.pem
+TLS_KEY=$TLS_DIR/privkey.pem
+ROM_CERT=/rom$TLS_CERT
+
+# One block of a PEM file -> its DER bytes as one line of hex, then the two validity times. WHICH block
+# is named by `want` (awk -v want=CERTIFICATE): the first one whose BEGIN line says so. A fullchain
+# starts with its leaf, and a key made by `openssl ecparam -genkey` starts with an EC PARAMETERS
+# block, not the key. The cat has no openssl and no base64: BusyBox awk decodes, and nothing is
+# parsed. The times are picked out as they sit in the bytes — the only 12-digit UTCTimes
+# ("261219143127Z") a certificate holds are its notBefore and notAfter.
+PEM_HEX='
+BEGIN { for (i = 65; i < 91; i++) A = A sprintf("%c", i); for (i = 97; i < 123; i++) A = A sprintf("%c", i); for (i = 48; i < 58; i++) A = A sprintf("%c", i); A = A "+/" }   # the base64 alphabet, in order
+/^-----BEGIN / { if (!seen && index($0, want) > 0) { n = 1; seen = 1 } else n = 0; next }
+/^-----END / { n = 0; next }
+n == 1 {
+	gsub(/[^A-Za-z0-9+\/=]/, "", $0)
+	while (length($0) >= 4) {
+		g = substr($0, 1, 4); $0 = substr($0, 5); v = 0; p = 0
+		for (i = 1; i <= 4; i++) {
+			c = substr(g, i, 1)
+			if (c == "=") { p++; v = v * 64 } else v = v * 64 + index(A, c) - 1
+		}
+		if (p < 3) emit(int(v / 65536) % 256)
+		if (p < 2) emit(int(v / 256) % 256)
+		if (p < 1) emit(v % 256)
+	}
+}
+function emit(b) {
+	printf "%02x", b
+	c = (b >= 48 && b <= 57) ? sprintf("%c", b) : "."
+	if (b == 90 && length(w) == 12 && w !~ /[^0-9]/) { if (++t == 1) nb = w; else na = w }
+	t = w c; w = substr(t, length(t) - 11)
+}
+END { printf "\n%s\n%s\n", nb, na }
+'
+pem_hex() { awk -v want="$2" "$PEM_HEX" "$1" | sed -n 1p; }   # pem_hex <pem file> <what its BEGIN line names>
+notafter() { awk -v want=CERTIFICATE "$PEM_HEX" "$1" | sed -n 3p; }
+later() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a > b) }'; }   # two UTCTimes as 12 digits: the later one is the greater
+same_key() {   # same_key <cert> <key> — the cert was signed for this key. An EC private key ENDS with its
+	       # public point (0x04 X Y), and a certificate signed for it carries those very bytes. Nothing
+	       # else a key holds (the private scalar, the curve) is anywhere in a certificate.
+	local c k
+	c=$(pem_hex "$1" CERTIFICATE); k=$(pem_hex "$2" "PRIVATE KEY")
+	[ -n "$c" ] && [ ${#k} -ge 194 ] || return 1
+	case "$c" in *"$(printf '%s' "$k" | tail -c 194)"*) return 0 ;; esac   # P-384
+	case "$c" in *"$(printf '%s' "$k" | tail -c 130)"*) return 0 ;; esac   # P-256
+	return 1
+}
+say() { echo "tc-tls: $*"; logger -t travelcat-tls "$*" 2>/dev/null || :; }
+
+pair_present() {
+	[ -s "$TLS_CERT" ] && [ -s "$TLS_KEY" ] || return 1
+	grep -q '^-----BEGIN CERTIFICATE-----' "$TLS_CERT" && grep -q 'PRIVATE KEY-----' "$TLS_KEY"
+}
+
+adopt_cert() {   # the first boot of a new ROM: is what /rom holds better than what the cat kept?
+	[ -s "$ROM_CERT" ] && [ -s "$TLS_KEY" ] || return 0
+	cmp -s "$ROM_CERT" "$TLS_CERT" 2>/dev/null && return 0
+	if ! same_key "$ROM_CERT" "$TLS_KEY"; then
+		say "the new image's cert is not for this cat's key — keeping the cat's own (a rotated key is pushed to every cat before it ships: tools/tls-cert.sh)"
+		return 0
+	fi
+	[ -s "$TLS_CERT" ] && later "$(notafter "$TLS_CERT")" "$(notafter "$ROM_CERT")" && return 0   # an older image never rolls a cert back
+	if [ -z "$(notafter "$ROM_CERT")" ] || ! later "$(notafter "$ROM_CERT")" "$(date -u +%y%m%d%H%M%S)"; then
+		say "the new image's cert has no time left — keeping the cat's own"
+		return 0
+	fi
+	cp "$ROM_CERT" "$TLS_CERT.new" && mv -f "$TLS_CERT.new" "$TLS_CERT" && chmod 0644 "$TLS_CERT" \
+		&& say "took the new image's cert (valid to $(notafter "$TLS_CERT")Z)"
+}
+
+configure() {
+	chmod 0700 "$TLS_DIR" 2>/dev/null
+	adopt_cert
+	if pair_present; then
+		chmod 0600 "$TLS_KEY"
+		chmod 0644 "$TLS_CERT"
+		uci -q set uhttpd.main.cert="$TLS_CERT"
+		uci -q set uhttpd.main.key="$TLS_KEY"
+		# :80 must stay plain http — the fallback and LuCI never redirect to a cert phones
+		# can only validate by the pinned name.
+		uci -q set uhttpd.main.redirect_https='0'
+		# Replace whatever https listeners exist (the stock v4+v6 pair) with ONE v4 listener,
+		# exactly where the name and the cert are at home. The delete and the add must land in
+		# SEPARATE commits: staged together, this uci replays them against the extended list and
+		# leaves the stale stock entry behind (bisected 2026-12-19).
+		uci -q delete uhttpd.main.listen_https
+		uci commit uhttpd
+		uci add_list uhttpd.main.listen_https='0.0.0.0:443'
+	else
+		# No pair: https off, and nothing here for uhttpd to load. Left pointing at this directory,
+		# a certificate generator would write a self-signed pair straight into it.
+		uci -q delete uhttpd.main.cert
+		uci -q delete uhttpd.main.key
+		uci -q delete uhttpd.main.listen_https
+	fi
+	uci commit uhttpd
+	# first boot of a ROM: uhttpd is not up yet and starts on this config; after a push: it is
+	pidof uhttpd >/dev/null 2>&1 && /etc/init.d/uhttpd reload
+	if pair_present; then echo "tc-tls: https on — uhttpd serves $TLS_CERT"
+	else echo "tc-tls: no cert pair in $TLS_DIR — https off, http :80 serves the PWA (tools/tls-push.sh)" >&2; fi
+}
+
+case "${1:-}" in
+	configure) configure ;;
+	status)
+		if pair_present; then echo active; else echo unprovisioned; fi
+		ls -l "$TLS_DIR" 2>/dev/null | tail -n +2 | awk '{print $1, $5, $NF}'
+		;;
+	*)
+		echo "usage: tc-tls configure|status" >&2; exit 2 ;;
+esac

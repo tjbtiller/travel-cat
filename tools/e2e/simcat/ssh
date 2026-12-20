@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# ssh — a stand-in, used only by e2e/selftest-abort.sh, which puts this directory first in PATH.
+# Every command runs on the SIMULATED cat: the shipped baseline image in the repo's simulator
+# sandbox (exec.sh). It never opens a network connection, so the self-test cannot touch a real
+# unit. It recognises what e2e/lib.sh uses: -O check|exit, -N -f -R (the tunnel is a state
+# file), and either a command string or `sh -s` with a script on stdin.
+#
+# Knobs for the self-test (environment): SIMCAT_FAIL=<substring|'*'> makes matching calls fail
+# like an unreachable cat; SIMCAT_SLOW=<substring> [SIMCAT_SLEEP=n] holds one matching call.
+set -uo pipefail
+here=$(cd "$(dirname "$0")" && pwd)
+S=$SIMCAT_STATE; mkdir -p "$S"
+printf '%s\n' "$@" > "${SIMCAT_STATE:-/tmp}/last-ssh-args"   # what the last call asked for: the self-test asserts on it
+op=; n=()
+while [[ $# -gt 0 ]]; do
+  case $1 in
+  -O) op=$2; shift ;;
+  -o|-R|-S|-p|-i|-l) shift ;;
+  -N) op=tunnel ;;
+  -*) ;;
+  *) shift; n=("$@"); break ;;
+  esac
+  shift
+done
+if [[ ${SIMCAT_FAIL:-} == '*' || ( -n ${SIMCAT_FAIL:-} && ${n[*]:-} == *"$SIMCAT_FAIL"* ) ]]; then
+  echo "simcat: unreachable (injected for the self-test)" >&2; exit 255
+fi
+if [[ -n ${SIMCAT_SLOW:-} && ${n[*]:-} == *"$SIMCAT_SLOW"* && ! -e $S/.slowed ]]; then
+  touch "$S/.slowed"
+  echo "simcat: holding this call for ${SIMCAT_SLEEP:-30}s" >&2
+  sleep "${SIMCAT_SLEEP:-30}"
+fi
+case $op in
+  check) if [[ -e $S/tunnel ]]; then exit 0; fi; echo "simcat: no tunnel" >&2; exit 255 ;;
+  exit)  rm -f "$S/tunnel"
+         # the real master takes its sessions with it (logread -f / tail -f followers): so does the stand-in
+         for s in "$S"/sess/*; do [[ -e $s ]] && kill "$(basename "$s")" 2>/dev/null; done; sleep 0.2; rm -rf "$S/sess"; exit 0 ;;
+  tunnel) touch "$S/tunnel"; exit 0 ;;
+esac
+(( ${#n[@]} > 0 )) || exit 0
+mkdir -p "$S/sess"; echo "${n[*]:-}" > "$S/sess/$BASHPID"   # this pid becomes the sandbox's parent (exec.sh drops the note when it ends)
+exec "$here/exec.sh" "${n[@]}"

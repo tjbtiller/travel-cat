@@ -1,0 +1,18 @@
+#!/bin/sh /etc/rc.common
+# travelcat-identity — runtime dirs for the state engine, and the nightly
+# package-index refresh (DESIGN §4.1: list refresh only — nothing ever flashes
+# itself). The identity is applied at config generation by
+# /etc/board.d/90-travelcat-identity; there is nothing to restore here.
+# shellcheck disable=SC2034  # START is read by /etc/rc.common
+START=10
+
+start() {
+  mkdir -p /etc/travelcat /var/run/travelcat/cmd
+
+  # OpenWrt 25.12 packages with apk; there is no opkg.
+  command -v apk >/dev/null 2>&1 && {
+    (crontab -l 2>/dev/null | grep -v -e 'apk update' -e 'tc-blocklist update'
+     echo '17 4 * * * apk update'
+     echo '37 4 * * * /usr/bin/tc-blocklist update') | crontab - || true
+  }
+}

@@ -1,0 +1,40 @@
+#!/bin/sh
+# mode slider (GPIO38, EV_SW) — the physical admin grant (DESIGN §4).
+# This file's NAME is the binding, and it is BTN_0: the image's only button driver is
+# gpio-button-hotplug.ko, which reports a button by the name its button_map gives the DT node's
+# linux,code (BTN_0) — never by the DT label ("mode" is only the GPIO line's consumer name) — and
+# procd's /etc/hotplug.json execs /etc/rc.button/%BUTTON%. A file called "mode" is never run: that
+# is how the slider shipped answering nothing. tools/slider-binding.py reads the name out of the
+# shipped image; tools/simulate-tcstate.sh dispatches through it.
+# procd runs this with ACTION=pressed|released, BUTTON=BTN_0, TYPE=switch, SEEN=<s since the last
+# event). (The module also reports the slider's resting position once, as it loads — in preinit,
+# under hotplug-preinit.json, whose button rule runs only /etc/rc.button/failsafe. So this handler
+# sees the slider only when somebody moves it.)
+# A fresh token lasts 60 s (its mtime is the grant); sliding back cancels it early — except after
+# a FLIP. Pressed and released inside FLIP_S is a slider being flicked, which is a tap: its grant
+# runs the whole 60 s. (Cancelled at once, a flick granted only the fraction of a second the slider
+# was over: a page polling for it missed it, or caught it and had the action it then queued refused
+# by an engine that looked a second later.)
+RUN=/var/run/travelcat
+TOKEN=$RUN/admin.token
+FLIP_S=2
+case "$ACTION" in
+pressed)
+	mkdir -p "$RUN"
+	: > "$TOKEN"
+	chmod 0644 "$TOKEN" 2>/dev/null || :
+	logger -t travelcat-admin "side switch on: admin grant for 60 s" 2>/dev/null || :
+	;;
+released)
+	[ -f "$TOKEN" ] || exit 0   # nothing to cancel: no log line about a grant that never existed
+	# the token's age is how long the slider was held (nothing touches it in between)
+	age=$(( $(date +%s) - $(date -r "$TOKEN" +%s 2>/dev/null || echo 0) ))
+	if [ "$age" -ge 0 ] && [ "$age" -lt "$FLIP_S" ]; then
+		logger -t travelcat-admin "side switch off after a flip: the grant runs its 60 s" 2>/dev/null || :
+	else
+		rm -f "$TOKEN"
+		logger -t travelcat-admin "side switch off: admin grant cancelled" 2>/dev/null || :
+	fi
+	;;
+esac
+exit 0

@@ -1,0 +1,8 @@
+{
+  "travelcat_unit_v1_marker": true,
+  "unit": "A",
+  "cat_name": "PLACEHOLDER-UNIT-A",
+  "ssid": "PLACEHOLDER-SSID-A",
+  "hostname": "unit-a",
+  "accent": "marmalade"
+}
