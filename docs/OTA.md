@@ -406,7 +406,11 @@ end-to-end test (§9) is for, and why the first upstream bump is worth watching 
 ### One-time set-up (host requirements)
 
 1. **Channel.** The repository itself: `tjbtiller/travel-cat` (created 2026-12-18) — the source on
-   its branches, the firmware in its releases. It must stay **public**: devices fetch anonymously,
+   its branches, the firmware in its releases. Since 2026-12-20 the branches carry snapshot
+   commits only: one public commit per publish, whose tree equals the development tip the build
+   was made from (`~/tools/travelcat-gh-push.sh`). A release manifest's `commit` field names the
+   private development commit — GitHub does not carry it, so match published source by tree, not
+   by SHA. It must stay **public**: devices fetch anonymously,
    and the content is what the images hold — no secrets, §4. Or a
    private static host: `TC_OTA_UPLOAD=rsync` + `TC_OTA_RSYNC_DEST`, and `TC_OTA_URL` in the
    images' `ota_url`.
