@@ -155,13 +155,13 @@ tarballs are also built as a fallback path.
 
 ## Status (2026-12-20)
 
-- **Images built (build `202612200106`, commit `7d50061`):** OpenWrt 25.12.6 (`ramips/mt76x8`,
+- **Images built (build `202612202009`, commit `4afcb8e`):** OpenWrt 25.12.6 (`ramips/mt76x8`,
   `cudy_tr1200-v1`, kernel 6.12.112), three sysupgrade artifacts per build (one per identity plus
   generic fallback), 10.69 MiB (11,206,931 B generic; the unit images 11,272,467 B); checksums
   and package list are recorded in [`docs/IMAGE-MANIFEST.md`](docs/IMAGE-MANIFEST.md).
-- **Headless proofs green on build `202612200106` (`7d50061`):** `simulate-firstboot.sh all` GREEN,
-  `simulate-tcstate.sh` 781/781, `simulate-ota.sh` 242/242, `simulate-web.mjs` 330/0;
-  `tools/e2e/selftest-abort.sh` was not re-run for this build (last 50/0 on build `202612190956`).
+- **Headless proofs green on build `202612202009` (`4afcb8e`):** `simulate-firstboot.sh all` GREEN,
+  `simulate-tcstate.sh` 781/781, `simulate-ota.sh` 242/242, `simulate-web.mjs` 330/0,
+  `tools/e2e/selftest-abort.sh` 58/0.
 - **Bench-verified on TR1200 v1 hardware:** flashing and first-boot flow, factory-reset
   identity re-arm, first-boot `travel.cat` DNS behaviour (fixed by restarting dnsmasq), open-AP
   behaviour, firewall/flow-offload configuration, and blocklist memory usage measurements.

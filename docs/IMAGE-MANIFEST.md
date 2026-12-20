@@ -44,7 +44,19 @@ real gift identity and its identity tar was regenerated — both are **local-onl
 (cable flash from this box only; never a GitHub release asset, OTA channel, extras origin or any
 public URL). The public channel carries the generic image only.
 
-**Current build: 2026-12-20 `feat/open-wifi` @ `7d50061`, build_id `202612200106`, image stamp
+**Current build: 2026-12-20 `feat/open-wifi` @ `4afcb8e`, build_id `202612202009`, image stamp
+commit `4afcb8e`** (release `v202612202009`, generic image only). Adds the overlay guard that
+refuses a build whose owner key list has no `ssh-rsa` line (`fea11a5`), and a `tc-extras` that lists
+a bundle with `tar -tvzf` and refuses any member that is not a regular file or directory before it
+extracts anything (`45a9c0d`). Every bundle the extras store serves was listed before this build:
+regular files and directories only, so the guard refuses none of them. Proofs on `4afcb8e`: firstboot
+GREEN, tcstate **781/781**, OTA **242/242**, web **330/0**, e2e selftest **58/0** (restaged:
+baseline `202612202009` / candidate `202612202010`, `BASE_COMMIT` `4afcb8e`, baseline A sha
+`875609f0beb5c749…`, candidate A size 11,272,467). The unit images and identity tars are
+**local-only, never public**; this manifest refresh is committed after the build stamp, so images do
+not embed it.
+
+**Previous build: 2026-12-20 `feat/open-wifi` @ `7d50061`, build_id `202612200106`, image stamp
 commit `7d50061`** — the first public OTA release (`v202612200106`, generic image only). Adds the
 slider's shipped BTN_0 handler and the bench probe that fails a build when a board button has no
 handler (`d1d8b8d`, `91299de`, `80ebc3a`), the extras-channel offers on Home with one-tap
@@ -74,18 +86,18 @@ were last run on build `202612191204` (`6f42c56`); the e2e selftest was not re-r
 
 | File | Bytes | sha256 | What it is |
 |---|---|---|---|
-| `travelcat-25.12.6-unit-A-sysupgrade.bin` | 11272467 | `fecc836333afd4479a5ff906add3c3a957024a720800705766be5a6c6d6fde98` | **Unit A** — owner gift identity in ROM (untracked `identities/unit-A`), open AP, OTA key + version stamp, key-only root posture (RSA owner SSH key, no password), extroot/Tailscale + Library + music + offline-scan/VHT20 + ux fix + extras client + extras runtime hooks + storage resume/yank self-heal + OTA AP-health fix + `keep_identity` + PWA install-row honesty + shared TLS + extra page hook + Software update row on every tier + extras offers + BTN_0 slider handler, re-arms after any reset; **local-only, never public** — cable flash only |
-| `travelcat-25.12.6-unit-B-sysupgrade.bin` | 11272467 | `f81af4afd7e704866169a3d6c0a728074ad1ed1a2fd1a72b680101ff35c32d7e` | **Unit B** — owner gift identity in ROM (untracked `identities/unit-B`), open AP, OTA key + version stamp, key-only root posture (RSA owner SSH key, no password), same feature set as Unit A; **local-only, never public** — cable flash only |
-| `travelcat-25.12.6-unit-generic-sysupgrade.bin` | 11206931 | `0800c9ae05d87d1498c46293016b35350445e049ab6a508e5bc80e32abbf6fea` | **Channel image** (`v202612200106` release asset) — generic public identity in ROM (`Travel Cat` / `Unit A express` / `unit-a` as `unit.conf` + `identity-override.conf`); a kept or flashed `unit.conf` wins over it, so a cat adopting it by OTA keeps its name; OTA key + version stamp |
+| `travelcat-25.12.6-unit-A-sysupgrade.bin` | 11272467 | `875609f0beb5c7497e59f7ea01e1494cb761b896dec5bb2c7455e6fb570f3187` | **Unit A** — owner gift identity in ROM (untracked `identities/unit-A`), open AP, OTA key + version stamp, key-only root posture (RSA owner SSH key, no password), extroot/Tailscale + Library + music + offline-scan/VHT20 + ux fix + extras client + extras runtime hooks + storage resume/yank self-heal + OTA AP-health fix + `keep_identity` + PWA install-row honesty + shared TLS + extra page hook + Software update row on every tier + extras offers + BTN_0 slider handler, re-arms after any reset; **local-only, never public** — cable flash only |
+| `travelcat-25.12.6-unit-B-sysupgrade.bin` | 11272467 | `0ba362a80f3552c614e0d219bd90ff645cc6713af2abe42abcb5faf2b70d7369` | **Unit B** — owner gift identity in ROM (untracked `identities/unit-B`), open AP, OTA key + version stamp, key-only root posture (RSA owner SSH key, no password), same feature set as Unit A; **local-only, never public** — cable flash only |
+| `travelcat-25.12.6-unit-generic-sysupgrade.bin` | 11206931 | `94d5f535ac74d6985333f39ecd9703dad5baaabb3ff6d9358bb66bdafd16b884` | **Channel image** (`v202612202009` release asset) — generic public identity in ROM (`Travel Cat` / `Unit A express` / `unit-a` as `unit.conf` + `identity-override.conf`); a kept or flashed `unit.conf` wins over it, so a cat adopting it by OTA keeps its name; OTA key + version stamp |
 | `travelcat-identity-A.tar.gz` | 281 | `334338b43adb54673299dd83312908cb16a9b60d37c778532311f3bd246e7aa4` | Identity for `sysupgrade -f` onto the generic image (no PSK, no root_password) |
 | `travelcat-identity-B.tar.gz` | 278 | `3d1079003cc1da1fb558d9d7dfa65db64488aa7bd1cdcba2d52d67d3bb34208c` | same (owner gift identity for unit B) — **local-only, never public** |
-| `travelcat-25.12.6-unit-{A,B,generic}-sysupgrade.manifest` | 6866 | `bd13df3fde84e408690281928953f9b48c580d4ea70b2a38d722aa701c822944` | Full package list, 221 packages, identical for all three |
-| `SHA256SUMS` | 851 | `fd09143c597d4e6dad05da2d2b67ce5af70913dd3a5a02ab5bff6e685294120f` | machine-checkable copy of the above (all 8 entries `OK` under `sha256sum -c`) |
+| `travelcat-25.12.6-unit-{A,B,generic}-sysupgrade.manifest` | 6866 | `171bc6330400e4e35bc91ae234ec56fe70a4c6bd52c7692c072432bc95b25760` | Full package list, 221 packages, identical for all three |
+| `SHA256SUMS` | 851 | `3eac77b30c9d302e800d764d87b5258e31e290d300826f71735a30915422bf5b` | machine-checkable copy of the above (all 8 entries `OK` under `sha256sum -c`) |
 
 Baked OTA stamp and key (unit A; B/generic carry the same build_id/commit but no shared identity):
-`/etc/travelcat/version.json` = `{"product":"travel-cat","version":"1.0.0","build_id":202612200106,
-"commit":"7d50061","openwrt":"25.12.6","target":"ramips/mt76x8","profile":"cudy_tr1200-v1",
-"date":"2026-12-20T01:06:40Z"}` (221 B; B stamp date `01:07:13Z`, generic `01:07:45Z`);
+`/etc/travelcat/version.json` = `{"product":"travel-cat","version":"1.0.0","build_id":202612202009,
+"commit":"4afcb8e","openwrt":"25.12.6","target":"ramips/mt76x8","profile":"cudy_tr1200-v1",
+"date":"2026-12-20T20:09:30Z"}` (221 B; B stamp date `20:10:12Z`, generic `20:10:47Z`);
 `/etc/travelcat/ota.pubkey` byte-identical to
 `keys/ota.pubkey` (sha256 `777c144c35e119f95d23ad6e06c80dde848d94fb67fc80bc198291a568332eaa`,
 fingerprint `80c43204c820806d`); `/etc/config/travelcat` `ota_url` =
@@ -108,10 +120,13 @@ There is **no factory image** for this device: the ImageBuilder emits only `squa
 (`make info`: profile `cudy_tr1200-v1`, SupportedDevices `cudy,tr1200-v1 R46`). Stock firmware accepts only
 Cudy-signed files, hence Cudy's own intermediate image for hop 1.
 
-Image layout (all three): kernel 2,124,003 bytes, squashfs at byte 2,124,003 — **9,082,708** (A),
-**9,082,708** (B), **9,082,552** (generic) bytes — padding to 0xab0000, then the JSON metadata
-(`"version":"25.12.6"`, `"revision":"r33311-981c978eff"`, `"board":"cudy_tr1200-v1"`). 10.69 MiB
-(11,206,931 B, generic; the unit images 11,272,467 B) of a 15.5 MiB firmware partition — about
+Image layout (all three): kernel 2,124,003 bytes, squashfs at byte 2,124,003 — **9,082,676** (A),
+**9,082,692** (B), **9,082,520** (generic) bytes — then padding to the next boundary and the JSON
+metadata (275 B: `"version":"25.12.6"`, `"revision":"r33311-981c978eff"`, `"board":"cudy_tr1200-v1"`).
+The boundary is not the same for all three: the generic image's squashfs ends at 11,206,523 and pads
+to **0xab0000** (11,206,656) → 11,206,931 B; each unit image's ends at 11,206,679 (A) / 11,206,695
+(B), past 0xab0000, and pads to **0xac0000** (11,272,192) → 11,272,467 B. 10.69 MiB (generic;
+the unit images 10.75 MiB) of a 15.5 MiB firmware partition — about
 4.8 MiB left for settings and packages.
 
 ## 2. Recipe
@@ -179,7 +194,7 @@ generic image has none):
   -rwxr-xr-x  root/root    1885  /etc/uci-defaults/70-travelcat-migrate
   -rw-r--r--  root/root    1660  /lib/upgrade/keep.d/travelcat
   -rwxr-xr-x  root/root    5547  /usr/bin/tc-blocklist
-  -rwxr-xr-x  root/root   21006  /usr/bin/tc-extras
+  -rwxr-xr-x  root/root    21294  /usr/bin/tc-extras
   -rwxr-xr-x  root/root   33034  /usr/bin/tc-media
   -rwxr-xr-x  root/root   23431  /usr/bin/tc-ota
   -rwxr-xr-x  root/root   69818  /usr/bin/tc-state
@@ -639,6 +654,6 @@ tools/build-image.sh all         # ImageBuilder (downloaded + sha256-checked on 
 tools/simulate-firstboot.sh all  # the proof in §5: 407 pass
 tools/simulate-tcstate.sh        # the engine + extroot/Tailscale/Library/extras channel + extras hooks, on the image's own userland: 781 checks
 tools/simulate-ota.sh            # updater on the image's own userland against a mock channel: 242 pass
-tools/e2e/selftest-abort.sh      # OTA bench harness self-test (no hardware): 50 pass (baseline 202612190956 / candidate 202612190957; not re-run for 202612191204)
+tools/e2e/selftest-abort.sh      # OTA bench harness self-test (no hardware): 58 pass (baseline 202612202009 / candidate 202612202010; needs a clean worktree, TC_E2E_WORKTREE)
 node tools/simulate-web.mjs      # PWA onboarding/protection/VPN/admin/AP password/storage/Tailscale/Library/music/ux fixes + install-row platform honesty + extras offers (headless Chrome + CDP): 330 checks
 ```
