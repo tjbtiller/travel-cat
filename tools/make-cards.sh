@@ -5,6 +5,9 @@
 # (WIFI:T:nopass;S:<ssid>;;) and the card carries no password.
 # Reads identities/unit-{A,B}.json (gitignored; generated at flash time).
 # Output goes to build/cards/ (gitignored) — real SSIDs never enter git.
+# The card names no phone brand (any phone's camera joins the WIFI QR and opens the
+# guide) and ends with who to ask: the identity's `support` contact, written by the
+# owner (tools/gen-identity.sh --support-a), or "the person who gave you Travel Cat".
 # Needs: qrencode, rsvg-convert, jq.
 #
 # Usage: tools/make-cards.sh [unit-A|unit-B|all]
@@ -35,13 +38,15 @@ fit_size() { # fit_size <text> <desired_mm> <max_width_mm>
 card() {
   local id=$1
   local json="identities/unit-$id.json" svg="$OUT/unit-$id.svg" pdf="$OUT/unit-$id.pdf"
-  local ssid catname accent
+  local ssid catname accent support
   ssid=$(jq -r .ssid "$json"); catname=$(jq -r .cat_name "$json"); accent=$(jq -r .accent "$json")
+  support=$(jq -r '.support // empty' "$json")
   [[ -n $ssid && $ssid != PLACEHOLDER* && -n $catname && $catname != PLACEHOLDER* ]] \
     || { echo "skip $id: identity not generated yet"; return; }
   local ssid_x cat_x
   ssid_x=$(printf '%s' "$ssid" | xml_escape)
   cat_x=$(printf '%s' "$catname" | xml_escape)
+  contact_x=$(printf '%s' "Questions? ${support:-Ask the person who gave you Travel Cat.}" | xml_escape)
 
   local accent_hex="#E08A3C"
   [[ $accent == honey ]] && accent_hex="#E7B23C"
@@ -58,6 +63,7 @@ card() {
   local ssid_size hint_size
   ssid_size=$(fit_size "$ssid" 5.2 48)
   hint_size=$(fit_size "plug in → join $ssid →" 4.0 84)
+  contact_size=$(fit_size "$contact_x" 3.6 85)
 
   cat > "$svg" <<EOF
 <svg xmlns="http://www.w3.org/2000/svg" width="105mm" height="148mm" viewBox="0 0 105 148">
@@ -70,7 +76,7 @@ card() {
   <text x="10" y="35.5" font-size="4.8" font-family="DejaVu Sans, sans-serif" font-weight="700" fill="#26221B">1 · Join my wifi</text>
   $wifi_qr
   <g font-family="DejaVu Sans, sans-serif" fill="#26221B">
-    <text x="49" y="46" font-size="4.2">Point your iPhone</text>
+    <text x="49" y="46" font-size="4.2">Point your phone's</text>
     <text x="49" y="51.5" font-size="4.2">camera here.</text>
     <text x="49" y="59" font-size="4.0">It joins by itself.</text>
     <text x="49" y="68.5" font-size="3.2" fill="#8A8175">Network</text>
@@ -81,17 +87,18 @@ card() {
   <text x="10" y="94" font-size="4.8" font-family="DejaVu Sans, sans-serif" font-weight="700" fill="#26221B">2 · Set me up</text>
   $url_qr
   <g font-family="DejaVu Sans, sans-serif" fill="#26221B">
-    <text x="41" y="104" font-size="3.9">After joining, open camera</text>
-    <text x="41" y="109.5" font-size="3.9">and scan: it opens the setup</text>
-    <text x="41" y="115" font-size="3.9">guide in Safari.</text>
+    <text x="41" y="104" font-size="3.9">After joining, scan with</text>
+    <text x="41" y="109.5" font-size="3.9">your camera: it opens the</text>
+    <text x="41" y="115" font-size="3.9">setup guide.</text>
     <text x="41" y="122" font-size="4.6" font-weight="700">http://travel.cat</text>
   </g>
 
   <g font-family="DejaVu Sans, sans-serif" fill="#26221B" text-anchor="middle">
-    <text x="52.5" y="130" font-size="$hint_size">plug in → join $ssid_x →</text>
-    <text x="52.5" y="136" font-size="$hint_size">open http://travel.cat → add to home screen</text>
+    <text x="52.5" y="128.5" font-size="$hint_size">plug in → join $ssid_x →</text>
+    <text x="52.5" y="133.8" font-size="$hint_size">open http://travel.cat → add to home screen</text>
+    <text x="52.5" y="139" font-size="$contact_size">$contact_x</text>
   </g>
-  <text x="52.5" y="144" text-anchor="middle" font-size="2.7" font-family="DejaVu Sans, sans-serif" fill="#8A8175">works with iPhone · battery-free · any USB-C charger powers it</text>
+  <text x="52.5" y="144" text-anchor="middle" font-size="2.7" font-family="DejaVu Sans, sans-serif" fill="#8A8175">works with any phone · battery-free · any USB-C charger powers it</text>
 </svg>
 EOF
   rsvg-convert -f pdf -o "$pdf" "$svg"

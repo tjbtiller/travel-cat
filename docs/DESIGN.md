@@ -37,6 +37,7 @@ even traveling together.
 | Hostname | `cat-a` | `cat-b` |
 | mDNS/PWA name | travel.cat (both) | travel.cat (both) |
 | Wi-Fi security | **open** — no password (users can set their own later) | same |
+| Who to ask (`support`) | the owner's own text ("<name> · call or text <number>"), or empty | same |
 
 ### 1.1 Identity-injection mechanism
 
@@ -120,13 +121,25 @@ new password (or none) and reopen `travel.cat`; the revision clears pending only
 after the engine truth lands. `20-travelcat-identity` preserves a valid user-set
 `psk2` + key across hotplug/reboot/OTA instead of forcing it back to open.
 
+*Who to ask (implemented 2026-12-20):* the identity carries a **support contact** — one line of the
+owner's text, given once at `tools/gen-identity.sh --support-a "…"` in the form `<name> · call or
+text <number>` — the tool refuses an instruction or a bare number, because every surface shows the
+contact after *Ask* — and living only in the gitignored
+identity files (`support` in `unit.json`, `TC_SUPPORT` in `unit.conf`). Every dead end names it: the
+card's `Questions?` line, Settings → About this Travel Cat (§5), and the updater's three sentences
+that need a person (§4.1). With no contact the app says "the person who gave you Travel Cat" — true
+of every cat, and the default a public-identity image always carries, because that image is
+uploaded and who to ask is the owner's own name and number.
+
 ### 1.2 QR setup-card pipeline (summary — full spec in setup-card.md)
 
 `tools/make-cards.sh` consumes the identity files and emits, per unit: an open-network
 `WIFI:` QR (`WIFI:T:nopass;S:<ssid>;;` — iOS camera joins natively, ZXing format,
 RESEARCH §5), a `http://travel.cat` QR, and
 an A6-printable SVG card (front: cat + names; back: QRs + one-line help). Pixel polish
-comes after the hardware lands; the layout and pipeline exist today.
+comes after the hardware lands; the layout and pipeline exist today. The card names no phone
+brand (any phone's camera joins and opens the guide) and ends with `Questions? <support contact>`
+(§1.1, who to ask).
 
 ### 1.3 The `travel.cat` name (no IP typing)
 
@@ -179,6 +192,13 @@ within seconds of signing in), and every 60 s
 while ONLINE too — a redirect after a portal session expires is PORTAL again, a lost lease is
 ASSOCIATED. A probe that does not complete (timeout, no DNS) is believed on the second
 consecutive miss only; no path skips ASSOCIATED.
+
+*A wired uplink (2026-12-20):* the stock `wan` interface, up with a default route — the hotel's
+network cable in the WAN port — stands in for a station that has no lease: link and lease are
+there, and the same probe judges it (ONLINE, PORTAL with that network's own sign-in page, or
+ASSOCIATED with no internet). No Wi-Fi network is named (`uplink_ssid` is null) and the app says
+"by cable". A leased station still decides whenever one exists. Before this the internet worked
+while the app said "Not connected".
 
 The PWA shows a **"Finish sign-in"** card in PORTAL state that opens `portal_url` in a
 new tab (hotel portals need their own page; iOS may open its CNA mini-browser during
@@ -443,7 +463,13 @@ free, 580 MHz single core; measured on unit A):
 - **ntp + timezone:** sysntpd client enabled, DHCP time info accepted; timezone is set
   **from the user's browser** during the walkthrough (`Intl.DateTimeFormat().resolvedOptions().timeZone`
   → `system.@system[0].zonename`/`timezone` mapping table) — no geo-IP needed, works
-  in airplane mode.
+  in airplane mode. Until that step exists the image sets a zone of its own (2026-12-20):
+  `70-travelcat-migrate` (schema 3) replaces the stock `GMT0` (and drops the stock
+  `zonename 'UTC'`, which a later image with zoneinfo aboard would follow instead) with US Mountain time as a POSIX
+  rule, `MST7MDT,M3.2.0,M11.1.0` — the image carries no zoneinfo package, so there is no
+  `zonename` — once, at the first boot of a new ROM, and never touches a zone set afterwards.
+  Before it the "quiet hour" and every cron line ran on UTC: 03:00 UTC is the evening in the
+  United States (docs/OTA.md §3.1).
 
 ### 4.1 Update policy — "it updates itself, and never makes things worse"
 
@@ -521,6 +547,16 @@ and shows a "you can always come back" note).
   action, and Home VPN correlates `vpn.import` via the returned `request_id` /
   `vpn.action` busy → done/error instead of guessing from profile lists.
 - Show me around again (walkthrough replay)
+- **About this Travel Cat** (2026-12-20), the last group of Settings on every tier: the version
+  (by name, then when it was built, in the phone's time zone) and **who to ask** — the identity's
+  support contact, or "the person who gave you Travel Cat"; with a contact, *Given by* shows it too
+- **A next step where a recipient used to be stuck** (2026-12-20): a picker that opens empty looks
+  for networks by itself — at most once a minute, remembered on the phone, and never from behind
+  the walkthrough, where its warning would be out of sight — and says the phone may
+  reconnect briefly, because the scan knocks it off the cat's Wi-Fi; the button is *Look again*. A
+  cat that cannot be reached gets "Make sure your phone is connected to <cat>'s Wi-Fi" after about
+  ten seconds; *Connected, but quiet* offers *Pick a network* after about twenty; a join that fails
+  says it may be the password, or a sign-in or security type the cat cannot use
 
 **Simple** also shows Settings → **Wi-Fi password** (open → WPA2-PSK on both bands,
 validate, confirm, change, or revert to open) with link-drop-safe pending + rejoin
@@ -647,6 +683,10 @@ STEP 5 — celebrate
          `#row-install` hides once standalone/installed.)
 ```
 
+(2026-12-20) STEP 5 also says, for as long as the cat's own Wi-Fi is open — and never again
+once a password is on: "Travel Cat's Wi-Fi has no password, so anyone nearby can use it. To add
+one later: Settings → Wi-Fi password." The walkthrough never said so before.
+
 **Failure-path wireframe (no networks found / wrong PSK / portal):** same card layout,
 single amber note + one retry button; never a red wall of error text. The cat looks
 "concerned" (ear tilt) — personality carries the error, not stack language.
@@ -753,6 +793,27 @@ single amber note + one retry button; never a red wall of error text. The cat lo
     offer "Install app", flip the row to "One tap — right here", and run the real
     install on a tap. That proves the in-app wiring and the LAN-host install on real
     hardware before any router-side work.
+- **The Library's files, per origin (2026-12-20):** media is served by tc-media's lighttpd on
+  another port of the address the page itself was opened at (`MEDIA_PORT` in `app.js`): `:8081`
+  over http — `http://travel.cat:8081`, or the LAN address when that carried the page — and
+  `:8082` over TLS for the app on its trusted https address, because a secure page never loads
+  plain-http media and the cat's certificate answers for that name alone. lighttpd reads the same
+  pair uhttpd does (`ssl.pemfile` + `ssl.privkey`, where they lie, before it drops to `http`: no
+  copy of the key), through `lighttpd-mod-mbedtls` (18 KB; its three mbedtls libraries were
+  already in the image — of lighttpd's TLS modules the only one that brings no library of its
+  own). `tc-tls configure` — a pushed pair, a renewal — has a running lighttpd take it up. The
+  listener is written only for a pair `tc-tls verify` has matched — both files there, and the
+  certificate made for this key — and should lighttpd still go down on a pair (1.4.85 exits on
+  one it cannot load), `tc-media` writes the config once more without the listener and starts it
+  again: that pair gets none until it changes, and the plain listener on `:8081` never dies with it.
+  The CSP lists exactly those three origins for `img-src`, `media-src`, `frame-src` and `connect-src`.
+  Hidden files on the stick — `.travelcat/` with its staged uploads and database, any dot-path — are refused
+  with 403 on both listeners. The rule's pattern is written without a backslash (`(^|/)[.]`): lighttpd 1.4.85's
+  parser does not fold a doubled one, so the earlier pattern reached the regex engine as a literal backslash and
+  never matched — the simulator now asks the image's own lighttpd for those paths on both listeners.
+  Before this the app asked its own origin, where nothing serves media, so photos, tracks and
+  videos worked only at `http://travel.cat`; the simulator never saw it because it ran on
+  localhost, and the frame that previews a text file was CSP-blocked on every origin.
 - **iOS overlays & keyboard (2026-12-18 fix):** walkthrough and bottom-sheet overlays are
   pinned to `window.visualViewport` height/offsetTop via a live CSSOM `:root` rule
   (`--tc-vvh`/`--tc-vvo`, no inline styles), synced on resize/orientation/visualViewport
@@ -778,6 +839,8 @@ single amber note + one retry button; never a red wall of error text. The cat lo
   retried, a lost `network.join` POST is retried while the UI keeps the Connecting… card, and
   a stale state answer can no longer bounce the user back to setup. Foreground polling is
   1.5 s (1 s while joining/pending).
+  The state answer also carries `support`, the identity's support contact (§1.1), `null` when the
+  owner wrote none (2026-12-20; tc-api reads it from `unit.json`).
   *Net-protect additions (2026-12-18):* state.json gains `uplink_trusted`,
   `protection` (strict|lenient|paused), `saved_networks[]` ({ssid,trusted,current}),
   `blocklist` ({active,source,entries}), `vpn` ({connected,busy,error,active,

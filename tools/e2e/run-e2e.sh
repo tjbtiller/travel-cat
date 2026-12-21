@@ -271,9 +271,12 @@ after)
   ck "the cat came back on the candidate" "$(af build)" "$CAND"
   ck "…the build changed from the pre-install baseline" "$([[ $(bi build) != "$CAND" ]] && echo changed || echo same)" changed
   ck "…same tree, same name (only the build is newer)" "$(af commit)/$(af version)" "$(bi commit)/$(bi version)"
-  for k in hostname ssid2 ssid5 enc lan unit dns_profile tier family_name walkthrough_done led_night ota_auto ota_channel ota_hour ota_url schema uplinks sta_ifaces sta_ssid psk_digest root_digest shadow_set; do
+  # schema is not a setting but the migration stamp (70-travelcat-migrate): a release with a migration is
+  # SUPPOSED to move it — checked on its own, forward only, right below
+  for k in hostname ssid2 ssid5 enc lan unit dns_profile tier family_name walkthrough_done led_night ota_auto ota_channel ota_hour ota_url uplinks sta_ifaces sta_ssid psk_digest root_digest shadow_set; do
     ck "kept: $k" "$(af "$k")" "$(bi "$k")"
   done
+  ck "moved with the candidate, never back: schema (the migration stamp)" "$(awk -v a="$(af schema)" -v b="$(bi schema)" 'BEGIN { print (a + 0 >= b + 0) ? "forward" : "back" }')" forward
   ck "root ssh carries exactly the owner key list the bench tree bakes" \
      "$(cmp -s <(dssh 'cat /etc/dropbear/authorized_keys') "$WT/files/etc/travelcat/owner-ssh.pubkey" && echo same || echo differs)" same
   owner_login

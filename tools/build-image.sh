@@ -47,7 +47,11 @@ PROFILE=cudy_tr1200-v1
 # libffmpeg cannot pull libffmpeg-full). All baked into ROM, started only by tc-media.
 # lighttpd-mod-auth + -authn_file: the generated conf loads mod_auth/mod_authn_file (WebDAV writes
 # need the family password); without them lighttpd refuses to start at all (bench session 15).
-PACKAGES="travelmate https-dns-proxy jq curl uhttpd uhttpd-mod-ubus luci luci-app-travelmate luci-app-https-dns-proxy wireguard-tools kmod-wireguard block-mount e2fsprogs kmod-usb-storage kmod-usb-storage-uas kmod-fs-ext4 kmod-tun sfdisk ksmbd-server kmod-fs-ksmbd wsdd2 lighttpd lighttpd-mod-auth lighttpd-mod-authn_file lighttpd-mod-webdav_min minidlna libffmpeg-mini-any"
+# lighttpd-mod-mbedtls (18,310 B apk / 37,739 B installed; the three mbedtls libraries it links are
+# already in the image through libmbedtls21): the Library's TLS listener (docs/DESIGN.md §install).
+# Of lighttpd's TLS modules it is the only one that brings no library of its own: -openssl needs
+# libopenssl3 (1.76 MB apk, 4.58 MB installed), and -gnutls, -nss and -wolfssl each need their own.
+PACKAGES="travelmate https-dns-proxy jq curl uhttpd uhttpd-mod-ubus luci luci-app-travelmate luci-app-https-dns-proxy wireguard-tools kmod-wireguard block-mount e2fsprogs kmod-usb-storage kmod-usb-storage-uas kmod-fs-ext4 kmod-tun sfdisk ksmbd-server kmod-fs-ksmbd wsdd2 lighttpd lighttpd-mod-auth lighttpd-mod-authn_file lighttpd-mod-mbedtls lighttpd-mod-webdav_min minidlna libffmpeg-mini-any"
 
 BASE="https://downloads.openwrt.org/releases/$OPENWRT/targets/$TARGET"
 IB_FILE="openwrt-imagebuilder-$OPENWRT-ramips-mt76x8.Linux-x86_64.tar.zst"
@@ -77,6 +81,11 @@ public_identity_values() {   # <A|B> -> PI_CAT/PI_SSID/PI_HOST/PI_ACCENT (accent
     B) PI_SSID="Unit B express"; PI_HOST="unit-b"; PI_ACCENT="honey" ;;
     *) echo "no public identity for unit '$unit'" >&2; return 1 ;;
   esac
+  # No support contact in a public-identity build: that image is uploaded, and who to ask is the
+  # owner's own name and number. A cat keeps its real unit.conf/unit.json across an upgrade to it
+  # (keep.d/travelcat), so a named cat stays named; an unnamed one says "the person who gave you
+  # Travel Cat" (docs/DESIGN.md §5).
+  PI_SUPPORT=""
   if [ -s "identities/unit-$unit.json" ]; then
     accent=$(jq -r '.accent // empty' "identities/unit-$unit.json" 2>/dev/null || true)
     [ -z "$accent" ] || PI_ACCENT=$accent
@@ -114,16 +123,17 @@ stage_overlay() {
     public_identity_values "$unit"
     # The generic public identity plus a plain fallback override read first by the identity
     # hooks; an existing/kept unit.conf wins over it. Local identities/ stay real.
-    printf "TC_UNIT=%s\nTC_CAT_NAME='%s'\nTC_SSID='%s'\nTC_HOSTNAME='%s'\n" \
-      "$unit" "$PI_CAT" "$PI_SSID" "$PI_HOST" > "$dir/etc/travelcat/unit.conf"
+    printf "TC_UNIT=%s\nTC_CAT_NAME='%s'\nTC_SSID='%s'\nTC_HOSTNAME='%s'\nTC_SUPPORT='%s'\n" \
+      "$unit" "$PI_CAT" "$PI_SSID" "$PI_HOST" "$PI_SUPPORT" > "$dir/etc/travelcat/unit.conf"
     {
       echo "# public-identity build override fallback (read before unit.conf; a kept unit.conf wins)"
-      printf "TC_UNIT=%s\nTC_CAT_NAME='%s'\nTC_SSID='%s'\nTC_HOSTNAME='%s'\n" \
-        "$unit" "$PI_CAT" "$PI_SSID" "$PI_HOST"
+      printf "TC_UNIT=%s\nTC_CAT_NAME='%s'\nTC_SSID='%s'\nTC_HOSTNAME='%s'\nTC_SUPPORT='%s'\n" \
+        "$unit" "$PI_CAT" "$PI_SSID" "$PI_HOST" "$PI_SUPPORT"
     } > "$dir/etc/travelcat/identity-override.conf"
     jq -n --arg unit "$unit" --arg cat "$PI_CAT" --arg ssid "$PI_SSID" --arg host "$PI_HOST" --arg accent "$PI_ACCENT" \
-      '{travelcat_unit_v1_marker: true, unit: $unit, cat_name: $cat, ssid: $ssid, hostname: $host, accent: $accent}' \
-      > "$dir/etc/travelcat/unit.json"
+      --arg support "$PI_SUPPORT" \
+      '{travelcat_unit_v1_marker: true, unit: $unit, cat_name: $cat, ssid: $ssid, hostname: $host, accent: $accent,
+        support: $support}' > "$dir/etc/travelcat/unit.json"
     chmod 600 "$dir/etc/travelcat/unit.conf" "$dir/etc/travelcat/unit.json" "$dir/etc/travelcat/identity-override.conf"
   else
     install -m 600 "identities/unit-$unit.conf" "$dir/etc/travelcat/unit.conf"

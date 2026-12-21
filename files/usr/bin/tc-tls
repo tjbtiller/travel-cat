@@ -14,11 +14,16 @@
 # strictly newer with time left. Anything else is left exactly as it was — a cert for another key
 # (a rotation nobody pushed here) above all, so https goes on working on the pair the cat has.
 #
+# The pair has a second reader: tc-media gives lighttpd a TLS listener on it for the Library's files
+# (a page on the trusted https address can load them over TLS only), reading the same two files.
+#
 # Plain http on :80 is never touched: it stays the always-working fallback, and nothing redirects
 # to it or away from it.
 #
 #   tc-tls configure   make uhttpd match the cat: a complete pair -> https on :443; no pair -> https off
 #   tc-tls status      "active" or "unprovisioned", then the two files' modes and sizes
+#   tc-tls verify      exit 0 when a complete pair is here and its certificate is for this key: what anything
+#                      that would serve the pair asks first (tc-media, before lighttpd gets a TLS listener on it)
 TLS_DIR=/etc/travelcat/tls
 TLS_CERT=$TLS_DIR/fullchain.pem
 TLS_KEY=$TLS_DIR/privkey.pem
@@ -119,16 +124,22 @@ configure() {
 	uci commit uhttpd
 	# first boot of a ROM: uhttpd is not up yet and starts on this config; after a push: it is
 	pidof uhttpd >/dev/null 2>&1 && /etc/init.d/uhttpd reload
+	# The Library's media server reads the same pair, for the app's https address (tc-media): while
+	# lighttpd is serving, a pair that arrived, left or was renewed is taken up now — listener,
+	# certificate and key — instead of at the next boot. The marker is tc-media's "lighttpd is serving".
+	[ -f /var/run/travelcat/media.svc/lighttpd ] && /usr/bin/tc-media sync
 	if pair_present; then echo "tc-tls: https on — uhttpd serves $TLS_CERT"
 	else echo "tc-tls: no cert pair in $TLS_DIR — https off, http :80 serves the PWA (tools/tls-push.sh)" >&2; fi
 }
 
 case "${1:-}" in
 	configure) configure ;;
+	verify)   # a pair lighttpd cannot load makes it exit, taking the plain listener with it: asked before that can happen
+		pair_present && same_key "$TLS_CERT" "$TLS_KEY" ;;
 	status)
 		if pair_present; then echo active; else echo unprovisioned; fi
 		ls -l "$TLS_DIR" 2>/dev/null | tail -n +2 | awk '{print $1, $5, $NF}'
 		;;
 	*)
-		echo "usage: tc-tls configure|status" >&2; exit 2 ;;
+		echo "usage: tc-tls configure|status|verify" >&2; exit 2 ;;
 esac

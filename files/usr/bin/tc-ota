@@ -107,6 +107,11 @@ cur_json() {   # the running image's stamp; an image without one predates the up
 	jq -c '{version, build_id, openwrt, commit}' "$VERSION" 2>/dev/null || echo '{"version":null,"build_id":0,"openwrt":null,"commit":null}'
 }
 unit_id() { jq -r '.unit // empty' "$UNIT" 2>/dev/null; }
+who_to_ask() {   # the person the recipient asks (docs/DESIGN.md §5): whoever the identity's support contact
+	local s      # names — the owner's own text — and otherwise the one person who is always true
+	s=$(jq -r '.support // ""' "$UNIT" 2>/dev/null)
+	printf '%s' "${s:-the person who gave you Travel Cat}"
+}
 board() { cat /tmp/sysinfo/board_name 2>/dev/null; }
 
 # ---- the status the PWA reads ----------------------------------------------------------------------------
@@ -176,15 +181,15 @@ problem_for() {   # one calm sentence per outcome; the PWA shows it as it is
 	case $1 in
 	unsigned|insecure) echo "The update channel did not pass its security check. Nothing was changed." ;;
 	malformed|board) echo "The update channel answered with something this cat cannot use. Nothing was changed." ;;
-	too-old) echo "This cat is too far behind to update itself. An admin will update it by cable." ;;
+	too-old) echo "This cat is too far behind to update itself. Ask $(who_to_ask) to update it for you." ;;
 	blocked) echo "That update was withdrawn. This cat stays on the previous version until a newer one arrives." ;;
 	image) echo "The update file did not match what was signed. Nothing was changed." ;;
 	validator) echo "This cat cannot take that update. Nothing was changed." ;;
 	space) echo "Not enough free memory to update right now. Nothing was changed." ;;
-	unsupported) echo "This cat has no identity, so it cannot update itself." ;;
+	unsupported) echo "This cat cannot update itself. Ask $(who_to_ask) to update it for you." ;;
 	nostart) echo "The update could not start. Nothing was changed." ;;
-	unfinished) echo "The update did not finish. This cat needs an admin." ;;
-	rolledback) echo "The new version did not settle, so this cat went back to the previous one." ;;
+	unfinished) echo "The update did not finish. Ask $(who_to_ask) for help." ;;
+	rolledback) echo "Travel Cat went back to its previous version because the update did not work well here. Everything is working as before — there is nothing for you to do." ;;
 	*) echo "" ;;
 	esac
 }

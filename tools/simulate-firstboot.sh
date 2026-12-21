@@ -15,6 +15,7 @@
 #   tools/simulate-firstboot.sh http <image.bin>                     boot, then serve it with its own uhttpd
 #   tools/simulate-firstboot.sh ownerlogin [image.bin...]            its own dropbear, logged into per owner key type
 #   tools/simulate-firstboot.sh public-identity                      stage-only normal vs public-identity overlays + boot both
+#   tools/simulate-firstboot.sh identity-tool                        gen-identity.sh's own rules for a support contact
 #   tools/simulate-firstboot.sh all                                  everything, on images/ as built
 #   (generic = the channel image: public identity in ROM; plus its identity-tar and no-identity cases)
 #
@@ -69,6 +70,16 @@ extract_rootfs() {  # <image> <dest>
   # creating device nodes is the only thing that fails for a non-root unsquashfs
   unsquashfs -q -no-xattrs -d "$2" -o "$(sqfs_offset "$1")" "$1" >/dev/null 2>&1 || true
   [ -x "$2/bin/busybox" ] || { echo "extract failed: $1" >&2; exit 1; }
+  # TRAVELCAT_SIM_PACKAGES=<dir> unpacks the feed packages in it (*.apk) into the root as the next build would
+  # carry them: for proving, on an image that predates a package, what that package will do. apk v3 unpacks them
+  # (TRAVELCAT_SIM_APK, default the ImageBuilder's staging_dir/host/bin/apk); dependencies are not checked —
+  # they are the image's.
+  if [ -n "${TRAVELCAT_SIM_PACKAGES:-}" ]; then
+    local apk=${TRAVELCAT_SIM_APK:-$PWD/imagebuilder/ib/staging_dir/host/bin/apk} pkgs
+    pkgs=("$TRAVELCAT_SIM_PACKAGES"/*.apk)
+    [ -x "$apk" ] && [ -e "${pkgs[0]}" ] || { echo "TRAVELCAT_SIM_PACKAGES needs *.apk files in it and apk v3 at TRAVELCAT_SIM_APK ($apk)" >&2; exit 1; }
+    "$apk" extract --allow-untrusted --destination "$2" "${pkgs[@]}" >/dev/null
+  fi
 }
 
 prepare_inputs() {
@@ -125,10 +136,17 @@ EOF
 
 guest_boot() {  # first boot; $1 = identity tar to unpack first (stage2 of `sysupgrade -f`), or empty.
                 # $2 = key | keyless, or empty for what the image's identity class promises: a public-identity
-                # image (identity-override.conf in ROM) carries no TLS key, a real-identity one carries the pair
+                # image (identity-override.conf in ROM) carries no TLS key, a real-identity one carries the pair.
+                # $3 = 1 when the root under test carries THIS tree's files/ (the staged overlay, or an image built
+                # from it): the clock and schema checks are enforced. 0 = an image as built before them — said, not
+                # failed; tcstate's and ota's staging, which overlay this tree, are where those checks are made.
+                # $4 = 1 when the image's OWN tc-media loads mod_mbedtls (the Library's TLS listener), so the image
+                # must carry that module: an image is judged whole. 0 = not this image's to prove.
   guest_lib
   echo "IDENTITY='$1'"
   echo "TLS_WANT='${2:-}'"
+  echo "ENFORCE_CLOCK='${3:-0}'"
+  echo "ROM_TLS='${4:-0}'"
   cat <<'EOF'
 newroot
 [ -s /etc/travelcat/unit.conf ] && ROM_ID=yes || ROM_ID=no
@@ -228,7 +246,35 @@ fi
 ck "firewall lets LAN reach 443" "$(uci -q get firewall.allow_travelcat_https.src)/$(uci -q get firewall.allow_travelcat_https.dest_port)/$(uci -q get firewall.allow_travelcat_https.target)" "lan/443/ACCEPT"
 ck "60-travelcat-identity consumed" "$([ -e /etc/uci-defaults/60-travelcat-identity ] && echo present || echo removed)" removed
 ck "70-travelcat-migrate consumed" "$([ -e /etc/uci-defaults/70-travelcat-migrate ] && echo present || echo removed)" removed
-ck "travelcat schema stamp" "$(uci -q get travelcat.config.schema)" 2
+# The clock (docs/OTA.md §3.1): every cron line and the quiet hour are read in this zone, so it must not be the
+# stock UTC. A POSIX rule, not a zonename: the image carries no zoneinfo package. /etc/init.d/system copies the
+# rule to /tmp/TZ at every boot and every process reads it through /etc/TZ — so the proof uses the image's own
+# date, exactly as cron's jobs and tc-ota will, after doing what that init script does with the rule.
+if [ "$ENFORCE_CLOCK" = 1 ]; then
+ck "travelcat schema stamp" "$(uci -q get travelcat.config.schema)" 3
+ck "the cat's clock is US Mountain time: a POSIX rule with its daylight-saving dates" "$(uci -q get system.@system[0].timezone)" "MST7MDT,M3.2.0,M11.1.0"
+ck "…with nothing left to overrule it: the stock zonename 'UTC' is gone (/etc/init.d/system follows a zonename whose zoneinfo file exists)" "$(uci -q get system.@system[0].zonename)" ""
+else
+echo "  NOTE the clock is this image's own, from before the zone and schema 3 (docs/OTA.md §3.1): with this tree's files/ staged over it, tools/simulate-tcstate.sh and tools/simulate-ota.sh make those checks"
+fi
+ck "the image's own system init hands the rule to every process (/tmp/TZ, read through /etc/TZ)" "$(sed -n 's/^[[:space:]]*\(echo "\$timezone" > \/tmp\/TZ\).*$/found/p' /etc/init.d/system)" found
+ck "/etc/TZ leads to it" "$(readlink /etc/TZ)" /tmp/TZ
+echo "$(uci -q get system.@system[0].timezone)" > /tmp/TZ
+lh=$(date +%H); uh=$(date -u +%H); lh=${lh#0}; uh=${uh#0}
+case "$(date +%Z)/$(( (lh - uh + 24) % 24 ))" in MST/17|MDT/18) tz=yes ;; *) tz=no ;; esac
+[ "$ENFORCE_CLOCK" = 1 ] && ck "the image's own date keeps that zone now (MST or MDT: 7 or 6 hours behind UTC)" "$tz" yes
+dst() { TZ='MST7MDT,M3.2.0,M11.1.0' date -d "@$1" +%Z 2>/dev/null; }   # noon UTC on 15 Jan / 1 Jul / 2 Nov 2026
+ck "the image's own date reads the rule: standard in January, saving in July, standard again in November" "$(dst 1768478400)/$(dst 1782907200)/$(dst 1793620800)" "MST/MDT/MST"
+ck "the image carries no zoneinfo package, so the rule is the whole zone (with one, a zonename could be set)" "$([ -d /usr/share/zoneinfo ] && echo present || echo absent)" absent
+# the Library's TLS listener (docs/DESIGN.md §install): its module is a package of the image, so the image is
+# judged whole — the image's own tc-media loads it, and then the module has to be there
+if [ -f /usr/lib/lighttpd/mod_mbedtls.so ]; then
+  ck "the image carries lighttpd's TLS module (the Library's files for the https app)" yes yes
+elif [ "$ROM_TLS" = 1 ]; then
+  ck "the image's tc-media loads mod_mbedtls, and the module is in the image" "missing: lighttpd-mod-mbedtls is not in PACKAGES" yes
+else
+  echo "  NOTE the Library's TLS listener is not proved on this image: it predates lighttpd-mod-mbedtls (tools/build-image.sh PACKAGES), and only this tree's files/ are staged over it"
+fi
 ck "61-travelcat-net consumed" "$([ -e /etc/uci-defaults/61-travelcat-net ] && echo present || echo removed)" removed
 ck "63-travelcat-root consumed" "$([ -e /etc/uci-defaults/63-travelcat-root ] && echo present || echo removed)" removed
 ck "no root password: the blank field is now a lock token" "$(awk -F: '$1 == "root" { print ($2 == "" ? "blank" : $2); exit }' /etc/shadow)" '*travelcat-key-only'
@@ -270,6 +316,7 @@ if [ "$MODE" = identity ]; then
   ck "state cat name"  "$(echo "$s" | jq -r .cat)" "$TC_CAT_NAME"
   ck "state hostname"  "$(echo "$s" | jq -r .hostname)" "$TC_HOSTNAME"
 fi
+ck "state names who to ask: the identity's support contact, exactly as the identity carries it (null for a stock image)" "$(echo "$s" | jq -c '.support')" "$(jq -c '.support // null' /etc/travelcat/unit.json 2>/dev/null || echo null)"
 ck "state dns/tier defaults" "$(echo "$s" | jq -r '"\(.dns_profile)/\(.tier)"')" adguard/simple
 ck "state storage defaults (no stick, not configured)" "$(echo "$s" | jq -r '"\(.storage.present)/\(.storage.extroot.state)/\(.storage.extroot.configured)/\(.storage.extras.tailscale.state)"')" "false/none/false/not_installed"
 ck "first boot runs no storage action" "$([ -e /var/run/travelcat/storage.status ] && echo yes || echo no)" no
@@ -317,10 +364,66 @@ EOF
 }
 
 do_boot() {  # <label> <image> [identity tar, sandbox path]
+  local romtls=0 romclock=0
   echo "== first boot: $1"
   extract_rootfs "$2" "$WORK/$1/root"
-  guest_boot "${3:-}" > "$WORK/guest-boot.sh"
+  # what the image's own overlay carries, before any staging: an image is judged whole, and only its own
+  grep -q mod_mbedtls "$WORK/$1/root/usr/bin/tc-media" 2>/dev/null && romtls=1
+  grep -q 'schema)" -lt 3' "$WORK/$1/root/etc/uci-defaults/70-travelcat-migrate" 2>/dev/null && romclock=1
+  guest_boot "${3:-}" "" "$romclock" "$romtls" > "$WORK/guest-boot.sh"
   run_guest "$WORK/$1/root" "$WORK/guest-boot.sh"
+}
+
+do_identity_tool() {  # tools/gen-identity.sh's own rules for a support contact, on a throwaway copy: identities/ is never touched
+  local T=$WORK/identity-tool bad=0 rc pass=0
+  rm -rf "$T"; mkdir -p "$T/tools" "$T/identities"; cp tools/gen-identity.sh "$T/tools/"
+  echo "== identity tool: what a support contact may be"
+  ok() { if [ "$2" = "$3" ]; then pass=$((pass+1)); echo "  PASS $1 -> $2"; else echo "  FAIL $1 -> $2 (want $3)"; bad=$((bad+1)); fi; }
+  local G="bash $T/tools/gen-identity.sh"
+  run() { $G "$@" >"$T/out" 2>"$T/err"; rc=$?; }   # what a person at the terminal sees: the output and the exit code
+  run --ssid-a "Sim Cat express" --support-a "Call or text Aunt Robin at 555-0100"
+  ok "an instruction is refused — every surface would say 'Ask Call or text …'" "$rc/$(ls "$T/identities" | wc -l)/$(grep -c 'names who to ask' "$T/err")" "1/0/1"
+  run --ssid-a "Sim Cat express" --support-a "555-0100"
+  ok "…and so is a bare number" "$rc/$(ls "$T/identities" | wc -l)" "1/0"
+  run --ssid-a "Sim Cat express" --ssid-b "Sim Cat two" --support-a "Aunt Robin · call or text 555-0100"
+  ok "a name with how to reach it is written: the json, and the .conf twin the router's scripts source" \
+     "$rc/$(jq -r '.support' "$T/identities/unit-A.json")/$(sed -n "s/^TC_SUPPORT='\(.*\)'$/\1/p" "$T/identities/unit-A.conf")/$(jq -r '.support' "$T/identities/unit-B.json")" \
+     "0/Aunt Robin · call or text 555-0100/Aunt Robin · call or text 555-0100/"
+  run --force
+  ok "…--force alone keeps it: the owner's gift identity is not clobbered" "$(jq -r '.support' "$T/identities/unit-A.json")" "Aunt Robin · call or text 555-0100"
+  run --force --support-a ""
+  ok "…an explicit empty one clears it: every surface then names 'the person who gave you Travel Cat'" \
+     "$rc/[$(jq -r '.support' "$T/identities/unit-A.json")]/$(grep -c 'No support contact was given' "$T/out")" "0/[]/1"
+  run --force --support-a "Robin's number"
+  ok "…an apostrophe is still refused (the .conf twin is sourced by a shell)" "$rc" 1
+  echo "RESULT identity tool: pass=$pass fail=$bad"
+  [ "$bad" -eq 0 ]
+}
+
+guest_stamp() {  # the clock step's stamp, on this tree's overlay, in three runs (STAMP_PHASE): it moves only once the
+  guest_lib      # system config really holds the zone
+  cat <<'EOF'
+newroot
+zone() { sed -n "s/^[[:space:]]*option[[:space:]]\{1,\}timezone[[:space:]]\{1,\}'\(.*\)'[[:space:]]*$/\1/p" /etc/config/system; }   # the file the next boot reads
+stamp() { uci -q get travelcat.config.schema; }
+migrate() { sh /etc/uci-defaults/70-travelcat-migrate; }
+unstamp() { uci -q set travelcat.config.schema=2; uci -q commit travelcat; }
+case "${STAMP_PHASE:-1}" in
+1)	ck "after the first boot: the rule is in the system config, and stamped" "$(zone)/$(stamp)" "MST7MDT,M3.2.0,M11.1.0/3"
+	# …back on the stock clock, unstamped: the cat the step still owes
+	uci -q set system.@system[0].timezone=GMT0; uci -q commit system; unstamp ;;
+2)	# a cat whose system config cannot be written (this run holds the file read-only): uci takes the change,
+	# and cannot commit it
+	migrate
+	ck "…a zone write that does not take leaves the stamp where it was, to be tried again next boot" "$(zone)/$(stamp)" "GMT0/2" ;;
+3)	migrate
+	ck "…and the next boot, with a system config that can be written: Mountain time, stamped" "$(zone)/$(stamp)" "MST7MDT,M3.2.0,M11.1.0/3"
+	uci -q set system.@system[0].timezone=EST5EDT,M3.2.0,M11.1.0; uci -q commit system; unstamp
+	migrate
+	ck "a zone someone chose is left alone — and stamped, so the step never looks again" "$(zone)/$(stamp)" "EST5EDT,M3.2.0,M11.1.0/3" ;;
+esac
+echo "RESULT clock stamp: pass=$PASS fail=$FAIL"
+EOF
 }
 
 do_identity_profiles() {  # normal vs --public-identity staged overlays (no image rebuild); boot both over unit-A rootfs
@@ -368,18 +471,26 @@ do_identity_profiles() {  # normal vs --public-identity staged overlays (no imag
   if ! grep -Fq "$real_ssid" "$WORK/overlay-public/etc/travelcat/unit.conf" "$WORK/overlay-public/etc/travelcat/unit.json" "$WORK/overlay-public/etc/travelcat/identity-override.conf" 2>/dev/null; then
     echo "  PASS public stage carries no local SSID"
   else echo "  FAIL public stage still carries the local identity"; bad=$((bad+1)); fi
+  # Who to ask is the owner's own text: it rides a real-identity ROM, and never an uploaded image
+  if [ -z "$(jq -r '.support // empty' "$WORK/overlay-public/etc/travelcat/unit.json")" ] \
+     && grep -qx "TC_SUPPORT=''" "$WORK/overlay-public/etc/travelcat/unit.conf" \
+     && grep -qx "TC_SUPPORT=''" "$WORK/overlay-public/etc/travelcat/identity-override.conf"; then
+    echo "  PASS public stage carries no support contact (an uploaded image never names the owner)"
+  else echo "  FAIL public stage carries a support contact: $(jq -c .support "$WORK/overlay-public/etc/travelcat/unit.json")"; bad=$((bad+1)); fi
   if [ "$(sha256sum "$srcJson" "$srcConf")" = "$before" ]; then
     echo "  PASS identities/unit-A.{json,conf} untouched by staging"
   else echo "  FAIL identities/unit-A.* changed"; bad=$((bad+1)); fi
 
+  local romtls=0
   extract_rootfs "$A" "$WORK/identity/root"
+  grep -q mod_mbedtls "$WORK/identity/root/usr/bin/tc-media" 2>/dev/null && romtls=1   # the image's own tc-media, before the overlay goes on
   for prof in normal public; do
     ovl=$WORK/overlay-$prof
     cp -a "$WORK/identity/root" "$WORK/identity/$prof"
     rm -f "$WORK/identity/$prof/etc/travelcat/identity-override.conf"
     cp -a "$ovl/." "$WORK/identity/$prof/"
     [ "$prof" != public ] || rm -f "$WORK/identity/$prof/etc/travelcat/tls/privkey.pem"   # that root came from the key-bearing unit-A image; the public build's own squashfs has no key
-    guest_boot "" > "$WORK/guest-boot-id-$prof.sh"
+    guest_boot "" "" 1 "$romtls" > "$WORK/guest-boot-id-$prof.sh"   # this tree's overlay is on it: everything this tree ships is enforced
     out=$WORK/identity/boot-$prof.log
     if run_guest "$WORK/identity/$prof" "$WORK/guest-boot-id-$prof.sh" > "$out" 2>&1; then :; fi
     if grep -q "RESULT identity (rom): pass=.* fail=0" "$out" && grep -q "PASS state cat name" "$out"; then
@@ -387,6 +498,19 @@ do_identity_profiles() {  # normal vs --public-identity staged overlays (no imag
     else
       echo "  FAIL $prof-identity overlay boot"; grep -E 'FAIL|RESULT' "$out" | head -10 | sed 's/^/      /'; bad=$((bad+1))
     fi
+    # a first boot deletes its uci-defaults once they have run, as a real one does: the next image brings the step back
+    cp -f files/etc/uci-defaults/70-travelcat-migrate "$WORK/identity/$prof/etc/uci-defaults/"
+    guest_stamp > "$WORK/guest-stamp.sh"
+    local phase extra
+    for phase in 1 2 3; do   # 2: the system config is held read-only for that run — the zone write cannot commit
+      extra=(--setenv STAMP_PHASE $phase)
+      [ "$phase" != 2 ] || extra+=(--ro-bind "$WORK/identity/$prof/etc/config/system" /etc/config/system)
+      run_guest "$WORK/identity/$prof" "$WORK/guest-stamp.sh" "${extra[@]}" > "$WORK/identity/stamp-$phase-$prof.log" 2>&1
+    done
+    sout=$WORK/identity/stamp-$prof.log; cat "$WORK/identity/stamp-"[123]"-$prof.log" > "$sout"
+    if [ "$(grep -c '^  PASS' "$sout")" = 4 ] && ! grep -q '^  FAIL' "$sout"; then
+      echo "  PASS $prof-identity: the clock step's stamp moves only once the system config really holds the zone"
+    else echo "  FAIL $prof-identity clock stamp"; grep -E 'FAIL|RESULT' "$sout" | head -8 | sed 's/^/      /'; bad=$((bad+1)); fi
     if [ "$prof" = public ]; then
       if grep -qF "wireless.default_radio0.ssid='Unit A express'" "$out" \
          && grep -qF "system.@system[0].hostname='unit-a'" "$out"; then
@@ -525,6 +649,7 @@ do_http() {  # <image> — boot it, then serve it with its own uhttpd, with the 
   if [ -n "$l" ]; then
     https_checks "the image's own pair" "${TRAVELCAT_SIM_CA:-}"
     stop
+    do_media "$root" "${TRAVELCAT_SIM_CA:-}" || bad=$((bad+1))   # counted, not fatal: the stages after it still tell
     # A pair that has lost its key: https goes off in uci and http never does. (A kept config with no key
     # to load: the stock init would skip https too. tc-tls makes it explicit, and leaves nothing pointing
     # at this directory for a certificate generator to write a self-signed pair into.)
@@ -537,14 +662,174 @@ do_http() {  # <image> — boot it, then serve it with its own uhttpd, with the 
   else
     ok "a cat with no key: its uhttpd was given no https listener" "$https" "||"
     stop
+    do_media "$root" "" || bad=$((bad+1))
     echo "   the owner's push, exactly as it would reach the cat:"
     sim_push_tls "$root" || bad=$((bad+1))
     serve; http_checks
     cat "${TRAVELCAT_SIM_CA:-/dev/null}" "$WORK/tls-sim/pair/ca.pem" > "$WORK/tls-sim/trust.pem"   # both CAs this run made
     https_checks "the pushed pair" "$WORK/tls-sim/trust.pem"
     stop
+    do_media "$root" "$WORK/tls-sim/trust.pem" || bad=$((bad+1))
   fi
   echo "RESULT http: $( [ "$bad" -eq 0 ] && echo all-served || echo "$bad failed")"
+  [ "$bad" -eq 0 ]
+}
+
+do_media() {  # <root> [<ca.pem>] — the Library's files by the image's OWN lighttpd, from the config its own tc-media
+              # writes (DESIGN §install): plain http for the app at http://travel.cat or the LAN address, and TLS on
+              # the trusted name for the app at its https address — with the pair that is on the cat, so a second
+              # <ca.pem> says which CA to trust (as https_checks). No pair: there must be no TLS listener at all.
+              # For the bench: lighttpd's drop to `http` (like uhttpd's) and its real LAN address and ports.
+  local root=$1 ca=${2:-} conf sim mport sport i bad=0
+  if [ ! -f "$root/usr/lib/lighttpd/mod_mbedtls.so" ]; then
+    echo "  NOTE the Library's media server is not run here: this image predates lighttpd-mod-mbedtls (only this tree's files/ are staged over it)"
+    return 0
+  fi
+  # the Library's scripts as this tree carries them (an image as built predates them): the next build ships these
+  cp -f files/usr/bin/tc-media files/usr/bin/tc-tls "$root/usr/bin/"
+  echo "== library media: $1's own lighttpd + this tree's tc-media — http as travel.cat$( [ -s "$root/etc/travelcat/tls/privkey.pem" ] && echo " and TLS as $TLS_DOMAIN" )"
+  ok() { if [ "$2" = "$3" ]; then echo "  PASS $1 -> $2"; else echo "  FAIL $1 -> $2 (want $3)"; bad=$((bad+1)); fi; }
+  printf '/dev/sda1 /srv/media ext4 rw,noatime 0 0\n' > "$WORK/http/media.mounts"
+  mkdir -p "$root/srv/media/Photos" "$root/srv/media/.travelcat/tmp"
+  printf '{"library":true}\n' > "$root/srv/media/.travelcat/library.json"   # hidden files that are really there, to be refused:
+  printf 'part\n' > "$root/srv/media/.travelcat/tmp/staged.part"
+  printf 'hidden\n' > "$root/srv/media/Photos/.hidden.txt"
+  printf 'x\n' > "$root/srv/media/.dotfile"
+  echo iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg== | base64 -d > "$root/srv/media/Photos/a.png"
+  printf 'a note\n' > "$root/srv/media/Photos/notes.txt"
+  # the config, written by tc-media exactly as on a cat whose stick is mounted
+  { guest_lib; cat <<'EOF'
+printf 'SimFamily555\n' | /usr/bin/tc-media set-password --stdin >/dev/null 2>&1   # the family login, set the way an owner's cat sets it
+TC_SIM_MOUNTS=/tc-sim/mounts /usr/bin/tc-media sync >/dev/null 2>&1
+ck "tc-media wrote lighttpd's config for a mounted Library" "$([ -s /etc/lighttpd/lighttpd.conf ] && echo written || echo missing)" written
+ck "…with the family login in it: writes are asked for it" "$(grep -c 'auth.require' /etc/lighttpd/lighttpd.conf)" 1
+ck "…and lighttpd's own user is there, as on a cat before the stock init script's test: tc-media adds it first" "$(grep -c '^http:' /etc/passwd)" 1
+EOF
+  } > "$WORK/guest-media.sh"
+  sandbox "$root" "$WORK/guest-media.sh" --unshare-all --ro-bind "$WORK/http/media.mounts" /tc-sim/mounts \
+    --setenv TC_MEDIA_LIGHTTPD_SETTLE 1 2>&1 | sed 's/^/  /'
+  conf=$root/etc/lighttpd/lighttpd.conf; sim=$root/etc/lighttpd/lighttpd.sim.conf
+  ok "…:8081, and it loads the TLS module" "$(grep -c 'server.port = 8081' "$conf")/$(grep -c '"mod_mbedtls"' "$conf")" 1/1
+  if [ -s "$root/etc/travelcat/tls/privkey.pem" ]; then
+    ok "…the TLS listener on :8082 reads the cat's own two files (no copy of the key is made)" \
+       "$(grep -c '^\$SERVER\["socket"\] == "192.168.77.1:8082" {$' "$conf")/$(grep -c '^	ssl.engine = "enable"$' "$conf")/$(grep -c '^	ssl.pemfile = "/etc/travelcat/tls/fullchain.pem"$' "$conf")/$(grep -c '^	ssl.privkey = "/etc/travelcat/tls/privkey.pem"$' "$conf")" 1/1/1/1
+  else
+    ok "…a cat with no pair gets no TLS listener" "$(grep -c 'ssl.engine' "$conf" || true)" 0
+  fi
+  while :; do mport=$(( 20000 + RANDOM % 40000 )); (exec 3<>"/dev/tcp/127.0.0.1/$mport") 2>/dev/null || break; done
+  while :; do sport=$(( 20000 + RANDOM % 40000 )); (exec 3<>"/dev/tcp/127.0.0.1/$sport") 2>/dev/null || break; done
+  media_simconf() {   # the sandbox's copy: loopback and free ports instead of the LAN address and 8081/8082, and no drop to `http`
+    sed -e 's/^server\.bind = .*/server.bind = "127.0.0.1"/' -e "s/^server\.port = .*/server.port = $mport/" -e "s/:8082\"/:$sport\"/" \
+        -e 's/== "192\.168\.77\.1:/== "127.0.0.1:/' \
+        -e '/^server\.username = /d' -e '/^server\.groupname = /d' \
+        -e 's#^server\.errorlog = .*#server.errorlog = "/tmp/lighttpd.error.log"#' -e 's#^server\.pid-file = .*#server.pid-file = "/tmp/lighttpd.pid"#' "$conf" > "$sim"
+  }
+  media_sync() {   # [guest script] — the image's own tc-media writes the config again (its checks printed)
+    sandbox "$root" "${1:-$WORK/guest-media.sh}" --unshare-all --ro-bind "$WORK/http/media.mounts" /tc-sim/mounts \
+      --setenv TC_MEDIA_LIGHTTPD_SETTLE 1 2>&1 | sed 's/^/  /'
+    media_simconf
+  }
+  media_runs() {   # the image's own lighttpd on the config as it stands: "up" after 5 s, or "down"
+    local p i
+    sandbox "$root" "$WORK/guest-media-run.sh" --unshare-user --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try > "$WORK/http/media-probe.log" 2>&1 &
+    p=$!
+    for ((i = 0; i < 25; i++)); do kill -0 $p 2>/dev/null || break; sleep 0.2; done
+    if kill -0 $p 2>/dev/null; then echo up; else echo down; fi
+    kill $p 2>/dev/null || true; wait $p 2>/dev/null || true
+    echo "        lighttpd said: $(grep -v -E '^(server\.startup|server\.started|$)' "$WORK/http/media-probe.log" 2>/dev/null | head -n 2 | tr '\n' ';' | cut -c1-400)" >&2   # stderr: the verdict alone is compared
+  }
+  # hidden files on the stick must be refused by the image's own lighttpd, and only by a rule it really applies:
+  # the rule was a pattern with a doubled backslash, which lighttpd 1.4.85's parser does not fold — it never matched
+  local FAMPW=SimFamily555 DOTS_SERVED="403 403 403 403 403 403 403 200 200 200"
+  local dot_paths=(/.travelcat/library.json /.travelcat/tmp/staged.part /Photos/.hidden.txt /.dotfile /dav/.travelcat/library.json /Photos/%2ehidden.txt /Photos/../.travelcat/library.json)
+  local open_paths=(/Photos/a.png /dav/Photos/notes.txt '/Photos/a.png?from=/.travelcat')
+  media_rules() {   # <base> <curl args…> — every hidden path 403, every open one 200
+    local b=$1 p out=""; shift
+    for p in "${dot_paths[@]}"; do out+="$(curl "$@" -o /dev/null -w '%{http_code}' "$b$p" 2>/dev/null) "; done
+    for p in "${open_paths[@]}"; do out+="$(curl "$@" -o /dev/null -w '%{http_code}' "$b$p" 2>/dev/null) "; done
+    echo "${out% }"
+  }
+  media_login() {   # <tag> <base> <curl args…> — writes without the family login, or with a wrong one: refused; with it: stored
+    local tag=$1 b=$2 a w f; shift 2
+    rm -f "$root/srv/media/Photos/sim-anon-$tag.txt" "$root/srv/media/Photos/sim-wrong-$tag.txt" "$root/srv/media/Photos/sim-family-$tag.txt"   # a fresh create, every time
+    a=$(curl "$@" -o /dev/null -w '%{http_code}' -X PUT --data hello "$b/dav/Photos/sim-anon-$tag.txt" 2>/dev/null)
+    w=$(curl "$@" -o /dev/null -w '%{http_code}' -u 'family:nope' -X PUT --data hello "$b/dav/Photos/sim-wrong-$tag.txt" 2>/dev/null)
+    f=$(curl "$@" -o /dev/null -w '%{http_code}' -u "family:$FAMPW" -X PUT --data hello "$b/dav/Photos/sim-family-$tag.txt" 2>/dev/null)
+    echo "$a $w $f/$( [ "$(cat "$root/srv/media/Photos/sim-family-$tag.txt" 2>/dev/null)" = hello ] && echo stored || echo missing )$( { [ -e "$root/srv/media/Photos/sim-anon-$tag.txt" ] || [ -e "$root/srv/media/Photos/sim-wrong-$tag.txt" ]; } && echo '+leaked' || true )"
+  }
+  media_plain_checks() {   # the plain listener
+    ok "…and hidden files on the stick stay private — directly, under .travelcat, through /dav, with an encoded dot, with a .. — while everything else is served" \
+       "$(media_rules "http://travel.cat:$mport" "${m[@]}")" "$DOTS_SERVED"
+    ok "…and writes need the family login: none without it or with a wrong one; the family's own is stored" "$(media_login plain "http://travel.cat:$mport" "${m[@]}")" "401 401 201/stored"
+  }
+  media_get() {   # <curl args…> — one request from the host while the image's own lighttpd serves the sandbox copy: the status
+    local p i out
+    sandbox "$root" "$WORK/guest-media-run.sh" --unshare-user --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try > "$WORK/http/media-probe.log" 2>&1 &
+    p=$!
+    for ((i = 0; i < 300; i++)); do curl "$@" -o /dev/null && break; kill -0 $p 2>/dev/null || break; sleep 0.2; done
+    out=$(curl "$@" -o "$WORK/body" -w '%{http_code}' 2>/dev/null)
+    kill $p 2>/dev/null || true; wait $p 2>/dev/null || true
+    echo "$out"
+  }
+  media_simconf
+  # lighttpd's own config test, asked of the sandbox copy: the real one drops to `http`, which an unprivileged sandbox cannot
+  echo 'mkdir -p /var/tmp; lighttpd -tt -f /etc/lighttpd/lighttpd.sim.conf >/dev/null 2>&1; echo "tt rc=$?"' > "$WORK/guest-media-tt.sh"
+  ok "that config loads in the image's own lighttpd: every module it names is in the image" "$(sandbox "$root" "$WORK/guest-media-tt.sh" --unshare-all 2>&1 | sed -n 's/^tt rc=//p')" 0
+  # /var/tmp: a cat's tmpfs has it; the sandbox's does not, and lighttpd checks its upload directories once per listener
+  echo "mkdir -p /var/tmp 2>/dev/null; exec /usr/sbin/lighttpd -D -f /etc/lighttpd/lighttpd.sim.conf" > "$WORK/guest-media-run.sh"
+  sandbox "$root" "$WORK/guest-media-run.sh" --ro-bind "$WORK/http/media.mounts" /tc-sim/mounts \
+    --unshare-user --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try > "$WORK/http/media.log" 2>&1 &
+  HTTPD_PID=$!; trap 'kill ${HTTPD_PID:-0} 2>/dev/null || true' EXIT
+  local m=(--resolve "travel.cat:$mport:127.0.0.1" -s) t=(--resolve "$TLS_DOMAIN:$sport:127.0.0.1" -s)
+  [ -z "$ca" ] || t+=(--cacert "$ca")
+  for ((i = 0; i < 300; i++)); do curl "${m[@]}" -o /dev/null "http://travel.cat:$mport/Photos/a.png" && break; sleep 0.2; done
+  ok "the app at http://travel.cat gets a Library photo from :8081" "$(curl "${m[@]}" -o "$WORK/body" -w '%{http_code} %{content_type}' "http://travel.cat:$mport/Photos/a.png")" "200 image/png"
+  ok "…byte for byte the file on the stick" "$(cmp -s "$WORK/body" "$root/srv/media/Photos/a.png" && echo same || echo differs)" same
+  ok "…a Range request is answered, as a video seek asks" "$(curl "${m[@]}" -H 'Range: bytes=0-7' -o /dev/null -w '%{http_code}' "http://travel.cat:$mport/Photos/a.png")" 206
+  media_plain_checks
+  kill ${HTTPD_PID:-0} 2>/dev/null || true; wait ${HTTPD_PID:-0} 2>/dev/null || true; trap - EXIT
+  echo "        lighttpd said: $(grep -v -E '^(server\.startup|server\.started|$)' "$WORK/http/media.log" 2>/dev/null | head -n 2 | tr '\n' ';' | cut -c1-160)"
+  if [ -s "$root/etc/travelcat/tls/privkey.pem" ]; then
+    sandbox "$root" "$WORK/guest-media-run.sh" --unshare-user --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try > "$WORK/http/media-tls.log" 2>&1 &
+    HTTPD_PID=$!; trap 'kill ${HTTPD_PID:-0} 2>/dev/null || true' EXIT
+    for ((i = 0; i < 300; i++)); do curl "${t[@]}" -o /dev/null "https://$TLS_DOMAIN:$sport/Photos/a.png" && break; sleep 0.2; done
+    ok "the app at its https address gets the same photo over TLS: chain and name verified, never -k" "$(curl "${t[@]}" -o "$WORK/body" -w '%{http_code} %{content_type}' "https://$TLS_DOMAIN:$sport/Photos/a.png")" "200 image/png"
+    ok "…byte for byte" "$(cmp -s "$WORK/body" "$root/srv/media/Photos/a.png" && echo same || echo differs)" same
+    ok "…with the certificate that is on the cat" "$(echo | openssl s_client -connect "127.0.0.1:$sport" -servername "$TLS_DOMAIN" 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null)" \
+                                                 "$(openssl x509 -in "$root/etc/travelcat/tls/fullchain.pem" -noout -fingerprint -sha256)"
+    ok "…a text file too (the frame that previews it)" "$(curl "${t[@]}" -o "$WORK/body" -w '%{http_code}' "https://$TLS_DOMAIN:$sport/Photos/notes.txt")" 200
+    ok "…and hidden files on the stick stay private over TLS too" "$(media_rules "https://$TLS_DOMAIN:$sport" "${t[@]}")" "$DOTS_SERVED"
+    ok "…and writes over TLS need the family login as well" "$(media_login tls "https://$TLS_DOMAIN:$sport" "${t[@]}")" "401 401 201/stored"
+    kill ${HTTPD_PID:-0} 2>/dev/null || true; wait ${HTTPD_PID:-0} 2>/dev/null || true; trap - EXIT
+    echo "        lighttpd said: $(grep -v -E '^(server\.startup|server\.started|$)' "$WORK/http/media-tls.log" 2>/dev/null | head -n 2 | tr '\n' ';' | cut -c1-160)"
+  else
+    sandbox "$root" "$WORK/guest-media-run.sh" --unshare-user --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try > "$WORK/http/media-tls.log" 2>&1 &
+    HTTPD_PID=$!; trap 'kill ${HTTPD_PID:-0} 2>/dev/null || true' EXIT
+    for ((i = 0; i < 200; i++)); do curl "${m[@]}" -o /dev/null "http://travel.cat:$mport/Photos/a.png" && break; sleep 0.2; done
+    ok "…and while there is no pair, :8081 serves the plain app all the same" "$(curl "${m[@]}" -o /dev/null -w '%{http_code}' "http://travel.cat:$mport/Photos/a.png")" 200
+    media_plain_checks
+    kill ${HTTPD_PID:-0} 2>/dev/null || true; wait ${HTTPD_PID:-0} 2>/dev/null || true; trap - EXIT
+  fi
+  if [ -n "$ca" ] && [ -s "$root/etc/travelcat/tls/privkey.pem" ]; then   # the throwaway pair this run pushed — never the
+    local keep=$WORK/http/fullchain.keep key=$WORK/http/privkey.keep pair=$root/etc/travelcat/tls   # real one: a pair lighttpd cannot serve
+    cp "$pair/fullchain.pem" "$keep"; cp "$pair/privkey.pem" "$key"
+    printf -- '-----BEGIN CERTIFICATE-----\nnot a real certificate\n-----END CERTIFICATE-----\n' > "$pair/fullchain.pem"
+    printf 'not a key at all\n' > "$pair/privkey.pem"   # present: two files with the right first lines, nothing lighttpd could load
+    media_sync
+    ok "a pair that is only present gets no TLS listener: tc-tls verify does not vouch for it" "$(grep -c 'ssl.engine' "$conf" || true)" 0
+    ok "…and :8081 serves the plain app all the same" "$(media_get "${m[@]}" "http://travel.cat:$mport/Photos/a.png")" 200
+    cp "$keep" "$pair/fullchain.pem"; cp "$key" "$pair/privkey.pem"
+    printf -- '-----BEGIN CERTIFICATE-----\nnot a certificate at all\n-----END CERTIFICATE-----\n' >> "$pair/fullchain.pem"   # a good pair whose chain file ends in a block that is no certificate
+    media_sync
+    ok "a good pair tc-tls verifies, but with a chain lighttpd cannot load: the listener is written (nothing here could know)" "$(grep -c 'ssl.engine' "$conf" || true)" 1
+    ok "…and lighttpd 1.4.85 goes down on it — which would take :8081 with it" "$(media_runs)" down
+    { echo 'mkdir -p /var/run/travelcat; cat /etc/travelcat/tls/fullchain.pem /etc/travelcat/tls/privkey.pem | sha256sum | cut -d " " -f1 > /var/run/travelcat/media.tlsbad'; cat "$WORK/guest-media.sh"; } > "$WORK/guest-media-refused.sh"
+    media_sync "$WORK/guest-media-refused.sh"   # ^ the stamp cmd_sync writes once the daemon it started on that pair is gone
+    ok "…so once lighttpd has refused it, the config is written without the listener — :8081 serves again" \
+       "$(grep -c 'ssl.engine' "$conf" || true)/$(media_get "${m[@]}" "http://travel.cat:$mport/Photos/a.png")" 0/200
+    cp "$keep" "$pair/fullchain.pem"
+  fi
+  echo "RESULT library media: $( [ "$bad" -eq 0 ] && echo served || echo "$bad failed")"
   [ "$bad" -eq 0 ]
 }
 
@@ -633,6 +918,7 @@ case "${1:-all}" in
   http)    mkdir -p "$WORK"; prepare_inputs; do_http "${2:-$A}" ;;
   ownerlogin) mkdir -p "$WORK"; if [ $# -ge 2 ]; then do_ownerlogin "${@:2}"; else do_ownerlogin "$A" "$B" "$G"; fi ;;
   public-identity) mkdir -p "$WORK"; prepare_inputs; do_identity_profiles ;;
+  identity-tool) mkdir -p "$WORK"; do_identity_tool ;;
   all)
     mkdir -p "$WORK"; prepare_inputs
     do_boot unit-A "$A" || BAD=$((BAD+1))
@@ -641,6 +927,7 @@ case "${1:-all}" in
     do_boot generic-plus-identity-A "$G" /images/travelcat-identity-A.tar.gz || BAD=$((BAD+1))
     do_stock "$G" || BAD=$((BAD+1))
     do_identity_profiles || BAD=$((BAD+1))
+    do_identity_tool || BAD=$((BAD+1))
     echo "== reboot: unit-A"
     guest_reboot > "$WORK/guest-reboot.sh"
     run_guest "$WORK/unit-A/root" "$WORK/guest-reboot.sh" || BAD=$((BAD+1))

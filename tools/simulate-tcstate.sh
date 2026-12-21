@@ -67,7 +67,7 @@ stage() {   # pristine: the image with this repo's files/ overlaid, first-booted
   ID_HOST=$(jq -r .hostname "$B/pristine/etc/travelcat/unit.json")
   ID_SSID=$(jq -r .ssid "$B/pristine/etc/travelcat/unit.json")
   ln -sf ../init.d/tc-state "$B/pristine/etc/rc.d/S97tc-state"   # what the ImageBuilder does for an overlay init script
-  prepare_inputs; guest_boot "" > "$B/guest-boot.sh"
+  prepare_inputs; guest_boot "" "" 1 0 > "$B/guest-boot.sh"   # this tree's overlay is on it: its clock and schema are enforced
   out=$(run_guest "$B/pristine" "$B/guest-boot.sh") || true
   echo "== first boot of the image with this overlay (simulate-firstboot.sh's own checks): $(echo "$out" | tail -n 1)"
   echo "$out" | grep -E '^  FAIL' || true
@@ -112,13 +112,18 @@ EOF
 M=/tc-sim/mock
 name=$1; shift
 echo "$name $*" >> "$M/log"
+	tls_dead() { [ "$name" = lighttpd ] && [ -f "$M/lighttpd-tls-dead" ] && grep -q 'ssl.engine = "enable"' /etc/lighttpd/lighttpd.conf; }
 	case ${1:-} in
+	restart)   # lighttpd 1.4.85 goes down on a pair it cannot load: $M/lighttpd-tls-dead, and a config with the listener
+		tls_dead && { rm -f "$M/pids/lighttpd"; echo "lighttpd: went down on the certificate pair" >> "$M/log"; } ;;
 	start)   # a real init leaves a daemon behind (sleep under the daemon's name); a lighttpd whose
 		# modules are missing ($M/lighttpd-broken) never gets one
 		d=$name
 		case $name in minidlna) d=minidlnad ;; ksmbd) d=ksmbd.mountd ;; esac
 		if [ "$name" = lighttpd ] && [ -f "$M/lighttpd-broken" ]; then
 			echo "lighttpd: plugins failed to load" >> "$M/log"
+		elif tls_dead; then
+			echo "lighttpd: went down on the certificate pair" >> "$M/log"
 		else
 			mkdir -p "$M/pids"; : > "$M/pids/$d"   # the daemon, as the pidof shim sees it (qemu renames real ones)
 		fi
@@ -287,6 +292,9 @@ network.interface.*)
 	case $name in
 	wg_*)
 		[ -f "$M/ubus/ifstatus.$name.json" ] && exec cat "$M/ubus/ifstatus.$name.json"
+		echo '{"up":false,"pending":false,"ipv4-address":[]}' ;;
+	wan)   # the stock wired interface has a fixture of its own (the helper `wired`), never the Wi-Fi uplink's lease
+		[ -f "$M/ubus/ifstatus.wan.json" ] && exec cat "$M/ubus/ifstatus.wan.json"
 		echo '{"up":false,"pending":false,"ipv4-address":[]}' ;;
 	*) exec cat "$M/ubus/ifstatus.json" 2>/dev/null ;;
 	esac ;;
@@ -573,6 +581,14 @@ ifstatus() {   # the travelmate uplink interface: a lease or none
   if [[ $1 == up ]]; then echo '{"up":true,"pending":false,"ipv4-address":[{"address":"10.1.2.3","mask":24}]}' > "$MOCK/ubus/ifstatus.json"
   else echo '{"up":false,"pending":false,"ipv4-address":[]}' > "$MOCK/ubus/ifstatus.json"; fi
 }
+wired() {   # wired up | nogw | down — the stock `wan` interface, as netifd reports it: a cable with a default route
+            # (the uplink), a link with an address but no gateway, or nothing plugged in
+  case $1 in
+  up) echo '{"up":true,"pending":false,"available":true,"l3_device":"eth0.2","proto":"dhcp","ipv4-address":[{"address":"10.9.8.7","mask":24}],"route":[{"target":"0.0.0.0","mask":0,"nexthop":"10.9.8.1"}],"ipv6-route":[]}' > "$MOCK/ubus/ifstatus.wan.json" ;;
+  nogw) echo '{"up":true,"pending":false,"available":true,"l3_device":"eth0.2","proto":"static","ipv4-address":[{"address":"10.9.8.7","mask":24}],"route":[],"ipv6-route":[]}' > "$MOCK/ubus/ifstatus.wan.json" ;;
+  *) rm -f "$MOCK/ubus/ifstatus.wan.json" ;;
+  esac
+}
 wifi() {   # wifi none | nosig | assoc [ssid] — what network.wireless status and iwinfo info report
   rm -f "$MOCK/ubus/info.json"
   local sta='' ssid="${2:-Hilton Honors}"
@@ -699,6 +715,35 @@ run() {   # run <scenario>: a fresh device for each
 }
 
 # ---- scenarios -------------------------------------------------------------------------------------------
+scenario_wired() {   # the hotel's network cable in the WAN port: the stock `wan` interface with a default route is
+                     # the uplink, judged by the same probe as a Wi-Fi station (OFFLINE → ASSOCIATED → ONLINE / PORTAL)
+  boot_engine
+  wired down; at_state "no cable, no station → OFFLINE" 12 '.state == "OFFLINE"'
+  wired nogw; captive ok
+  still "a link with an address but no default route is no uplink" 3 '.state == "OFFLINE"'
+  wired up
+  ck "…counted the way netifd reports it: the default route's mask is the JSON number 0, and jsonfilter matches by type" "$(jq -r '.route[0].mask | type' "$MOCK/ubus/ifstatus.wan.json")" number
+  at_state "a cable with a default route → ONLINE (the probe finds the internet)" 12 '.state == "ONLINE"'
+  ck "…and no Wi-Fi network is named: the wire carries the internet" "$(sval '[.uplink_ssid, .portal_url] | map(tostring) | join(" ")')" "null null"
+  ck "…an untrusted network like any other: strict protection" "$(sval '[.uplink_trusted, .protection] | map(tostring) | join(" ")')" "null strict"
+  ck "no edge skips ASSOCIATED on the way" "$(grep -- '->' "$LOG" | tail -n 2 | tr '\n' ';')" "log: -t tc-state OFFLINE -> ASSOCIATED;log: -t tc-state ASSOCIATED -> ONLINE;"
+  captive portal; at_state "the wire's own sign-in page → PORTAL, with the button to finish it" 8 '.state == "PORTAL"'
+  ck "…and its address" "$(sval .portal_url)" "http://portal.example.net/login"
+  captive ok; at_state "signed in → ONLINE" 8 '.state == "ONLINE"'
+  captive fail; at_state "the internet gone from the wire → ASSOCIATED after two probes (connected, but quiet)" 12 '.state == "ASSOCIATED"'
+  ck "…quiet by cable: still no network named" "$(sval '[.state, .uplink_ssid] | map(tostring) | join(" ")')" "ASSOCIATED null"
+  captive ok; at_state "→ ONLINE" 8 '.state == "ONLINE"'
+  wired nogw; at_state "the gateway gone from the lease → OFFLINE: nothing carries the internet" 6 '.state == "OFFLINE"'
+  wired up; at_state "cable back → ONLINE" 8 '.state == "ONLINE"'
+  wifi assoc; ifstatus up; captive ok
+  at_state "a leased Wi-Fi station beside the cable: it is the uplink, named as before" 6 '.state == "ONLINE" and .uplink_ssid == "Hilton Honors"'
+  wifi assoc; ifstatus down
+  at_state "…a station with no lease beside a working cable: the cable is the uplink and no Wi-Fi is named" 8 '.state == "ONLINE" and .uplink_ssid == null'
+  wifi none; wired down; at_state "both gone → OFFLINE" 6 '.state == "OFFLINE"'
+  cgi s1 state '{}' GET
+  ck "and tc-api serves that truth" "$(echo "$OUT" | tail -n 1 | jq -c '{state, uplink_ssid}')" '{"state":"OFFLINE","uplink_ssid":null}'
+}
+
 scenario_walk() {
   boot_engine
   at_state "no station → OFFLINE" 12 '.state == "OFFLINE"'
@@ -1090,6 +1135,13 @@ scenario_api() {   # web/js/app.js is the contract: every field it reads and op 
   local dns_ids
   dns_ids=$(sed -n '/^const DNS_PROFILES = \[/,/^\];/p' web/js/app.js | grep -o -E "id: '[a-z0-9]+'" | cut -d"'" -f2 | sort | tr '\n' ' ')
   ck "five profiles, and app.js's list is the engine's list" "$dns_ids" "adguard cloudflare google quad9 router "
+  # who to ask (DESIGN §5): the identity's support contact reaches the app as `support`, exactly; none named → null
+  console sup 'f=/etc/travelcat/unit.json; jq ".support = \"Call or text the person who gave you this cat\"" $f > $f.tmp && mv -f $f.tmp $f; echo done'
+  cgi s2 state '{}' GET
+  ck "a support contact the identity carries reaches the app as it was written" "$(echo "$OUT" | tail -n 1 | jq -r '.support')" "Call or text the person who gave you this cat"
+  console nosup 'f=/etc/travelcat/unit.json; jq "del(.support)" $f > $f.tmp && mv -f $f.tmp $f; echo done'
+  cgi s3 state '{}' GET
+  ck "…and with none named the app is told so (null: it says who gave the cat)" "$(echo "$OUT" | tail -n 1 | jq -c '{support, cat}')" "{\"support\":null,\"cat\":\"$ID_CAT\"}"
 }
 
 scenario_generic() {   # the identity-less image, a board without the LED: the engine still works
@@ -1977,10 +2029,74 @@ scenario_library() {   # Library MVP: offer/format/active/upload/index/missing/r
   has "minidlna started by tc-media (DLNA on by default)" 10 grep -q '^minidlna start$' "$LOG"
   has "wsdd2 started by tc-media" 10 grep -q '^wsdd2 start$' "$LOG"
   console fstabmedia 'echo "label=$(uci -q get fstab.media.label) target=$(uci -q get fstab.media.target) enabled=$(uci -q get travelcat.config.library_enabled)/$(uci -q get travelcat.config.library_dlna) schema=$(uci -q get travelcat.config.schema)"'
-  ck "fstab media label mount + library_enabled/dlna/schema set" "$(echo "$OUT" | tr '\n' ' ' | sed 's/ $//')" "label=travelcat-media target=/srv/media enabled=1/1 schema=2"
+  ck "fstab media label mount + library_enabled/dlna/schema set" "$(echo "$OUT" | tr '\n' ' ' | sed 's/ $//')" "label=travelcat-media target=/srv/media enabled=1/1 schema=3"
   ck "ksmbd config: TravelCat share, guest read-only, family write-list, hidden dotfiles" "$(grep -c "'TravelCat'" "$B/root/etc/config/ksmbd")/$(grep -c "'guest_ok' 'yes'" "$B/root/etc/config/ksmbd")/$(grep -c "'write_list' 'family'" "$B/root/etc/config/ksmbd")/$(grep -c "'hide_dot_files' 'yes'" "$B/root/etc/config/ksmbd")/$(grep -c "'veto_files' '.travelcat'" "$B/root/etc/config/ksmbd")" "1/1/1/1/1"
   ck "lighttpd config: port 8081 on LAN IP, Range static, tmp on stick, no symlinks, /dav WebDAV, CORS, auth for writes" "$(grep -c 'server.port = 8081' "$B/root/etc/lighttpd/lighttpd.conf")/$(grep -c 'server.bind = "192.168.77.1"' "$B/root/etc/lighttpd/lighttpd.conf")/$(grep -c 'server.upload-dirs = ( "/srv/media/.travelcat/tmp" )' "$B/root/etc/lighttpd/lighttpd.conf")/$(grep -c 'server.follow-symlink = "disable"' "$B/root/etc/lighttpd/lighttpd.conf")/$(grep -c 'webdav.activate = "enable"' "$B/root/etc/lighttpd/lighttpd.conf")/$(grep -c 'Access-Control-Allow-Origin.*http://travel.cat' "$B/root/etc/lighttpd/lighttpd.conf")/$(grep -c 'auth.backend.plain.userfile' "$B/root/etc/lighttpd/lighttpd.conf")/$(grep -c 'mod_webdav_min' "$B/root/etc/lighttpd/lighttpd.conf")" "1/1/1/1/1/1/1/1"
   ck "lighttpd never stages uploads in /tmp (tmpfs guard)" "$(grep -c 'upload-dirs.*"/tmp' "$B/root/etc/lighttpd/lighttpd.conf" || true)" 0
+  # the Library's TLS listener (DESIGN §install): none while the cat holds no pair; the pair arriving, leaving or
+  # being renewed under a running lighttpd reaches it through tc-tls configure → tc-media sync, and only that way
+  local lconf=$B/root/etc/lighttpd/lighttpd.conf ltls=$B/root/etc/travelcat/tls n hadkey=no
+  lighttpd_restarts() { [[ $(log_count '^lighttpd restart$') -ge $1 ]]; }
+  tls_on() { grep -c 'ssl.engine' "$lconf" || true; }
+  pair_sig() { cat "$ltls/fullchain.pem" "$ltls/privkey.pem" 2>/dev/null | sha256sum | cut -d' ' -f1; }   # what tc-media stamps: a digest, never the key
+  verify_rc() { echo "$OUT" | sed -n 's/^verify-rc=//p'; }
+  [ -s "$ltls/privkey.pem" ] && hadkey=yes
+  if [ "$hadkey" = yes ]; then   # a real-identity image: the pair is there from the first boot, so the listener is too
+    ck "a cat that holds the pair has the TLS listener from the moment its Library starts" "$(tls_on)" 1
+    console tv0 '/usr/bin/tc-tls verify >/dev/null 2>&1; echo verify-rc=$?'
+    ck "…on a pair tc-tls has verified first: the certificate was made for this key" "$(verify_rc)" 0
+    rm -f "$ltls/privkey.pem"
+    n=$(log_count '^lighttpd restart$'); console tls0 '/usr/bin/tc-tls configure >/dev/null 2>&1; echo done'
+    has "…the key gone: lighttpd is restarted for it" 25 lighttpd_restarts $((n + 1))
+  fi
+  ck "lighttpd loads its TLS module, and a cat with no pair opens no TLS listener" "$(grep -c '"mod_mbedtls"' "$lconf")/$(grep -c 'ssl.engine' "$lconf" || true)" 1/0
+  mkdir -p "$ltls"
+  printf -- '-----BEGIN CERTIFICATE-----\nnot a real certificate\n-----END CERTIFICATE-----\n' > "$ltls/fullchain.pem"
+  printf -- '-----BEGIN EC PRIV%s\nnot a real key\n-----END EC PRIV%s\n' 'ATE KEY-----' 'ATE KEY-----' > "$ltls/privkey.pem"   # in two pieces: a whole key header is a shape the push guard refuses in tracked files
+  n=$(log_count '^lighttpd restart$')
+  sleep 3
+  ck "the pair arriving alone restarts nothing (the engine's syncs see no change of theirs)" "$(log_count '^lighttpd restart$')" "$n"
+  console tls1 '/usr/bin/tc-tls verify >/dev/null 2>&1; echo verify-rc=$?; /usr/bin/tc-tls configure >/dev/null 2>&1; echo done'
+  ck "two files with the right first lines and nothing lighttpd could load: not a pair tc-tls verifies" "$(verify_rc)" 1
+  ck "…so they get no TLS listener — lighttpd 1.4.85 would go down on them, taking :8081 with it" "$(tls_on)" 0
+  ck "…and no restart: a pair lighttpd is given no listener for is none of its business" "$(log_count '^lighttpd restart$')" "$n"
+  sim_pair "$B/tls-lib"   # the first-boot simulator's own throwaway pair: a CA, a key, a certificate for the trusted name
+  cp "$B/tls-lib/fullchain.pem" "$ltls/fullchain.pem"; cp "$B/tls-lib/privkey.pem" "$ltls/privkey.pem"   # what sim_pair leaves: leaf, then its CA
+  console tls2 '/usr/bin/tc-tls verify >/dev/null 2>&1; echo verify-rc=$?; /usr/bin/tc-tls configure >/dev/null 2>&1; echo done'
+  ck "a real pair — the certificate made for its key — is verified" "$(verify_rc)" 0
+  has "the owner's push (tc-tls configure) under a running Library: lighttpd is restarted for it" 25 lighttpd_restarts $((n + 1))
+  ck "…the config now has the TLS listener on :8082, reading the cat's own two files where they lie" \
+     "$(grep -c '^\$SERVER\["socket"\] == "192.168.77.1:8082" {$' "$lconf")/$(grep -c '^[[:space:]]*ssl\.engine = "enable"$' "$lconf")/$(grep -c '^[[:space:]]*ssl\.pemfile = "/etc/travelcat/tls/fullchain\.pem"$' "$lconf")/$(grep -c '^[[:space:]]*ssl\.privkey = "/etc/travelcat/tls/privkey\.pem"$' "$lconf")" 1/1/1/1
+  ck "…and no copy of the key was made: the only private key file on the cat is the cat's own" "$(grep -rlE -- '^-----BEGIN [A-Z ]*PRIVATE KEY-----' "$B/root/etc" 2>/dev/null | sed "s|$B/root/||" | tr '\n' ' ')" "etc/travelcat/tls/privkey.pem "
+  ck "…what tc-media remembers of the pair is a digest of the two files, never the key" "$(cat "$RUNH/media.tls" 2>/dev/null)" "$(pair_sig)"
+  n=$(log_count '^lighttpd restart$'); sleep 3
+  ck "an unchanged pair restarts nothing" "$(log_count '^lighttpd restart$')" "$n"
+  sim_pair "$B/tls-lib2" "$B/tls-lib/privkey.pem"   # renewed: a new certificate for the same key
+  cp "$B/tls-lib2/fullchain.pem" "$ltls/fullchain.pem"
+  console tls4 '/usr/bin/tc-tls configure >/dev/null 2>&1; echo done'
+  has "a renewed certificate under a running lighttpd: restarted to read it (the config itself did not change)" 25 lighttpd_restarts $((n + 1))
+  rm -f "$ltls/privkey.pem"
+  console tls3 '/usr/bin/tc-tls configure >/dev/null 2>&1; echo done'
+  has "the key gone: lighttpd is restarted once more" 25 lighttpd_restarts $((n + 2))
+  ck "…and the TLS listener leaves the config with the pair" "$(grep -c 'ssl.engine' "$lconf" || true)" 0
+  # …and a pair lighttpd goes DOWN on: lighttpd 1.4.85 exits when it cannot load one, which would take :8081 with
+  # it. The daemon (re)started on the config with the listener is gone → tc-media writes the config once more
+  # without it and starts lighttpd again; this pair gets no listener again until it changes
+  sim_pair "$B/tls-lib3" "$B/tls-lib/privkey.pem"
+  cp "$B/tls-lib3/fullchain.pem" "$ltls/fullchain.pem"; cp "$B/tls-lib/privkey.pem" "$ltls/privkey.pem"
+  rm -f "$RUNH/media.tlsbad"; touch "$MOCK/lighttpd-tls-dead"
+  n=$(log_count '^lighttpd start$'); r=$(log_count '^lighttpd restart$')
+  console tlx 'TC_MEDIA_LIGHTTPD_SETTLE=2 /usr/bin/tc-media sync; echo rc=$?'
+  ck "…the listener is gone from the config, lighttpd is started once more, and :8081 is serving" \
+     "$(tls_on)/$(( $(log_count '^lighttpd start$') - n ))/$([ -f "$RUNH/media.svc/lighttpd" ] && echo yes || echo no)" "0/1/yes"
+  has "…and it says why" 1 grep -q 'tc-media service restarted: lighttpd without its TLS listener' "$LOG"
+  ck "…the pair is remembered as one lighttpd refused: a digest of it, never a byte of the key" "$(cat "$RUNH/media.tlsbad" 2>/dev/null)" "$(pair_sig)"
+  at_state "…and the Library is webdav again on :8081" 8 '.storage.library.services.webdav == true'
+  console tly 'TC_MEDIA_LIGHTTPD_SETTLE=2 /usr/bin/tc-media sync; echo rc=$?'
+  ck "…while that pair stays: a later sync gives it no listener, and restarts nothing" \
+     "$(tls_on)/$(( $(log_count '^lighttpd restart$') - r ))/$(( $(log_count '^lighttpd start$') - n ))" "0/1/1"
+  rm -f "$MOCK/lighttpd-tls-dead"; rm -f "$RUNH/media.tlsbad"
+  rm -rf "$ltls"
   ck "minidlna config: friendly name from cat, db on stick, inotify off, only Photos/Music/Videos" "$(grep -c "'friendly_name' '$ID_CAT Library'" "$B/root/etc/config/minidlna")/$(grep -c "'db_dir' '/srv/media/.travelcat/minidlna'" "$B/root/etc/config/minidlna")/$(grep -c "'inotify' '0'" "$B/root/etc/config/minidlna")/$(grep -c "list 'media_dir' 'A,/srv/media/Music'" "$B/root/etc/config/minidlna")/$(grep -c "list 'media_dir' 'P,/srv/media/Photos'" "$B/root/etc/config/minidlna")/$(grep -c "list 'media_dir' 'V,/srv/media/Videos'" "$B/root/etc/config/minidlna")/$(grep -c -E 'Backups|Files' "$B/root/etc/config/minidlna" || true)" "1/1/1/1/1/1/0"
   ck "library directories created on stick (incl. hidden .travelcat tmp/minidlna)" "$(for d in Photos Music Videos Files Backups Shared .travelcat/minidlna .travelcat/tmp; do [ -d "$B/root/srv/media/$d" ] || echo missing:$d; done | wc -l | tr -d ' ')" 0
   ck "password stored as salted hash, never plaintext in config/state/log" "$(grep -c 'library_password .sha256\$' "$B/root/etc/config/travelcat")/$(grep -cF "$DEFPW" "$B/root/etc/config/travelcat" || true)/$(grep -cF "$DEFPW" "$STATE" || true)/$(grep -cF "$DEFPW" "$LOG" || true)/$(stat -c %a "$B/root/etc/travelcat/library.auth")/$(stat -c %a "$B/root/etc/lighttpd/tc-media.plain")" "1/0/0/0/600/600"
@@ -2407,7 +2523,7 @@ EOF
   ck "…and only what is installed: the one that left while the engine ran is not asked for" "$(grep -c "action refused: unknown op 'late.ping'" "$LOG")" 2
 }
 # ---- main -------------------------------------------------------------------------------------------------
-SCENARIOS=(walk adopt dns portal_dance degraded actions led ota init api generic restart drain connect trust vpn vpn_timeout wifi_password admin storage storage_resume storage_safety storage_yank extras extras_channel extras_hooks library storage_race storage_lock)
+SCENARIOS=(walk wired adopt dns portal_dance degraded actions led ota init api generic restart drain connect trust vpn vpn_timeout wifi_password admin storage storage_resume storage_safety storage_yank extras extras_channel extras_hooks library storage_race storage_lock)
 if [[ ${1:-} == list ]]; then printf '%s\n' "${SCENARIOS[@]}"; exit 0; fi
 if [[ ${1:-} == bench ]]; then   # bench '<command>' — one command on a fresh device (engine off), for writing scenarios
   [[ $# -eq 2 ]] || { echo "usage: $0 bench '<command>'" >&2; exit 2; }

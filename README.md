@@ -155,12 +155,13 @@ tarballs are also built as a fallback path.
 
 ## Status (2026-12-20)
 
-- **Images built (build `202612202009`, commit `4afcb8e`):** OpenWrt 25.12.6 (`ramips/mt76x8`,
+- **Images built (build `202612210036`, commit `5252f0d`):** OpenWrt 25.12.6 (`ramips/mt76x8`,
   `cudy_tr1200-v1`, kernel 6.12.112), three sysupgrade artifacts per build (one per identity plus
-  generic fallback), 10.69 MiB (11,206,931 B generic; the unit images 11,272,467 B); checksums
-  and package list are recorded in [`docs/IMAGE-MANIFEST.md`](docs/IMAGE-MANIFEST.md).
-- **Headless proofs green on build `202612202009` (`4afcb8e`):** `simulate-firstboot.sh all` GREEN,
-  `simulate-tcstate.sh` 781/781, `simulate-ota.sh` 242/242, `simulate-web.mjs` 330/0,
+  generic fallback), 10.75 MiB each (11,272,467 B; the TLS module for the Library's https listener
+  joined the image); checksums and package list are recorded in
+  [`docs/IMAGE-MANIFEST.md`](docs/IMAGE-MANIFEST.md).
+- **Headless proofs green on build `202612210036` (`5252f0d`):** `simulate-firstboot.sh all` GREEN
+  (568), `simulate-tcstate.sh` 824/824, `simulate-ota.sh` 257/257, `simulate-web.mjs` 377/0,
   `tools/e2e/selftest-abort.sh` 58/0.
 - **Bench-verified on TR1200 v1 hardware:** flashing and first-boot flow, factory-reset
   identity re-arm, first-boot `travel.cat` DNS behaviour (fixed by restarting dnsmasq), open-AP

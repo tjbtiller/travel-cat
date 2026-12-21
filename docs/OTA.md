@@ -125,8 +125,21 @@ sysupgrade). Started by cron, by the engine (PWA buttons), or at boot — never 
 ### 3.1 The nightly pass (`tc-ota run`, cron: a random minute of the quiet hour, default 03:00 local)
 
 Every gate answers "would anyone be surprised by a reboot right now?"; any `skip` leaves the
-cat alone until the next night and writes nothing to flash. "Local" is the cat's own clock: the
-image sets no time zone, so a stock cat's 03:00 is 03:00 UTC.
+cat alone until the next night and writes nothing to flash. "Local" is the cat's own clock, and
+the image sets that clock. Since `70-travelcat-migrate` schema 3 a cat runs on **US Mountain
+time**, `MST7MDT,M3.2.0,M11.1.0` — a POSIX rule with its daylight-saving dates, because the image
+carries no zoneinfo package and so has no `zonename` to set. The rule replaces the stock `GMT0`
+once, at the first boot of a new ROM — stamped only once the rule is really set, so a write that
+did not take is simply tried again at the next boot — and the stock `zonename 'UTC'` goes with it, because
+`/etc/init.d/system` follows a zonename whose zoneinfo file exists, so a later image with zoneinfo
+aboard would otherwise fall back to UTC — and it is never asserted again: a zone the owner chooses for a
+cat afterwards (`uci set system.@system[0].timezone=…`) stays. `/etc/init.d/system` writes the
+rule to `/tmp/TZ` at every boot and every process reads it through `/etc/TZ` — crond, and
+`tc-ota` under crond. So a stock cat's 03:00 is three in the morning there, not the evening before
+in the United States, and the blocklist refresh and the Library rescan moved with it.
+`tools/simulate-ota.sh clock` proves the quiet hour and the cron line on that clock with the
+image's own `date` and `crond`; a household in another zone still sets it by hand until the
+walkthrough's own time-zone step (DESIGN §4) ships.
 
 **`tc-ota run --force` is the same pass the moment someone asks for it** — the PWA's Update now
 (through `ota.install`), or an operator at a shell. No command of the updater takes an admin
@@ -192,9 +205,9 @@ on demand. There is no `tc-ota install`: one asked-for command, and it is the ni
 | running = `target`, healthy twice in a row (a poll 30 s apart) within 15 min | **confirmed**: `last_applied`, `outcome = updated`, pending cleared |
 | running = `target`, unhealthy for 15 min — or three boots on it without settling | **rollback**: fetch `v<from>/manifest.json` (signed), same gates 4–5, flash the previous release with `pending = {target: from, rollback: true}`; the bad build goes into `blocked` first, whatever happens next |
 | running = `from` (still the old image) once | might be a power cut before the write, or an upgrade procd took whose flash failed: wait one more boot |
-| running = `from` twice | the upgrade was not written: give up, "did not finish — needs manual update" |
+| running = `from` twice | the upgrade was not written: give up, "did not finish" — and say who to ask |
 | neither | something else was flashed by hand: nothing of ours to settle |
-| the rollback image is unhealthy too, or the previous release is not on the channel | stop: `outcome = failed`, "needs manual support" — a human is needed, and the status says so |
+| the rollback image is unhealthy too, or the previous release is not on the channel | stop: `outcome = failed` — a person is needed, and the status says who to ask |
 
 **Health** (`tc-ota health`) is what the image must do by itself, with no uplink: `tc-state`
 writing its state file, `/travelcat/` served, `tc-api?op=state` answering JSON, `travel.cat`
@@ -226,8 +239,8 @@ runs `tc-ota unblock <build_id>`.
 | `update-available` | — | Update available · [Update now] · [Check again] |
 | `unreachable` | — | Couldn't check — can't reach the update server · [Try again] (a hotel without internet is normal) |
 | `updated` | — | Up to date · checked <when> (the sheet that started it says "All done!") |
-| `rolled-back` | "The new version did not settle, so this cat went back to the previous one." | as is |
-| `failed` | a calm sentence or null | as is; "needs manual support" ones deserve a call |
+| `rolled-back` | "Travel Cat went back to its previous version because the update did not work well here. Everything is working as before — there is nothing for you to do." | "Went back to the previous version"; the sheet is headed "Update was undone — nothing to do" |
+| `failed` | a calm sentence or null | as is. The three that need a person name one: "Ask … for help" / "Ask … to update it for you", where … is the identity's support contact (`support`, written by the owner in `tools/gen-identity.sh`; DESIGN §5) or, when none was written, "the person who gave you Travel Cat". Never "an admin", never "by cable" |
 
 ## 4. What an upgrade keeps — and the two traps it set
 
@@ -580,7 +593,7 @@ powered side by side: two different minutes in the quiet hour, no interaction.
 
 | Symptom | What it is | Do |
 |---|---|---|
-| `jq .ota` → `problem` ending in "needs support" | an update did not settle and there was no way back, or the upgrade was not written (twice on the old image with a marker in flight) | read `logread \| grep -E 'tc-ota\|upgrade'` and `/var/run/travelcat/ota.log`; fix by cable (`sysupgrade -n -v` the current release, FLASH-CHEAT §3) |
+| `jq .ota` → `problem` saying "Ask … for help" / "Ask … to update it for you" | an update did not settle and there was no way back, the upgrade was not written (twice on the old image with a marker in flight), or the release is too far ahead for one step (`min_build`) | this is the one case a recipient is told to come to you: read `logread \| grep -E 'tc-ota\|upgrade'` and `/var/run/travelcat/ota.log`; fix by cable (`sysupgrade -n -v` the current release, FLASH-CHEAT §3) |
 | `outcome: "rolled-back"` | the new version was not well on this cat; it is back on the previous one and the bad build is withdrawn here | nothing for the user; for the operator: find out what was unhealthy (`logread`), and do not expect that build on this cat again |
 | `outcome: "unreachable"` for days | no internet at night (normal on trip), or the channel moved/GitHub is down | nothing; if it persists at home, `tc-ota check` by ssh shows curl's error |
 | `outcome: "failed"`, "could not start" | the hand-off was refused, or nothing started within 60 s of `sysupgrade -v` returning — after the download and every check passed | read `/var/run/travelcat/ota.log` at once (tmpfs, gone after a reboot: tail it over ssh during the attempt). "Failed to create the configuration backup" names a file under `/etc`; anything after "Commencing upgrade" is procd's own answer to the hand-off. Without flashing anything: `sysupgrade -b - >/dev/null; echo $?` |

@@ -21,7 +21,37 @@ const ADMIN_APPLY_MS = 6000;         // what the engine gets to apply a change i
 const ADMIN_FORMAT_MS = 15000;       // …or to start a format it was handed
 const ADMIN_REARM_HINT = 'Still waiting — if the switch is already flipped, slide it back and flip it again. Each flip unlocks for 60 seconds.';
 const REAL_HOST = location.hostname === 'travel.cat';
-const MEDIA_BASE = REAL_HOST ? 'http://travel.cat:8081' : '';
+/* Where the Library's files are served from (DESIGN §install): tc-media's lighttpd, on the address this
+ * page itself was opened at — the same host, another port. Over http that is port 8081, whichever name
+ * carried the page (travel.cat or the LAN address). Over https it is the TLS listener on 8082: a secure
+ * page never loads plain-http media, and the cat's certificate answers for its trusted name alone. The
+ * page's own origin serves none of them, and index.html's CSP allows exactly these two. */
+const MEDIA_PORT = { 'http:': 8081, 'https:': 8082 };
+function mediaBaseFor(protocol, hostname) {
+  return MEDIA_PORT[protocol] && hostname ? `${protocol}//${hostname}:${MEDIA_PORT[protocol]}` : '';
+}
+const MEDIA_BASE = mediaBaseFor(location.protocol, location.hostname);
+/* How long a state has to last before the card adds its next step: a cat that cannot be reached gets
+ * "make sure your phone is on its Wi-Fi", one that is associated with no internet gets a way out. */
+const LOST_HINT_MS = 10000;
+const QUIET_ACTION_MS = 20000;
+/* A scan knocks every phone off the cat's Wi-Fi (the radio changes channel to look): asked for by the
+ * picker itself, at most this often, and a link lost this soon after asking is the scan's own doing. */
+const AUTO_SCAN_GAP_MS = 60000;
+const SCAN_KNOCK_MS = 20000;
+const SCAN_COPY = 'Looking for networks — your phone may reconnect briefly.';
+const JOIN_FAILED_COPY = 'Couldn’t join — check the password, or this network uses a sign-in or security type Travel Cat can’t use.';
+/* Who the recipient asks (DESIGN §5): the support contact the identity carries when the owner wrote one,
+ * and otherwise the one person who is always true. */
+const DEFAULT_SUPPORT = 'the person who gave you Travel Cat';
+function supportContact(st) {
+  const s = st && typeof st.support === 'string' ? st.support.trim() : '';
+  return s || DEFAULT_SUPPORT;
+}
+function catName(st) { return (st && st.display_name) || 'Travel Cat'; }
+function scanKnocked() {   // a link lost this soon after a scan was asked for is the scan's own doing
+  return S.connLost && !!U.scanAskedAt && Date.now() - U.scanAskedAt < SCAN_KNOCK_MS;
+}
 
 const DNS_PROFILES = [
   { id: 'adguard',    label: 'AdGuard',      blurb: 'Blocks ads & trackers',     recommended: true },
@@ -76,7 +106,7 @@ function freshState() {
   return {
     state: 'OFFLINE', uplink_ssid: null, portal_url: null, joining: null,
     dns_profile: 'adguard', dns_degraded: false, uptime: 0, cat: null,
-    display_name: null, hostname: null, tier: 'simple', led_night: false,
+    display_name: null, hostname: null, support: null, tier: 'simple', led_night: false,
     family_name: null, walkthrough_done: false, networks: [],
     wifi_password_set: false, wifi_password_rev: 0,
     admin: { unlocked: false, seconds_left: 0 },
@@ -112,6 +142,7 @@ const U = {
   joinFailed: null, joinRetry: null, joinPosting: false, joinPostAt: 0,
   scanningUntil: 0,
   netSig: '', wtOpen: false, wtStep: 0, wtResume: false, lastWtFocus: null,
+  netVisit: null, scanAskedAt: 0, lostSince: 0, assocSince: 0,
   wtDoneAt: 0, wtPosting: false, wtPostAt: 0,
   rebooting: false, rebootAt: 0, uptimeBefore: 0, sawOffline: false,
   updateSig: '', updateChecking: false, updateChecked: false, updateErr: '',
@@ -139,7 +170,7 @@ const U = {
 const MOCK = {
   state: 'ONLINE', uplink_ssid: 'HomeNet', portal_url: 'https://portal.example.com/login', joining: null,
   dns_profile: 'adguard', dns_degraded: false, uptime: 14400,
-  cat: 'Travel Cat', display_name: 'Travel Cat', hostname: 'travelcat',
+  cat: 'Travel Cat', display_name: 'Travel Cat', hostname: 'travelcat', support: null,
   tier: 'simple', led_night: false, family_name: null, walkthrough_done: false,
   wifi_password_set: false, wifi_password_rev: 0, admin: { unlocked: false, seconds_left: 0 },
   uplink_trusted: false, protection: 'strict', saved_networks: [],
@@ -603,6 +634,9 @@ function loadWifiRejoin() {
     U.wifiRejoin = r;
   } catch (err) { /* private mode / bad JSON */ }
 }
+function loadScanAsked() {   // when this phone last asked the cat to look for networks: the knock is worth remembering
+  try { U.scanAskedAt = Number(localStorage.getItem('tc-net-scan-at')) || 0; } catch (err) { /* storage unavailable */ }
+}
 
 async function flushJoinRetry() {
   if (!U.joinRetry || U.joinPosting) return;
@@ -800,6 +834,7 @@ function applyState(st) {
   if (lsig !== U.lib.indexSig) { U.lib.indexSig = lsig; U.lib.indexDirty = true; }
   S.loaded = true;
   S.connLost = false;
+  U.lostSince = 0;
 
   // joins: prefer the engine's joining/uplink truth; keep the local target until it resolves
   const serverJoining = typeof incoming.joining === 'string' && incoming.joining ? incoming.joining : null;
@@ -816,7 +851,7 @@ function applyState(st) {
     } else if (U.pendingConfirmed || Date.now() > U.pendingUntil) {
       U.joinFailed = U.pendingJoin;
       U.pendingJoin = null; U.pendingConfirmed = false; U.joinRetry = null;
-      toast(`Couldn’t connect to “${U.joinFailed}” yet — check the password and try again.`, 3200);
+      toast(JOIN_FAILED_COPY, 3600);
     }
   }
 
@@ -911,6 +946,7 @@ async function tick() {
     }
   } catch (err) {
     if (err && err.offline) {
+      if (!S.connLost) U.lostSince = Date.now();
       S.connLost = true;
       U.sawOffline = true;
       render();
@@ -1093,6 +1129,10 @@ function renderStatus(st) {
   let cls = 'pill pill-offline', pillText = 'Starting…', tone = 'loading';
   let mascot = 'cat-offline', title = 'Waking up…', sub = 'Talking to your cat…';
 
+  // how long the cat has been associated without internet, from its own state: the quiet card's way out
+  // appears after a while, however long this app itself has been open
+  if (st.state === 'ASSOCIATED' && !S.connLost) { if (!U.assocSince) U.assocSince = Date.now(); } else U.assocSince = 0;
+
   if (!S.loaded && !S.demo && !S.connLost && !U.rebooting) {
     // loading defaults
   } else if (U.rebooting) {
@@ -1100,7 +1140,10 @@ function renderStatus(st) {
     title = 'Back in a moment'; sub = 'Travel Cat is restarting — this usually takes about 30 seconds.';
   } else if (S.connLost) {
     tone = 'offline'; cls = 'pill pill-offline'; pillText = 'Reconnecting…'; mascot = 'cat-offline';
-    title = "Can't reach Travel Cat"; sub = 'Checking again automatically — hang tight.';
+    title = "Can't reach Travel Cat";
+    sub = scanKnocked() ? SCAN_COPY
+      : 'Checking again automatically — hang tight.'
+        + (Date.now() - U.lostSince >= LOST_HINT_MS ? ` Make sure your phone is connected to ${catName(st)}’s Wi-Fi.` : '');
   } else {
     const joinTarget = st.joining || U.pendingJoin || null;
     const joinedNow = joinTarget && (st.state === 'ONLINE' || st.state === 'PORTAL') && st.uplink_ssid === joinTarget;
@@ -1110,16 +1153,18 @@ function renderStatus(st) {
     } else if (st.state === 'ONLINE') {
       tone = 'online'; cls = 'pill pill-online'; pillText = 'Online'; mascot = 'cat-happy'; title = 'Online';
       const who = st.family_name ? `the ${st.family_name}` : 'everyone here';
-      sub = st.uplink_ssid ? `Sharing “${st.uplink_ssid}” with ${who}.` : 'Connected and sharing the internet.';
+      sub = st.uplink_ssid ? `Sharing “${st.uplink_ssid}” with ${who}.` : 'Sharing the internet from the network cable.';
     } else if (st.state === 'PORTAL') {
       tone = 'portal'; cls = 'pill pill-portal'; pillText = 'Sign in needed'; mascot = 'cat-portal';
       title = 'Almost there'; sub = 'This network wants a quick sign-in.';
     } else if (st.state === 'ASSOCIATED') {
       tone = 'assoc'; cls = 'pill pill-assoc'; pillText = 'No internet yet'; mascot = 'cat-associated';
-      title = 'Connected, but quiet'; sub = `Joined “${st.uplink_ssid || 'a network'}” — waiting for the internet.`;
+      title = 'Connected, but quiet';
+      sub = st.uplink_ssid ? `Joined “${st.uplink_ssid}” — waiting for the internet.` : 'Connected by cable — waiting for the internet.';
     } else if (U.joinFailed) {
       tone = 'offline'; cls = 'pill pill-offline'; pillText = 'No network'; mascot = 'cat-portal';
-      title = 'Couldn’t connect yet'; sub = `Check the password for “${U.joinFailed}” and try again.`;
+      title = 'Couldn’t join';
+      sub = `Check the password for “${U.joinFailed}”, or this network uses a sign-in or security type Travel Cat can’t use.`;
     } else {
       tone = 'offline'; cls = 'pill pill-offline'; pillText = 'No network'; mascot = 'cat-offline';
       title = 'Not connected'; sub = 'Pick a network to get Travel Cat online.';
@@ -1140,11 +1185,14 @@ function renderStatus(st) {
   const joining = !!joinTarget && !((st.state === 'ONLINE' || st.state === 'PORTAL') && st.uplink_ssid === joinTarget);
   const isPortal = ready && !joining && st.state === 'PORTAL';
   const isOffline = ready && !joining && st.state === 'OFFLINE';
-  setHidden(action, !(isPortal || isOffline));
+  // the quiet card is where a network that cannot be used lands: once it has lasted a while, it offers the
+  // way out the offline card always had
+  const isQuietLong = ready && !joining && st.state === 'ASSOCIATED' && Date.now() - U.assocSince >= QUIET_ACTION_MS;
+  setHidden(action, !(isPortal || isOffline || isQuietLong));
   if (isPortal) {
     setText(action, 'Finish sign-in');
     action.dataset.act = 'portal';
-  } else if (isOffline) {
+  } else if (isOffline || isQuietLong) {
     setText(action, U.joinFailed ? 'Try again' : 'Pick a network');
     action.dataset.act = 'networks';
   }
@@ -1482,14 +1530,27 @@ function otaView(st) {   // the updater's status, as the PWA reads it (docs/OTA.
     problem: typeof o.problem === 'string' ? o.problem : '',
   };
 }
-function buildLabel(id) {   // a build stamp (YYYYMMDDhhmm, the channel's own clock) as one readable name
-  const n = String(id == null ? '' : id);
-  return /^\d{12}$/.test(n) ? `${n.slice(0, 4)}-${n.slice(4, 6)}-${n.slice(6, 8)} ${n.slice(8, 10)}:${n.slice(10, 12)}` : n;
+function buildWhen(id) {   // a build stamp (YYYYMMDDhhmm, UTC — the channel's own clock) as a date and time in this
+  const n = String(id == null ? '' : id);   // phone's time zone
+  if (!/^\d{12}$/.test(n)) return '';
+  const d = new Date(Date.UTC(+n.slice(0, 4), +n.slice(4, 6) - 1, +n.slice(6, 8), +n.slice(8, 10), +n.slice(10, 12)));
+  if (Number.isNaN(d.getTime())) return '';
+  try {
+    return d.toLocaleString(undefined, { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' });
+  } catch (err) { return n; }
 }
-function updateRowText(ota) {   // the Settings row: what the cat knows about its own version, in four words
+function versionLabel(rel) {   // what people call a release: its version name, and only then when it was built
+  if (!rel || typeof rel !== 'object') return '';
+  const name = typeof rel.version === 'string' && rel.version ? `Travel Cat ${rel.version}` : 'Travel Cat';
+  const when = buildWhen(rel.build_id);
+  return when ? `${name} · ${when}` : name;
+}
+function updateRowText(ota) {   // the Settings row: what the cat knows about its own version, in a few words
   if (ota.updating) return 'Updating…';
   if (ota.checking) return 'Checking…';
   if (ota.available) return 'Update available';
+  // a rollback is the system working: the cat is well again, on its previous version, with nothing to do
+  if (ota.outcome === 'rolled-back') return 'Went back to the previous version';
   if (ota.problem) return 'Needs attention';
   if (!ota.outcome) return 'Check for updates';
   if (ota.outcome === 'unreachable') return 'Couldn’t check';
@@ -1523,7 +1584,8 @@ function renderConn() {
     show = true;
     text = U.rebooting
       ? (S.connLost ? 'Travel Cat is restarting — back in about 30 seconds…' : 'Restarting Travel Cat — back in about 30 seconds…')
-      : 'Travel Cat went quiet — trying again…';
+      // a link lost while the picker is looking for networks is the scan's own doing, and is said so
+      : scanKnocked() ? SCAN_COPY : 'Travel Cat went quiet — trying again…';
   } else if (rj && !S.loaded) { show = true; text = wifiRejoinHint(rj.expect); }
   setHidden(b, !show);
   if (show) setText(b, text);
@@ -1561,21 +1623,34 @@ function renderSavedNetworks(st, savedList) {
   }
 }
 
+function autoScanIfEmpty() {   // the picker is open on an empty list: look for networks by itself
+  if (!U.netVisit || U.netVisit.scanned) return;   // once per visit: every scan knocks the phones off the Wi-Fi
+  if (!S.loaded || S.connLost || (S.state.networks || []).length) return;
+  // nothing may be laid over the picker — the walkthrough included, which on a reload opens right after the
+  // first render: its knock warning would be hidden behind it. The ask waits for a render with nothing over it
+  if (U.wtOpen || U.sheet || walkthroughDue()) return;
+  U.netVisit.scanned = true;
+  if (Date.now() - U.scanAskedAt < AUTO_SCAN_GAP_MS) return;   // and two visits close together ask once
+  rescan(true);
+}
+
 function renderNetworks(st) {
+  autoScanIfEmpty();
   const nets = Array.isArray(st.networks) ? st.networks : [];
   const savedList = Array.isArray(st.saved_networks) ? st.saved_networks : [];
   renderSavedNetworks(st, savedList);
   const savedMap = new Map(savedList.map((s) => [s.ssid, !!s.trusted]));
   const isSaved = (n) => n.saved === true || savedMap.has(n.ssid);
   const isTrusted = (n) => isSaved(n) && (n.trusted === true || savedMap.get(n.ssid) === true);
-  const scanning = U.scanningUntil > Date.now();
+  const scanning = U.scanningUntil > Date.now() && nets.length === 0;   // the list arriving is the scan's answer: the wait ends with it
   const rescan = $('#btn-rescan');
-  setText(rescan, scanning ? 'Scanning…' : 'Scan again');
+  setText(rescan, scanning ? 'Looking…' : 'Look again');
   rescan.disabled = scanning;
   setHidden($('#net-list'), nets.length === 0);
   setHidden($('#net-empty'), nets.length > 0);
   if (nets.length === 0) {
-    setText($('#net-empty-text'), scanning ? 'Looking for networks around you…' : 'No networks in range yet. Tap Scan again in a moment.');
+    // asked a moment ago: the radios are still looking, or the phone is off the Wi-Fi because they are
+    setText($('#net-empty-text'), scanning || scanKnocked() ? SCAN_COPY : 'No networks found yet. Tap Look again in a moment.');
   }
   const status = $('#net-status');
   const joiningNow = S.state.joining || U.pendingJoin || null;
@@ -1617,8 +1692,10 @@ function renderNetworks(st) {
   }
 }
 
-async function rescan() {
-  if (U.scanningUntil > Date.now()) return;
+async function rescan(automatic) {   // automatic: the picker asked by itself, so there is no one to tell
+  if (U.scanningUntil > Date.now() && !(S.state.networks || []).length) return;
+  U.scanAskedAt = Date.now();
+  try { localStorage.setItem('tc-net-scan-at', String(U.scanAskedAt)); } catch (err) { /* private mode */ }
   U.scanningUntil = Date.now() + 6000;
   renderNetworks(S.state);
   try {
@@ -1626,7 +1703,11 @@ async function rescan() {
   } catch (err) {
     U.scanningUntil = 0;
     renderNetworks(S.state);
-    toast(err.code === 'offline' ? 'Can’t reach Travel Cat right now.' : 'Couldn’t scan — try again in a moment.');
+    // offline: the ask stands. The request may well have reached the cat, and the scan it started is what
+    // dropped the phone — that is the knock, and the next steps must still say so
+    if (err.code === 'offline') { if (!automatic) toast('Can’t reach Travel Cat right now.'); return; }
+    U.scanAskedAt = 0;   // the cat answered with an error: nothing was asked of it
+    toast('Couldn’t look for networks — try again in a moment.');
     return;
   }
   setTimeout(() => {
@@ -1835,6 +1916,14 @@ function renderSettings(st) {
   else if (rj) wpNoteText = wifiRejoinHint(rj.expect);
   setText(wpNote, wpNoteText);
   setHidden(wpNote, !wpNoteText);
+
+  // About this Travel Cat: who gave it, what it runs, who to ask. The contact is the identity's, written by
+  // the owner; with none, the one true answer is named and no second row repeats it.
+  const contact = typeof st.support === 'string' ? st.support.trim() : '';
+  setText($('#about-giver'), contact);
+  setHidden($('#about-given'), !contact);
+  setText($('#about-ask'), `Ask ${contact || DEFAULT_SUPPORT}`);
+  setText($('#about-version'), versionLabel(otaView(st).current) || 'Version is not known yet');
 }
 
 async function setTier(tier) {
@@ -2255,7 +2344,7 @@ function renderUpdateSheet() {
   };
   body.replaceChildren();
   actionsEl.replaceChildren();
-  const cur = ota.current && ota.current.build_id ? buildLabel(ota.current.build_id) : 'an older build';
+  const cur = versionLabel(ota.current) || 'an older build';
 
   if (ota.updating) {
     setTitle('Updating Travel Cat…');
@@ -2280,14 +2369,14 @@ function renderUpdateSheet() {
     close();
   } else if (!ota.supported) {
     setTitle('Software update');
-    body.append(p('sheet-text', 'This Travel Cat has no identity, so it can’t update itself. It needs an update by cable.'));
+    body.append(p('sheet-text', `This Travel Cat can’t update itself. Ask ${supportContact(st)} to update it for you.`));
     close();
   } else if (ota.available) {
     const av = ota.available;
     const notes = String(av.notes || '').trim();
     setTitle('Update ready');
     body.append(
-      p('sheet-status', `Travel Cat ${buildLabel(av.build_id)} is ready`),
+      p('sheet-status', `${versionLabel(av) || 'A new version of Travel Cat'} is ready`),
       p('sheet-text', `This one is on ${cur}.`),
       ...(notes ? [p('sheet-text', notes.slice(0, 200))] : []),
       p('sheet-text', 'It takes a few minutes, and Travel Cat restarts itself when it’s done. Your Wi-Fi networks and settings stay put.'));
@@ -2296,14 +2385,14 @@ function renderUpdateSheet() {
     body.append(autoRow());
     close();
   } else if (ota.problem) {
-    setTitle('Software update needs attention');
+    setTitle(ota.outcome === 'rolled-back' ? 'Update was undone — nothing to do' : 'Software update needs attention');
     body.append(p('sheet-text', ota.problem));
     act('Check again', 'plain', again);
     body.append(autoRow());
     close();
   } else if (ota.outcome && ota.outcome !== 'unreachable') {
     setTitle('Travel Cat is up to date');
-    body.append(p('sheet-status', `Travel Cat ${cur}`),
+    body.append(p('sheet-status', cur),
       p('sheet-text', ota.lastCheck ? `Checked ${formatWhen(ota.lastCheck)}.` : 'Nothing new right now.'));
     act('Check again', 'plain', again);
     body.append(autoRow());
@@ -2311,7 +2400,7 @@ function renderUpdateSheet() {
   } else {
     const lost = ota.outcome === 'unreachable';
     setTitle('Software update');
-    body.append(p('sheet-status', `Travel Cat ${cur}`),
+    body.append(p('sheet-status', cur),
       p('sheet-text', lost
         ? 'Travel Cat can’t reach the update server right now. Nothing was changed — try again when it’s online.'
         : 'Travel Cat checks for new versions each night. Check now, or update the moment one is waiting.'));
@@ -3518,6 +3607,8 @@ function renderWtDone() {
   setText(copy, standalone
     ? `You’re all set${fam}. Travel Cat is ready whenever you are.`
     : `One last thing${fam} — put Travel Cat on your home screen ${canInstallAsApp() ? 'so it opens like an app' : 'so it’s one tap away'}.`);
+  // the one thing the first five minutes never said: the cat's own Wi-Fi has no password until someone adds one
+  setHidden($('#wt-wifi-note'), !!S.state.wifi_password_set);
   const how = $('#wt-install-how');
   how.replaceChildren();
   if (!standalone) how.append(installHow(true));
@@ -3648,10 +3739,12 @@ async function wtNameNext() {
   showWtStep(2);
 }
 
+function walkthroughDue() {   // the walkthrough is about to lie over whatever is on screen: not finished, not put away this
+  return !U.wtResume && !S.state.walkthrough_done && !wtPending() && sessionStorage.getItem('tc-wt-dismissed') !== '1';   // session, and not put off ("Pick a network now")
+}
 function maybeOpenWalkthrough() {
-  if (U.wtOpen || U.wtResume || U.sheet || !S.loaded || S.connLost || U.rebooting) return;
-  if (S.state.walkthrough_done || wtPending()) return;
-  if (sessionStorage.getItem('tc-wt-dismissed') === '1') return;
+  if (U.wtOpen || U.sheet || !S.loaded || S.connLost || U.rebooting) return;
+  if (!walkthroughDue()) return;
   openWalkthrough(0);
 }
 
@@ -5121,8 +5214,12 @@ function route() {
   const sub = parts[1] || '';
   let name = parts[0];
   if (!SCREENS.includes(name) && !(window.extrasScreens || []).includes(name)) name = 'home';
+  // a visit of the picker — entering it, not being routed while on it — may ask for one scan of its own
+  if (name === 'networks' && U.route !== 'networks') U.netVisit = { scanned: false };
+  if (name !== 'networks') U.netVisit = null;
   U.route = name;
   for (const sec of $$('.screen')) sec.hidden = sec.id !== `screen-${name}`;
+  if (name === 'networks') renderNetworks(S.state);   // at once: an empty picker starts looking before the next poll
   window.scrollTo(0, 0);
   if (name === 'library') {
     if (['photos', 'music', 'videos', 'files'].includes(sub)) U.lib.tab = sub;
@@ -5235,7 +5332,7 @@ function wire() {
     const n = (S.state.networks || [])[Number(row.dataset.idx)];
     if (n) joinNetwork(n);
   });
-  $('#btn-rescan').addEventListener('click', rescan);
+  $('#btn-rescan').addEventListener('click', () => rescan());   // a plain tap: the click event must not read as "automatic"
 
   $('#row-led').addEventListener('click', toggleLed);
   $('#row-update').addEventListener('click', openUpdateSheet);
@@ -5340,6 +5437,7 @@ if ('serviceWorker' in navigator && window.isSecureContext) {
 loadWtPending();
 loadWifiPwPending();
 loadWifiRejoin();
+loadScanAsked();
 wire();
 restorePlayer();
 route();

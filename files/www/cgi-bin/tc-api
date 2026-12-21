@@ -78,7 +78,8 @@ if [ "$op" = "state" ]; then
     '"$body"' + {
       cat: ('"$unit"'.cat_name // '"$body"'.cat),
       display_name: ('"$unit"'.cat_name // null),
-      hostname: ('"$unit"'.hostname // null)
+      hostname: ('"$unit"'.hostname // null),
+      support: ('"$unit"'.support // null)
     } + {
       networks: ('"$nets"' // [] | map(. as $x | $x + {
         current: ($x.ssid == ('"$body"'.uplink_ssid // "")),

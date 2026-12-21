@@ -482,6 +482,14 @@ observe() {   # -> obs_assoc (associated at L2?), obs_ipv4 (a lease?), obs_ssid
 		jsonfilter -q -e '@.up' -e '@["ipv4-address"][0].address')
 	case "$st" in "true$NL"?*) obs_ipv4=1 ;; esac
 }
+wired_uplink() {   # 0 when the stock `wan` interface is up and holds a default route: the network cable is the uplink
+	local st          # (a hotel's wire in the WAN port). No station exists then, and without this the cat ran
+	st=$(ubus -t 2 -S call network.interface.wan status 2>/dev/null) || return 1   # fine with no way to say so
+	[ -n "$st" ] || return 1
+	# netifd reports `mask` as a number, and jsonfilter compares by JSON type: "0" in quotes matches nothing
+	printf '%s' "$st" | jsonfilter -q -e '@.up' -e '@.route[@.mask=0].target' 2>/dev/null |
+		tr '\n' ' ' | grep -qx 'true 0\.0\.0\.0 '
+}
 
 scan_now() {   # refresh the picker's list from the radios, in the background: a scan takes seconds
 	# ON DEMAND ONLY: on this mt76 radio a scan kicks associated clients off BOTH APs, so a blind
@@ -1431,6 +1439,10 @@ tick() {   # one pass: consume actions, look at the world, decide, publish (DNS 
 	now
 	read_cfg
 	observe
+	# A wired uplink stands in for a station that has no lease: link and lease are there, and the same probe
+	# judges it (ONLINE, a portal to sign in to, or associated with no internet). It is the wire that carries
+	# the internet then, so no Wi-Fi network is named.
+	if [ "$obs_ipv4" = 0 ] && wired_uplink; then obs_assoc=1 obs_ipv4=1 obs_ssid=""; fi
 	if [ "$obs_assoc$obs_ipv4|$obs_ssid" != "$obs_last" ]; then   # a new association or lease: probe at once
 		obs_last="$obs_assoc$obs_ipv4|$obs_ssid"
 		force_probe=1 miss=0

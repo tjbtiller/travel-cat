@@ -75,7 +75,7 @@ stage() {
     ota_usign -G -p "$B/pristine/etc/travelcat/ota.pubkey" -s "$TC_OTA_KEY" -c "simulate-ota throwaway key" >/dev/null
     export TC_OTA_PUBKEY=$B/pristine/etc/travelcat/ota.pubkey
   fi
-  prepare_inputs; guest_boot "" > "$B/guest-boot.sh"
+  prepare_inputs; guest_boot "" "" 1 0 > "$B/guest-boot.sh"   # this tree's overlay is on it: its clock and schema are enforced
   out=$(run_guest "$B/pristine" "$B/guest-boot.sh") || true
   echo "== first boot of the image with this overlay (simulate-firstboot.sh's own checks): $(echo "$out" | tail -n 1)"
   echo "$out" | grep -E '^  FAIL' || true
@@ -288,7 +288,12 @@ scenario_check() {   # asking the channel: signature, board, order, reachability
   jq '.min_build = 999999999999' "$rel/manifest.json" > "$B/channel/stable/latest.json"
   ota_usign -S -s "$TC_OTA_KEY" -m "$B/channel/stable/latest.json" -x "$B/channel/stable/latest.json.sig" >/dev/null
   ota check
-  ck "too far behind for this update: says so, offers nothing" "$(status '.outcome, .problem' | tr '\n' ' ')" "failed This cat is too far behind to update itself. An admin will update it by cable."
+  ck "too far behind for this update: says so, offers nothing" "$(status '.outcome, .problem' | tr '\n' ' ')" "failed This cat is too far behind to update itself. Ask the person who gave you Travel Cat to update it for you."
+  # …and whoever the identity names is who it says (DESIGN §5): a dead end is never a person-less one
+  jq '.support = "Aunt Robin (call or text 555-0100)"' "$B/root/etc/travelcat/unit.json" > "$B/unit.json" && mv -f "$B/unit.json" "$B/root/etc/travelcat/unit.json"
+  ota check
+  ck "…with a support contact in the identity, the sentence names that person and how to reach them" "$(status .problem)" "This cat is too far behind to update itself. Ask Aunt Robin (call or text 555-0100) to update it for you."
+  jq 'del(.support)' "$B/root/etc/travelcat/unit.json" > "$B/unit.json" && mv -f "$B/unit.json" "$B/root/etc/travelcat/unit.json"
 
   fresh; device_url "http://127.0.0.1:$(( $(port) + 1 ))"; point "$rel" stable
   ota check
@@ -412,7 +417,7 @@ scenario_handoff() {   # `sysupgrade -v` answering non-zero is not a refusal: th
   ck "…with the image it goes back to still in place" "$([ -e "$B/tmp/travelcat-ota/image.bin" ] && echo yes || echo no)" yes
   inflight "$new" "$new" "$(my_build)"; echo down > "$B/mock/app"; echo refused > "$B/mock/sysupgrade-start"
   ota postboot
-  ck "a rollback procd refuses is given up, as before" "$(fstate '.pending, .outcome' | tr '\n' ' ')$(status .problem)" "null failed The update did not finish. This cat needs an admin."
+  ck "a rollback procd refuses is given up, as before — and the dead end names a person, never an admin" "$(fstate '.pending, .outcome' | tr '\n' ' ')$(status .problem)" "null failed The update did not finish. Ask the person who gave you Travel Cat for help."
 }
 
 scenario_lock() {   # one updater at a time: cron, the engine's actions and postboot share one lock
@@ -577,15 +582,20 @@ scenario_postboot() {   # the box came back with an update in flight: judge, con
   echo up > "$B/mock/app"; : > "$B/mock/log"; reboot "$mine"
   ota postboot
   ck "back on the previous release and healthy" "$(fstate '.pending, .outcome' | tr '\n' ' ')" "null rolled-back"
-  ck "…in one calm sentence" "$(status .problem)" "The new version did not settle, so this cat went back to the previous one."
+  ck "…in one calm sentence" "$(status .problem)" "Travel Cat went back to its previous version because the update did not work well here. Everything is working as before — there is nothing for you to do."
   ck "…the withdrawn build stays withdrawn" "$(fstate ".blocked | index($new) != null")" true
   ota status
   ck "…and the status offers nothing" "$(status .available)" null
 
   inflight "$new" "$new" $(( mine - 999 )); echo down > "$B/mock/app"; : > "$B/mock/log"   # unhealthy, and from a build the channel never had
   ota postboot
-  ck "no way back: stops, and says the cat needs an admin" "$(fstate '.pending, .outcome' | tr '\n' ' ')$(sysupgrade_calls)" "null failed"
-  ck "…in one calm sentence" "$(status .problem)" "The update did not finish. This cat needs an admin."
+  ck "no way back: stops, and says who to ask" "$(fstate '.pending, .outcome' | tr '\n' ' ')$(sysupgrade_calls)" "null failed"
+  ck "…in one calm sentence" "$(status .problem)" "The update did not finish. Ask the person who gave you Travel Cat for help."
+  inflight "$new" "$new" $(( mine - 999 )); echo down > "$B/mock/app"; : > "$B/mock/log"   # inflight resets the device: the contact goes on afterwards
+  jq '.support = "Aunt Robin (call or text 555-0100)"' "$B/root/etc/travelcat/unit.json" > "$B/unit.json" && mv -f "$B/unit.json" "$B/root/etc/travelcat/unit.json"
+  ota postboot
+  ck "…and with a support contact in the identity, the sentence names that person instead" "$(status .problem)" "The update did not finish. Ask Aunt Robin (call or text 555-0100) for help."
+  jq 'del(.support)' "$B/root/etc/travelcat/unit.json" > "$B/unit.json" && mv -f "$B/unit.json" "$B/root/etc/travelcat/unit.json"
   ck "…the bad build is still withdrawn" "$(fstate '.blocked | join(",")')" "$new"
 
   inflight "$new" "$new" "$mine" 2   # third boot on an image that has not settled
@@ -598,7 +608,7 @@ scenario_postboot() {   # the box came back with an update in flight: judge, con
   ck "still the old image once: might be a power cut before the write — wait" "$(fstate '.pending.boots')" 1
   reboot "$mine"; ota postboot
   ck "still the old image twice: it never started — give up, say so" "$(fstate '.pending, .outcome' | tr '\n' ' ')" "null failed"
-  ck "…in one calm sentence" "$(status .problem)" "The update did not finish. This cat needs an admin."
+  ck "…in one calm sentence" "$(status .problem)" "The update did not finish. Ask the person who gave you Travel Cat for help."
   ck "…and nothing was flashed" "$(sysupgrade_calls)" ""
 
   inflight $(( new + 50 )) "$new" "$mine"
@@ -621,6 +631,64 @@ scenario_health() {   # what postboot judges an image by — and what it deliber
   ap_up; touch -d '5 minutes ago' "$B/tmp/run/travelcat/state.json"; ota health; ck "tc-state not writing state" "$OUT" "ok tc-state"
   touch "$B/tmp/run/travelcat/state.json"; echo '{"state":"OFFLINE"}' > "$B/tmp/run/travelcat/state.json"; ota health
   ck "no uplink is NOT a health failure (3 am in a hotel)" "$OUT" "ok"
+}
+
+scenario_clock() {   # "03:00 local" is true (docs/OTA.md §3.1): the image sets the cat's clock to US Mountain time, so
+                     # tc-ota's quiet hour and every cron line are read there — never at 03:00 UTC, the US evening
+  local l u z line
+  fresh
+  ck "the image's own system init gives every process the zone uci holds (/tmp/TZ, read through /etc/TZ)" \
+     "$(grep -c -F 'echo "$timezone" > /tmp/TZ' "$B/root/etc/init.d/system")" 1
+  guest 'uci -q get system.@system[0].timezone'
+  ck "the zone a cat has, once the image's first boot has run" "$OUT" "MST7MDT,M3.2.0,M11.1.0"
+  guest 'echo "$(uci -q get system.@system[0].timezone)" > /tmp/TZ; date +%Z; date +%H; date -u +%H'
+  z=$(echo "$OUT" | sed -n 1p); l=$(echo "$OUT" | sed -n 2p); l=${l#0}; u=$(echo "$OUT" | sed -n 3p); u=${u#0}
+  ck "…what a boot leaves in /tmp/TZ: the image's own date reads it — the zone's name, 7 or 6 hours behind UTC" "$z/$(( (l - u + 24) % 24 ))" \
+     "$(TZ='MST7MDT,M3.2.0,M11.1.0' date +%Z)/$(( ( $(TZ='MST7MDT,M3.2.0,M11.1.0' date +%k) - $(date -u +%k) + 24 ) % 24 ))"
+  # in_window() reads `date +%H`, on whatever clock its sandbox has: a fresh tmpfs has no /tmp/TZ and falls back
+  # to UTC, so each run gets what a boot leaves (boot_clock), and that is checked before the pass is judged
+  boot_clock() { guest 'mkdir -p /tmp; echo "$(uci -q get system.@system[0].timezone)" > /tmp/TZ; date +%Z'; }
+  guest "uci set travelcat.config.walkthrough_done=1; uci commit travelcat; chmod 0644 /etc/config/travelcat"
+  device_url "http://127.0.0.1:1"   # nothing to reach: a pass that leaves the window ends at its check
+  boot_clock
+  ck "what a boot leaves for tc-ota: the cat's zone in /tmp/TZ, so its clock is the cat's" "$OUT" "$z"
+  EXTRA=(--unsetenv TC_OTA_HOUR_NOW --setenv TC_OTA_HOUR "$l"); ota run
+  ck "the quiet hour, set to the hour the CAT's clock says: the pass is inside its window" "$(logged 'not the quiet hour' && echo outside || echo inside)" inside
+  EXTRA=(--unsetenv TC_OTA_HOUR_NOW --setenv TC_OTA_HOUR "$u"); fresh; device_url "http://127.0.0.1:1"
+  guest "uci set travelcat.config.walkthrough_done=1; uci commit travelcat; chmod 0644 /etc/config/travelcat"; boot_clock
+  ota run
+  ck "…set to the UTC hour, which is another hour on the cat: outside (03:00 UTC is not 03:00 here)" "$(logged 'not the quiet hour' && echo outside || echo inside)" outside
+  EXTRA=()
+  ota cron; guest 'crontab -l'; line=$(echo "$OUT" | grep -E '^[0-9]{2} 03 \* \* \* /usr/bin/tc-ota run$')
+  ck "the nightly line still says 03 — the hour tc-ota compares against the cat's own clock" "$(echo "$line" | awk '{print $2}')" 03
+  # …and cron reads that line on the same clock: the image's own crond, with a line for every minute of the CAT's
+  # hour and one for every minute of the UTC hour (and of the hour after each, so a turn of the hour mid-wait
+  # changes nothing), logging each job it dispatches. Only the cat's own hour may be dispatched, at two minute
+  # boundaries in a row. The job's own process cannot start in this sandbox: an unprivileged user namespace
+  # denies the setgroups(2) call crond makes for every job (the line after each dispatch says so), so crond's own
+  # dispatch record is the proof. Mostly waiting: two minutes.
+  cat > "$B/crond.sh" <<'EOF'
+echo "$(uci -q get system.@system[0].timezone)" > /tmp/TZ
+lh=$(date +%H); lh=${lh#0}; uh=$(date -u +%H); uh=${uh#0}; th=$(( lh % 24 )); nh=$(( (th + 1) % 24 )); uh2=$(( (uh + 1) % 24 ))
+printf '* %02d * * * touch /tmp/fired-cat\n* %02d * * * touch /tmp/fired-cat-next-hour\n' "$th" "$nh" > /tmp/cron.new
+printf '* %02d * * * touch /tmp/fired-utc\n* %02d * * * touch /tmp/fired-utc-next-hour\n' "$uh" "$uh2" >> /tmp/cron.new
+crontab /tmp/cron.new
+: >/tmp/crond.log
+crond -f -c /etc/crontabs -L /tmp/crond.log >/dev/null 2>&1 &
+pid=$!
+i=0; while [ "$(grep -c 'cmd touch /tmp/fired-cat' /tmp/crond.log)" -lt 2 ] && [ "$i" -lt 150 ]; do sleep 1; i=$((i + 1)); done
+sleep 5
+kill "$pid" 2>/dev/null
+c=$(grep -c 'cmd touch /tmp/fired-cat' /tmp/crond.log); u=$(grep -c 'cmd touch /tmp/fired-utc' /tmp/crond.log); a=$(grep -c 'USER root pid' /tmp/crond.log)
+if [ "$c" -ge 2 ] && [ "$u" = 0 ] && [ "$a" = "$c" ]; then v=ok; else v="cat=$c utc=$u dispatched=$a"; fi
+echo "verdict=$v"
+echo "evidence waited=${i}s zone=$(date +%Z) cat-hours=$th,$nh utc-hours=$uh,$uh2 log=[$(tr '\n' ';' </tmp/crond.log | cut -c1-240)]"
+EOF
+  run_script "$B/root" "$B/crond.sh"
+  ck "the image's own crond dispatches the CAT-hour line at two minute boundaries — and never the UTC hour's" "$(echo "$OUT" | sed -n 's/^verdict=//p')" "ok"
+  echo "        $(echo "$OUT" | sed -n 's/^evidence //p' | cut -c1-330)"
+  ota cron; guest 'crontab -l'
+  ck "…and the nightly line is back as tc-ota writes it, exactly once" "$(echo "$OUT" | grep -c '/usr/bin/tc-ota run')" 1
 }
 
 # ---- what a keep-config upgrade really keeps ---------------------------------------------------------------
@@ -671,6 +739,12 @@ uci commit wireless
 sed -i 's|^root:[^:]*:|root:$1$abc$xyzhash:|' /etc/shadow
 uci set dropbear.@dropbear[0].PasswordAuth='on'; uci set dropbear.@dropbear[0].RootPasswordAuth='on'; uci commit dropbear   # the older image's default
 rm -f /etc/rc.d/S20https-dns-proxy
+# …on the PREVIOUS release: its stamp, and the clock config_generate leaves because no image ever set one
+# (docs/OTA.md §3.1 — this tree's first boot has already moved both on, so they are written back)
+uci set travelcat.config.schema=2
+uci set system.@system[0].timezone=GMT0
+uci set system.@system[0].zonename=UTC
+uci commit travelcat; chmod 0644 /etc/config/travelcat; uci commit system
 jq -n '{schema:1,pending:{target:2,from:1,started:1,boots:1,rollback:false},blocked:[],seen:null,last_check:5,last_applied:null,last_applied_version:null,outcome:null,problem:null}' > /etc/travelcat/ota-state.json
 # … and an extra it added from the private channel: the RECORD is the cat's (kept); the files are
 # not in the keep list on purpose — the new ROM's overlay replaces them and the next check restores them
@@ -724,7 +798,16 @@ sha256sum /etc/travelcat/tls/privkey.pem /etc/travelcat/tls/fullchain.pem > /tc-
 echo "tls_https=$(uci -q get uhttpd.main.listen_https)|$(uci -q get uhttpd.main.cert)|$(uci -q get uhttpd.main.redirect_https)"
 echo "defaults=[$(ls /etc/uci-defaults | tr '\n' ' ')]"
 echo "schema=$(uci -q get travelcat.config.schema)"
+echo "zone=$(uci -q get system.@system[0].timezone)"
+echo "zname=$(uci -q get system.@system[0].zonename)"
+echo "zdate=$(echo "$(uci -q get system.@system[0].timezone)" > /tmp/TZ; date +%Z)"
 echo "doh_link=$([ -e /etc/rc.d/S20https-dns-proxy ] && echo yes || echo no)"
+EOF
+  cat > "$B/chosen-zone.sh" <<'EOF'
+# the owner picked a zone for this cat by hand (uci set system.@system[0].timezone=…), on the previous release
+uci set system.@system[0].timezone='EST5EDT,M3.2.0,M11.1.0'
+uci commit system
+/sbin/sysupgrade -b /tc-sim/mock/sysupgrade.tgz
 EOF
   fresh; run_script "$B/root" "$B/configure.sh"
   ck "the backup archive is the image's own sysupgrade -b at work" "$([ -s "$B/mock/sysupgrade.tgz" ] && echo yes || echo no)" yes
@@ -750,7 +833,10 @@ EOF
   ck "the TLS pair rides over the upgrade, key and cert byte for byte (compared, never shown)" "$(cmp -s "$B/mock/tls-before.sha" "$B/mock/tls-after.sha" && echo same || echo differs)" same
   ck "…so https is back on at the first boot after the upgrade" "$(ev tls_https)" "0.0.0.0:443|/etc/travelcat/tls/fullchain.pem|0"
   ck "every uci-defaults script of the new ROM ran again and was consumed" "$(ev defaults)" "[]"
-  ck "…the schema stamp lives in the kept config" "$(ev schema)" 2
+  ck "…the schema stamp moves with the release: the migration step for the clock has run" "$(ev schema)" 3
+  ck "an upgraded cat's clock leaves UTC for the zone the image ships (docs/OTA.md §3.1): the stock default, replaced once" "$(ev zone)" "MST7MDT,M3.2.0,M11.1.0"
+  ck "…and the stock zonename that would overrule it goes with it" "$(ev zname)" ""
+  ck "…and the image's own date keeps it, the way cron and tc-ota read it" "$(ev zdate)" "$(TZ='MST7MDT,M3.2.0,M11.1.0' date +%Z)"
   ck "a service the owner switched off stays off" "$(ev doh_link)" no
 
   # What every cat ran before 63-travelcat-root: a blank root password, password auth on, a key a bench
@@ -761,6 +847,11 @@ EOF
   ck "a kept BLANK root password does not come back: locked" "$(ev rootpw)" locked
   ck "…the kept password-enabled dropbear is key-only again" "$(ev pwauth)" off/off
   ck "…and a hand-added key is not the image's: gone" "$(ev akeys)" image-list/-rw-------
+
+  fresh; run_script "$B/root" "$B/configure.sh"; run_script "$B/root" "$B/chosen-zone.sh"
+  newrom $(( mine + 100 )) NEW-ROM-KEY; tar -xzf "$B/mock/sysupgrade.tgz" -C "$B/rom"
+  run_script "$B/rom" "$B/reboot.sh" --ro-bind "$WORK/radios.json" /inputs-radios.json "${ROMFS[@]}"
+  ck "…a zone the owner chose for the cat is not the stock default, and the upgrade leaves it alone" "$(ev zone)/$(ev zdate)" "EST5EDT,M3.2.0,M11.1.0/EST"
 
   # …and what the new image brings for the cert. Every image carries the cert, so a renewal arrives as a
   # NEWER cert for the SAME key in the new ROM, under the kept (old) one. The first boot judges it on
@@ -1141,7 +1232,7 @@ GT
 
 # ---- the bench -----------------------------------------------------------------------------------------------
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi   # sourced for a bench: helpers only
-SCENARIOS=(cron lock check install handoff gates force postboot health keep keep_identity api publish_guard tls_cert live)
+SCENARIOS=(cron clock lock check install handoff gates force postboot health keep keep_identity api publish_guard tls_cert live)
 if [[ ${1:-} == list ]]; then printf '%s\n' "${SCENARIOS[@]}"; exit 0; fi
 stage
 BASE=$(channel)

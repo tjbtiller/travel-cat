@@ -6,13 +6,20 @@
  * failures keep position + retry, state poll reflects uplink Online within ~2 s, done persists, and
  * (section P) install-as-app in real Chrome on a secure origin and on a plain-http non-localhost origin,
  * and that an installed extra's own page script is loaded and may draw a screen (the extras hooks).
+ * Sections S–W are what a recipient meets: the Library's files per origin — http://travel.cat and the app's real
+ * https address, both opened in a browser (the LAN address is a live cat here and is never opened: its derivation
+ * is checked as a function) — the picker that looks for networks by itself and holds across the knock, who to
+ * ask (Settings → About, the updater's dead ends), the honest join failure and the wired uplink, the cards' timed
+ * next steps, the open-Wi-Fi sentence, readable versions. Needs openssl for the https origin.
  */
 import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const WEB = path.join(ROOT, 'web');
@@ -123,6 +130,7 @@ const dev = {
   extrasDisconnectPosts: 0, extrasRemovePosts: 0, rebootPosts: 0,
   lastStorageEnable: null, lastExtrasInstall: null, lastExtrasRemove: null,
   storageAdminRequired: true, storageEnableError: '', storageDisableError: '',
+  scanPosts: 0, mediaHits: [],
   engineDrops: false,
   storageDelayMs: 700, extrasInstallError: '', extrasRemoveError: '', extrasDelayMs: 600,
   extrasInstallInstalledOnly: false,
@@ -159,6 +167,7 @@ function resetDev(over = {}) {
     extrasDisconnectPosts: 0, extrasRemovePosts: 0, rebootPosts: 0,
     lastStorageEnable: null, lastExtrasInstall: null, lastExtrasRemove: null,
     storageAdminRequired: true, storageEnableError: '', storageDisableError: '',
+    scanPosts: 0, mediaHits: [],
     engineDrops: false,
     storageDelayMs: 700, extrasInstallError: '', extrasRemoveError: '', extrasDelayMs: 600,
     extrasInstallInstalledOnly: false,
@@ -380,6 +389,7 @@ const server = http.createServer((req, res) => {
         return;
       }
       if (op === 'network.scan' || op === 'portal.check') {
+        if (op === 'network.scan') dev.scanPosts++;
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end('{"ok":true,"queued":true}');
         return;
@@ -961,7 +971,36 @@ const server = http.createServer((req, res) => {
 });
 
 /* ---------------- CDP ---------------- */
-async function launchChrome(url, extraArgs = []) {
+/* The Library's files live on another port of the page's own host (app.js MEDIA_PORT: 8081 over http, 8082 over
+ * TLS). Nothing binds those ports here — 8082 is another service's on this machine — so what a test Chrome asks
+ * of them is answered in flight (CDP Fetch), before any socket: by then the page's CSP and its mixed-content
+ * rule have let the URL through or blocked it, which is what the tests are about. One fixture answers per path;
+ * every request's origin and path are kept in dev.mediaHits. The bytes themselves — static files, Range — are
+ * the media server's, proved by tools/simulate-firstboot.sh (http) with the image's own lighttpd. */
+const tinyPng = () => {   // a 2x2 opaque PNG built here: no fixture file, and Chrome decodes it (naturalWidth 2)
+  const chunk = (type, data) => {
+    const len = Buffer.alloc(4); len.writeUInt32BE(data.length);
+    const td = Buffer.concat([Buffer.from(type, 'ascii'), data]);
+    const crc = Buffer.alloc(4); crc.writeUInt32BE(zlib.crc32(td) >>> 0);
+    return Buffer.concat([len, td, crc]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(2, 0); ihdr.writeUInt32BE(2, 4); ihdr[8] = 8; ihdr[9] = 6;   // 2x2, 8-bit RGBA
+  const raw = Buffer.from([0, 255, 0, 0, 255, 255, 0, 0, 255, 0, 255, 0, 0, 255, 255, 0]);
+  return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(raw)), chunk('IEND', Buffer.alloc(0))]);
+};
+const MEDIA_TYPES = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', heic: 'image/heic', mp3: 'audio/mpeg',
+  flac: 'audio/flac', mp4: 'video/mp4', mkv: 'video/x-matroska', txt: 'text/plain; charset=utf-8', pdf: 'application/pdf' };
+const mediaFor = (pathname) => {
+  const type = MEDIA_TYPES[pathname.split('.').pop().toLowerCase()];
+  if (!type) return null;
+  return { type, body: /^(png|jpe?g)$/.test(pathname.split('.').pop().toLowerCase()) ? tinyPng() : Buffer.from(`fixture: ${pathname}\n`) };
+};
+const NO_SERVICE_WORKER = `Object.defineProperty(Navigator.prototype, 'serviceWorker', { configurable: true,   // a test that wants the network, not the shell cache
+  get() { return { register: () => Promise.reject(new Error('no service worker in this test')) }; } });`;
+
+async function launchChrome(url, extraArgs = [], opts = {}) {
   const port = await freePort();
   const profile = `/tmp/tc-web-sim-${process.pid}-${port}`;
   const args = [...extraArgs, '--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
@@ -990,6 +1029,16 @@ async function launchChrome(url, extraArgs = []) {
     if (m.id) {
       const p = pending.get(m.id); pending.delete(m.id);
       if (p) m.error ? p.reject(new Error(JSON.stringify(m.error))) : p.resolve(m.result);
+    } else if (m.method === 'Fetch.requestPaused') {
+      const u = new URL(m.params.request.url);
+      dev.mediaHits.push(u.origin + decodeURIComponent(u.pathname));
+      const hit = mediaFor(u.pathname);
+      const headers = hit
+        ? [{ name: 'Content-Type', value: hit.type }, { name: 'Content-Length', value: String(hit.body.length) }]
+        : [{ name: 'Content-Type', value: 'text/plain' }];
+      const body = hit ? hit.body : Buffer.from('not found');
+      send('Fetch.fulfillRequest', { requestId: m.params.requestId, responseCode: hit ? 200 : 404, responseHeaders: headers,
+        body: body.toString('base64') }).catch(() => {});   // a request the page gave up on answers nothing
     } else if (m.method === 'Runtime.exceptionThrown') {
       errors.push('EXC: ' + (m.params.exceptionDetails.exception?.description || m.params.exceptionDetails.text));
     } else if (m.method === 'Runtime.consoleAPICalled' && m.params.type === 'error') {
@@ -1001,6 +1050,8 @@ async function launchChrome(url, extraArgs = []) {
     ws.send(JSON.stringify({ id, method, params }));
   });
   await send('Page.enable'); await send('Runtime.enable');
+  await send('Fetch.enable', { patterns: [{ urlPattern: '*://*:8081/*' }, { urlPattern: '*://*:8082/*' }] });   // the media ports only
+  if (opts.noServiceWorker) await send('Page.addScriptToEvaluateOnNewDocument', { source: NO_SERVICE_WORKER });
   await send('Emulation.setDeviceMetricsOverride', { width: 390, height: 664, deviceScaleFactor: 2, mobile: true });
   const ev = async (expression) => {
     const r = await send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
@@ -1053,6 +1104,26 @@ function ck(name, ok, detail = '') {
 const port = await freePort();
 await new Promise((r) => server.listen(port, '127.0.0.1', r));
 const base = `http://localhost:${port}`;
+/* The app's trusted https address (DESIGN §install) as a test origin: the same handler over TLS, under a
+ * throwaway certificate made here for its name (never a real pair), trusted only by the test Chrome that is told
+ * to ignore certificate errors. What is under test is the page's behaviour per origin; the cat's real
+ * certificate and listener are tools/simulate-firstboot.sh's. */
+const TLS_HOST = 'travelcat.tyler-browning.com';
+const MEDIA_HTTP = ['http://travel.cat:8081', 'http://192.168.77.1:8081'], MEDIA_TLS = `https://${TLS_HOST}:8082`;
+const securePort = await freePort();
+let secureBase = '';
+let secureServer = null;
+try {
+  const dir = fs.mkdtempSync('/tmp/tc-web-sim-tls-');
+  execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-days', '2',
+    '-subj', `/CN=${TLS_HOST}`, '-addext', `subjectAltName=DNS:${TLS_HOST}`, '-keyout', `${dir}/key.pem`, '-out', `${dir}/cert.pem`],
+    { stdio: 'ignore' });
+  secureServer = https.createServer({ key: fs.readFileSync(`${dir}/key.pem`), cert: fs.readFileSync(`${dir}/cert.pem`) },
+    server.listeners('request')[0]);
+  fs.rmSync(dir, { recursive: true, force: true });
+  await new Promise((r) => secureServer.listen(securePort, '127.0.0.1', r));
+  secureBase = `https://${TLS_HOST}:${securePort}`;
+} catch (err) { secureBase = ''; }
 const chrome = await launchChrome(base);
 try {
   /* A. finish setup: first POST fails, state lags, reload inside grace stays on home, then confirms */
@@ -1147,8 +1218,10 @@ try {
   for (let i = 0; i < 30 && dev.state.joining !== 'Dead_Net'; i++) await sleep(50);
   await sleep(1300); // let a poll confirm the server's joining state
   dev.state.joining = null; // engine timeout clears joining (no online)
-  const failedUi = await chrome.waitFor(`document.querySelector('#status-title').textContent === 'Couldn’t connect yet' && document.querySelector('#status-action').textContent === 'Try again'`, 5000);
+  const failedUi = await chrome.waitFor(`document.querySelector('#status-title').textContent === 'Couldn’t join' && document.querySelector('#status-action').textContent === 'Try again'`, 5000);
   ck('join timeout surfaces retry state (title + Try again)', failedUi, await chrome.ev(`document.querySelector('#status-title').textContent`));
+  const joinWhy = await chrome.ev(`document.querySelector('#status-sub').textContent`);
+  ck('…and does not blame the password alone: a sign-in or security type the cat cannot use is named as the other reason', joinWhy === 'Check the password for “Dead_Net”, or this network uses a sign-in or security type Travel Cat can’t use.', joinWhy);
 
   /* ===== E: saved-network trust toggle + protection status / blocklist update ===== */
   resetDev({
@@ -1555,6 +1628,10 @@ try {
   const openUpdate = async () => { await chrome.ev(`document.querySelector('#row-update').click()`); };
   const updSheetText = () => chrome.ev(`document.querySelector('#sheet').innerText`);
 
+  // the phone these run on: American English, Mountain time — a release is named by its version and the date it
+  // was built, in the phone's own time zone (a build stamp is UTC, the channel's clock)
+  await chrome.send('Emulation.setLocaleOverride', { locale: 'en-US' });
+  await chrome.send('Emulation.setTimezoneOverride', { timezoneId: 'America/Denver' });
   resetDev(withOffer());
   dev.adminGranted = false;
   await chrome.goto('/travelcat/#settings');
@@ -1563,7 +1640,7 @@ try {
   await openUpdate();
   const ready = await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-title').textContent === 'Update ready'`, 2000);
   const readyText = await updSheetText();
-  ck('Update ready names the build on offer and the one this cat runs — no switch, no package rows in sight', ready && /Travel Cat 2026-12-19 19:23 is ready/.test(readyText) && /This one is on 2026-12-19 09:56/.test(readyText) && /Update now/.test(readyText) && noSwitch(readyText) && !/package|OpenWrt/i.test(readyText), JSON.stringify(readyText));
+  ck('Update ready names the release by its version and when it was built — the one on offer and the one this cat runs, in the phone\'s time zone — with no switch and no package rows in sight', ready && /Travel Cat 1\.0\.0 · Dec 19, 2026, 12:23 PM is ready/.test(readyText) && /This one is on Travel Cat 1\.0\.0 · Dec 19, 2026, 2:56 AM\./.test(readyText) && !/\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(readyText) && /Update now/.test(readyText) && noSwitch(readyText) && !/package|OpenWrt/i.test(readyText), JSON.stringify(readyText));
   ck('…it asks the channel nothing while an offer is already waiting', dev.otaCheckPosts === 0 && noPackagePost(), JSON.stringify(dev.opsPosted));
   ck('…and the automatic-updates control is there, on', await chrome.ev(`document.querySelector('#update-auto-toggle').getAttribute('aria-checked') === 'true' && document.querySelector('#update-auto-toggle').innerText.includes('On — Travel Cat updates itself each night')`));
   await chrome.ev(`document.querySelector('#sheet-actions .btn-primary').click()`);
@@ -1606,7 +1683,7 @@ try {
   ck('…with no banner', await chrome.ev(`document.querySelector('#update-banner').hidden`));
   await openUpdate();
   ck('opening the sheet asks the channel itself when the last look is stale: one ota.check, no install', await chrome.waitFor(`document.querySelector('#sheet-title').textContent === 'Checking for updates…'`, 2000) && dev.otaCheckPosts === 1 && dev.otaInstallPosts === 0 && noPackagePost(), JSON.stringify(dev.opsPosted));
-  ck('…then says up to date, checked just now', await chrome.waitFor(`document.querySelector('#sheet-title').textContent === 'Travel Cat is up to date' && document.querySelector('#sheet-body').innerText.includes('Checked just now.') && document.querySelector('#sheet-body').innerText.includes('Travel Cat 2026-12-19 09:56')`, 5000, 100) && dev.adminRequests === 0, await updSheetText());
+  ck('…then says up to date, by its version, checked just now', await chrome.waitFor(`document.querySelector('#sheet-title').textContent === 'Travel Cat is up to date' && document.querySelector('#sheet-body').innerText.includes('Checked just now.') && document.querySelector('#sheet-body').innerText.includes('Travel Cat 1.0.0 · Dec 19, 2026, 2:56 AM')`, 5000, 100) && dev.adminRequests === 0, await updSheetText());
   await chrome.ev(`document.querySelector('#update-auto-toggle').click()`);
   ck('the automatic-updates control posts ota.auto and reads Off', await chrome.waitFor(`document.querySelector('#update-auto-toggle').getAttribute('aria-checked') === 'false' && document.querySelector('#update-auto-toggle').innerText.includes('Off — updates only when you tap Update now')`, 4000, 100) && dev.otaAutoPosts === 1 && dev.state.ota.auto === false, JSON.stringify({ posts: dev.otaAutoPosts, auto: dev.state.ota.auto, body: await chrome.ev(`document.querySelector('#update-auto-toggle').innerText`) }));
   await chrome.ev(`document.querySelector('#update-auto-toggle').click()`);
@@ -1629,7 +1706,10 @@ try {
   await chrome.goto('/travelcat/#settings');
   ck('a cat with no identity: the row still offers a look', await rowIs('Check for updates'));
   await openUpdate();
-  ck('…and the sheet says it needs an update by cable — nothing to tap that could fail later', await chrome.waitFor(`document.querySelector('#sheet-title').textContent === 'Software update' && document.querySelector('#sheet-body').innerText.includes('It needs an update by cable.')`, 2000) && dev.otaCheckPosts === 0 && dev.otaInstallPosts === 0 && await chrome.ev(`[...document.querySelectorAll('#sheet-actions .btn')].map((b) => b.textContent).join()`) === 'Close', await updSheetText());
+  ck('…and the sheet says who to ask — nothing to tap that could fail later', await chrome.waitFor(`document.querySelector('#sheet-title').textContent === 'Software update' && document.querySelector('#sheet-body').innerText.includes('This Travel Cat can’t update itself. Ask the person who gave you Travel Cat to update it for you.')`, 2000) && dev.otaCheckPosts === 0 && dev.otaInstallPosts === 0 && await chrome.ev(`[...document.querySelectorAll('#sheet-actions .btn')].map((b) => b.textContent).join()`) === 'Close', await updSheetText());
+  resetDev({ walkthrough_done: true, state: 'ONLINE', tier: 'simple', support: 'Aunt Robin (call or text 555-0100)', ota: otaState({ supported: false, last_check: nowS() }) });
+  await chrome.goto('/travelcat/#settings'); await openUpdate();
+  ck('…with a support contact in the identity, that sentence names the person and how to reach them', await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-body').innerText.includes('Ask Aunt Robin (call or text 555-0100) to update it for you.')`, 2000), await updSheetText());
 
   /* Software update is every tier's: it once sat in the Basic-only group, so the default tier had no
    * way to update at all. At the default tier the row is on the screen and taps, at either phone width. */
@@ -1654,6 +1734,21 @@ try {
   await chrome.goto('/travelcat/#settings');
   ck('Basic still has the row, once, with the status light above it', await chrome.waitFor(`document.querySelector('#row-led').offsetParent !== null && document.querySelectorAll('#row-update').length === 1`, 3000)
     && await chrome.ev(`!!(document.querySelector('#row-led').compareDocumentPosition(document.querySelector('#row-update')) & Node.DOCUMENT_POSITION_FOLLOWING)`));
+
+  /* A rollback is the system working — the cat is well again, on its previous version — and must read that way:
+   * not "Needs attention", which was a fault under another name. */
+  resetDev({ walkthrough_done: true, state: 'ONLINE', tier: 'simple', ota: otaState({ last_check: nowS(), outcome: 'rolled-back',
+    problem: 'Travel Cat went back to its previous version because the update did not work well here. Everything is working as before — there is nothing for you to do.' }) });
+  await chrome.goto('/travelcat/#settings');
+  ck('a rolled-back cat: the row says what happened, not "Needs attention"', await rowIs('Went back to the previous version'), await chrome.ev(`document.querySelector('#update-state').textContent`));
+  await openUpdate();
+  ck('…and the sheet is headed as the system working — undone, nothing to do — over the updater\'s own calm sentence, with nothing to tap but Check again', await chrome.waitFor(`document.querySelector('#sheet-title').textContent === 'Update was undone — nothing to do' && document.querySelector('#sheet-body').innerText.includes('there is nothing for you to do')`, 2000) && !/attention/i.test(await updSheetText()) && dev.otaCheckPosts === 0 && dev.otaInstallPosts === 0, await updSheetText());
+  // the same release on a phone set elsewhere: the build time moves with the phone, as any time shown to a person does
+  await chrome.send('Emulation.setTimezoneOverride', { timezoneId: 'Pacific/Auckland' });
+  resetDev(withOffer()); await chrome.goto('/travelcat/#settings'); await rowIs('Update available'); await openUpdate();
+  ck('…on a phone set to Auckland the same release was built on Dec 20, 8:23 AM — the phone\'s time zone, never a raw UTC stamp', await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-body').innerText.includes('Travel Cat 1.0.0 · Dec 20, 2026, 8:23 AM is ready')`, 2500), await updSheetText());
+  await chrome.send('Emulation.setTimezoneOverride', { timezoneId: '' });
+  await chrome.send('Emulation.setLocaleOverride', { locale: '' });
 
   /* ===== K: extra storage — none, offer, admin-gated destructive format, busy, reboot ===== */
   resetDev({ walkthrough_done: true, state: 'ONLINE', uplink_ssid: 'HomeNet', storage: storageState() });
@@ -2309,6 +2404,212 @@ try {
     && dev.extraHits.includes('extras/tv/extra.js?v=0.1.1') && dev.extraHits.includes('extras/tv/extra.js?v=0.2.0'),
     JSON.stringify({ page: updAfter, installed: dev.state.extras_channel.installed, hits: dev.extraHits }));
 
+  /* ===== S. The Library's files, per origin (DESIGN §install). The app asks for them on another port of its own
+   * host — :8081 over http, :8082 over TLS — and the page's CSP lets exactly those origins through. Both of the
+   * app's real addresses are opened in a browser here: http://travel.cat, and its trusted https address. The LAN
+   * address is a live cat on this network, so it is never opened: what the app would ask for there is checked as a
+   * function. Media requests are answered in flight (launchChrome), so a photo counts as loaded only if the CSP
+   * let it through and Chrome decoded the bytes. ===== */
+  const SCAN_COPY = 'Looking for networks — your phone may reconnect briefly.';
+  const derive = JSON.parse(await chrome.ev(`JSON.stringify({
+    cat: mediaBaseFor('http:', 'travel.cat'), lan: mediaBaseFor('http:', '192.168.77.1'),
+    tls: mediaBaseFor('https:', '${TLS_HOST}'), secureTravelCat: mediaBaseFor('https:', 'travel.cat'),
+    file: mediaBaseFor('file:', 'x'), noHost: mediaBaseFor('http:', '') })`));
+  ck('where the Library asks for its files: the page\'s own host on port 8081 over http — travel.cat and the LAN address alike (the app installed from neither 404s)',
+    derive.cat === MEDIA_HTTP[0] && derive.lan === MEDIA_HTTP[1], JSON.stringify(derive));
+  ck('…and over https always a TLS origin on port 8082: a secure page never loads plain-http media',
+    derive.tls === MEDIA_TLS && derive.secureTravelCat === 'https://travel.cat:8082', JSON.stringify(derive));
+  ck('…and nothing for a page that is not http(s)', derive.file === '' && derive.noHost === '', JSON.stringify(derive));
+  const cspOf = async (c) => {
+    const text = await c.ev(`(document.querySelector('meta[http-equiv="Content-Security-Policy"]') || {}).content || ''`);
+    return Object.fromEntries(text.split(';').map((d) => d.trim().split(/\s+/)).filter((p) => p[0]).map((p) => [p[0], p.slice(1)]));
+  };
+  const cspNow = await cspOf(chrome);
+  const mediaSources = (dir) => (cspNow[dir] || []).filter((s) => /:(8081|8082)$/.test(s)).sort().join(' ');
+  const wantMedia = [...MEDIA_HTTP, MEDIA_TLS].sort().join(' ');
+  ck('the CSP widens img, media, frame and connect sources by exactly the three media origins — listed one by one: no wildcard, no bare scheme',
+    ['img-src', 'media-src', 'frame-src', 'connect-src'].every((d) => mediaSources(d) === wantMedia)
+    && ['img-src', 'media-src', 'frame-src', 'connect-src'].every((d) => !(cspNow[d] || []).some((s) => /\*/.test(s) || /^https?:$/.test(s))),
+    JSON.stringify({ img: cspNow['img-src'], frame: cspNow['frame-src'] }));
+  const mediaOpen = async (c) => {   // the Library on a fresh phone: its photos listed, sunset.png among them
+    resetDev({ walkthrough_done: true, state: 'ONLINE', uplink_ssid: 'HomeNet', storage: libActiveStorage() });
+    dev.libIndex = structuredClone(libIndexFixture);
+    dev.libIndex.entries.push({ p: 'Photos/Trip/sunset.png', size: 70, mtime: 1765990000, kind: 'image' });
+    dev.mediaHits = [];
+    await c.goto('/travelcat/#library/photos');
+    await c.ev(`localStorage.clear(); sessionStorage.clear()`);
+    await c.goto('/travelcat/#library/photos');
+    return c.waitFor(`[...document.querySelectorAll('#lib-panel-photos img')].some((i) => i.src.includes('sunset.png'))`, 6000);
+  };
+  const photos = async (c) => JSON.parse(await c.ev(`(() => {
+    const im = [...document.querySelectorAll('#lib-panel-photos img')]; const png = im.find((i) => i.src.includes('sunset.png'));
+    return JSON.stringify({ base: MEDIA_BASE, origins: [...new Set(im.map((i) => new URL(i.src).origin))], count: im.length,
+      loaded: !!png && png.complete && png.naturalWidth === 2, plain: im.filter((i) => i.src.startsWith('http:')).length });
+  })()`));
+  const quietErrors = (c) => c.errors.filter((e) => !/Failed to load resource|ERR_EMPTY_RESPONSE|ERR_CONNECTION/.test(e));
+  const cat = await launchChrome(`http://travel.cat:${port}`, ['--host-resolver-rules=MAP travel.cat 127.0.0.1'], { noServiceWorker: true });
+  try {
+    ck('http://travel.cat: the Library opens with its photos', await mediaOpen(cat));
+    const onCat = await photos(cat);
+    ck('…and asks for every one of them on travel.cat itself, port 8081 — never on the page\'s own origin', onCat.base === MEDIA_HTTP[0] && onCat.count >= 6 && onCat.origins.length === 1 && onCat.origins[0] === MEDIA_HTTP[0], JSON.stringify(onCat));
+    ck('…a photo really loads there: the CSP lets the origin through and Chrome decodes the bytes', onCat.loaded && dev.mediaHits.includes(`${MEDIA_HTTP[0]}/Photos/Trip/sunset.png`), JSON.stringify({ png: onCat.loaded, hits: dev.mediaHits.slice(0, 2) }));
+    await cat.ev(`document.querySelector('#lib-tab-music').click()`); await sleep(250);
+    await cat.ev(`[...document.querySelectorAll('#lib-panel-music .track-main:not(.playlist-play)')].find((x) => x.innerText.includes('01 First')).click()`);
+    ck('…a track is asked for there too', await cat.waitFor(`!document.querySelector('#mini-player').hidden && (document.querySelector('#lib-audio').getAttribute('src') || '').startsWith('${MEDIA_HTTP[0]}/Music/')`, 3500), await cat.ev(`(document.querySelector('#lib-audio') || {}).src`));
+    await cat.ev(`document.querySelector('#lib-tab-videos').click()`); await sleep(250);
+    await cat.ev(`[...document.querySelectorAll('#lib-panel-videos .video-card')].find((b) => b.innerText.includes('clip.mp4')).click()`);
+    ck('…a video', await cat.waitFor(`!!document.querySelector('#lib-video-player') && (document.querySelector('#lib-video-player').getAttribute('src') || '').startsWith('${MEDIA_HTTP[0]}/Videos/')`, 2500), await cat.ev(`(document.querySelector('#lib-video-player') || {}).src`));
+    await cat.ev(`document.querySelector('#lib-video-close').click()`);
+    await cat.ev(`document.querySelector('#lib-tab-files').click()`);
+    await cat.waitFor(`!!document.querySelector('#lib-panel-files button[aria-label="Open folder Files"]')`, 2500);
+    await cat.ev(`document.querySelector('#lib-panel-files button[aria-label="Open folder Files"]').click()`);
+    await cat.waitFor(`document.querySelector('#lib-panel-files').innerText.includes('notes.txt')`, 2500);
+    await cat.ev(`[...document.querySelectorAll('#lib-panel-files .file-main')].find((b) => b.innerText.includes('notes.txt')).click()`);
+    ck('…and the frame that previews a text file — which no CSP ever allowed on this origin before', await cat.waitFor(`!!document.querySelector('#lib-preview-frame') && (document.querySelector('#lib-preview-frame').getAttribute('src') || '').startsWith('${MEDIA_HTTP[0]}/Files/notes.txt')`, 2500)
+      && dev.mediaHits.includes(`${MEDIA_HTTP[0]}/Files/notes.txt`), JSON.stringify({ hits: dev.mediaHits.filter((h) => /notes|sunset/.test(h)),
+        frame: await cat.ev(`(document.querySelector('#lib-preview-frame') || {}).src || null`), sheet: await cat.ev(`!!document.querySelector('#lib-preview-close')`),
+        errors: quietErrors(cat).slice(-3).map((e) => e.slice(0, 200)) }));
+    await cat.ev(`document.querySelector('#lib-preview-close').click()`);
+    ck('http://travel.cat: every Library request went to the media port, and nothing tripped the CSP', dev.mediaHits.length >= 4 && dev.mediaHits.every((h) => h.startsWith(`${MEDIA_HTTP[0]}/`)) && quietErrors(cat).length === 0, JSON.stringify({ hits: dev.mediaHits, errors: quietErrors(cat).slice(0, 2) }));
+  } finally { await cat.close(); }
+  if (!secureBase) ck('the app\'s https address as a test origin (openssl makes a throwaway certificate for its name)', false, `secureBase='${secureBase}'`);
+  const sec = await launchChrome(secureBase, [`--host-resolver-rules=MAP ${TLS_HOST} 127.0.0.1`, '--ignore-certificate-errors'], { noServiceWorker: true });
+  try {
+    if (secureBase) {
+      ck('https: the Library opens on the trusted address', await mediaOpen(sec));
+      const onTls = await photos(sec);
+      ck('…a secure page asks for every photo over TLS on its own host, port 8082 — never plain http (mixed content)', onTls.base === MEDIA_TLS && onTls.count >= 6 && onTls.origins.length === 1 && onTls.origins[0] === MEDIA_TLS && onTls.plain === 0, JSON.stringify(onTls));
+      ck('…and a photo really loads there', onTls.loaded && dev.mediaHits.includes(`${MEDIA_TLS}/Photos/Trip/sunset.png`), JSON.stringify({ png: onTls.loaded, hits: dev.mediaHits.slice(0, 2) }));
+      ck('…with not one Library file asked for over plain http, and no CSP complaint', dev.mediaHits.length >= 6 && dev.mediaHits.every((h) => h.startsWith(`${MEDIA_TLS}/`)) && quietErrors(sec).length === 0, JSON.stringify({ hits: dev.mediaHits, errors: quietErrors(sec).slice(0, 2) }));
+      ck('…on a page that is a secure context at that address', await sec.ev(`window.isSecureContext && location.protocol === 'https:' && location.hostname === '${TLS_HOST}'`));
+    }
+  } finally { await sec.close(); }
+
+  /* ===== T. The first network list. A picker that opens empty looks for networks by itself, and says that the
+   * phone may be knocked off the Wi-Fi — it will be: to look, the radio leaves the channel. The app must hold
+   * across that knock: no error, no second scan, and the list when the phone is back. ===== */
+  const openPicker = async (c) => {   // from Home's card, the way a recipient reaches it
+    await c.goto('/travelcat/#home');
+    await c.waitFor(`document.querySelector('#status-title').textContent === 'Not connected'`, 3500);
+    await c.tap('#status-action');
+  };
+  const waitScans = async (n) => { for (let i = 0; i < 60 && dev.scanPosts < n; i++) await sleep(50); return dev.scanPosts; };
+  resetDev({ walkthrough_done: true, state: 'OFFLINE', networks: [] });
+  await chrome.goto('/travelcat/#home'); await chrome.ev(`localStorage.clear(); sessionStorage.clear()`);
+  await openPicker(chrome);
+  ck('an empty picker looks for networks by itself: one network.scan, nobody asked', await waitScans(1) === 1 && await chrome.ev(`location.hash === '#networks'`), `scanPosts=${dev.scanPosts}`);
+  ck('…it says what is about to happen, and the button waits', await chrome.ev(`!document.querySelector('#net-empty').hidden && document.querySelector('#net-empty-text').textContent === ${JSON.stringify(SCAN_COPY)} && document.querySelector('#btn-rescan').textContent === 'Looking…' && document.querySelector('#btn-rescan').disabled`), await chrome.ev(`document.querySelector('#net-empty-text').textContent + ' | ' + document.querySelector('#btn-rescan').textContent`));
+  await shot('networks-looking.png');
+  dev.stateFailures = 3;   // the knock: the radio scans, and for a few seconds the phone is off the cat's Wi-Fi
+  ck('the knock: the link drops, and the app blames the scan — not the cat, not the phone', await chrome.waitFor(`!document.querySelector('#conn-banner').hidden && document.querySelector('#conn-banner').textContent === ${JSON.stringify(SCAN_COPY)}`, 7000), await chrome.ev(`(document.querySelector('#conn-banner').hidden ? '(hidden) ' : '') + document.querySelector('#conn-banner').textContent`));
+  ck('…and raises no error while it lasts', await chrome.ev(`document.querySelector('#toast').hidden && !/went quiet/.test(document.querySelector('#conn-banner').textContent)`), await chrome.ev(`(document.querySelector('#toast').hidden ? '' : document.querySelector('#toast').textContent) + ' ' + document.querySelector('#conn-banner').textContent`));
+  dev.state.networks = [{ ssid: 'Lobby_WiFi', bars: 3, locked: true }, { ssid: 'Cafe Free', bars: 2, locked: false }];   // the scan's answer
+  ck('the phone is back: the list is there and the banner gone', await chrome.waitFor(`document.querySelectorAll('#net-list button').length === 2 && document.querySelector('#net-empty').hidden && document.querySelector('#conn-banner').hidden`, 10000), await chrome.ev(`document.querySelectorAll('#net-list button').length + ' rows; ' + document.querySelector('#conn-banner').textContent`));
+  ck('…with one scan in all: the knock did not make the app ask again', dev.scanPosts === 1, `scanPosts=${dev.scanPosts}`);
+  ck('…and the button reads "Look again", ready', await chrome.ev(`document.querySelector('#btn-rescan').textContent === 'Look again' && !document.querySelector('#btn-rescan').disabled`));
+  ck('…the moment is remembered on this phone, so two visits close together ask once', await chrome.ev(`Date.now() - Number(localStorage.getItem('tc-net-scan-at')) < 60000`));
+  await chrome.ev(`document.querySelector('#screen-networks [data-go="#home"]').click()`); dev.state.networks = [];
+  await openPicker(chrome); await sleep(700);
+  ck('reopened a moment later, still empty: no second knock — it says so and leaves "Look again" to the person', dev.scanPosts === 1 && await chrome.ev(`document.querySelector('#net-empty-text').textContent === 'No networks found yet. Tap Look again in a moment.' && document.querySelector('#btn-rescan').textContent === 'Look again'`), `scanPosts=${dev.scanPosts}`);
+  await chrome.ev(`document.querySelector('#btn-rescan').click()`);
+  ck('"Look again" is how a person asks on purpose', await waitScans(2) === 2, `scanPosts=${dev.scanPosts}`);
+  // the first five minutes: the walkthrough's own way in
+  resetDev({ walkthrough_done: false, state: 'OFFLINE', networks: [] });
+  await chrome.goto('/travelcat/#home'); await chrome.ev(`localStorage.clear(); sessionStorage.clear()`);
+  await chrome.goto('/travelcat/#home');
+  await chrome.waitFor(`!document.querySelector('#walkthrough').hidden`, 4000);
+  for (const sel of ['#wt-begin', '#wt-name-next', '#wt-dns-next']) { await chrome.ev(`document.querySelector('${sel}').click()`); await sleep(140); }
+  await chrome.ev(`document.querySelector('#wt-net-now').click()`);
+  ck('the walkthrough\'s "Pick a network now" lands on a picker that is already looking — once', await waitScans(1) === 1 && await chrome.ev(`location.hash === '#networks' && document.querySelector('#walkthrough').hidden && document.querySelector('#net-empty-text').textContent === ${JSON.stringify(SCAN_COPY)}`), `scanPosts=${dev.scanPosts}`);
+  await chrome.goto('/travelcat/#home');
+
+  // …and the other way the walkthrough meets the picker: a reload on #networks before it is done. The walkthrough
+  // lies over the page — a scan started back there would knock the phone with its warning out of sight
+  resetDev({ walkthrough_done: false, state: 'OFFLINE', networks: [] });
+  await chrome.ev(`localStorage.clear(); sessionStorage.clear()`);
+  await chrome.goto('/travelcat/#networks');
+  await chrome.waitFor(`!document.querySelector('#walkthrough').hidden`, 4000);
+  await sleep(900);
+  ck('a reload on the picker under the walkthrough: nothing scans behind it — its warning would be hidden there', dev.scanPosts === 0 && await chrome.ev(`location.hash === '#networks'`), `scanPosts=${dev.scanPosts} hash=${await chrome.ev('location.hash')}`);
+  await chrome.goto('/travelcat/#home');
+
+  /* ===== U. States a recipient lands in, and their next step (DESIGN §2.3). The waits are the page's own clock:
+   * the test moves it forward and lets a poll render. ===== */
+  const clockScript = await chrome.send('Page.addScriptToEvaluateOnNewDocument', { source: `(() => {
+    const real = Date.now; let off = 0; Date.now = () => real() + off; window.__advance = (ms) => { off += ms; return Date.now(); }; })()` });
+  try {
+    const cardIs = (title, sub) => chrome.waitFor(`document.querySelector('#status-title').textContent === ${JSON.stringify(title)} && document.querySelector('#status-sub').textContent === ${JSON.stringify(sub)}`, 6000);
+    const subText = () => chrome.ev(`document.querySelector('#status-title').textContent + ' | ' + document.querySelector('#status-sub').textContent`);
+    resetDev({ walkthrough_done: true, state: 'OFFLINE', networks: [{ ssid: 'Lobby_WiFi', bars: 3, locked: true }] });
+    await chrome.goto('/travelcat/#home'); await chrome.ev(`localStorage.clear(); sessionStorage.clear()`); await chrome.goto('/travelcat/#home');
+    await chrome.waitFor(`document.querySelector('#status-title').textContent === 'Not connected'`, 3500);
+    dev.stateFailures = 1e9;   // the phone has left the cat's Wi-Fi (a far room, or it preferred the home Wi-Fi)
+    ck('out of range: the card says it cannot reach the cat and keeps checking — calmly, and nothing else at first', await cardIs("Can't reach Travel Cat", 'Checking again automatically — hang tight.'), await subText());
+    await chrome.ev(`window.__advance(10500)`);
+    ck('…after about ten seconds it says which Wi-Fi the phone should be on', await cardIs("Can't reach Travel Cat", 'Checking again automatically — hang tight. Make sure your phone is connected to Unit A’s Wi-Fi.'), await subText());
+    await shot('home-cant-reach.png');
+    dev.stateFailures = 0;
+    ck('…and back in range the card is itself again, hint gone', await cardIs('Not connected', 'Pick a network to get Travel Cat online.'), await subText());
+    resetDev({ walkthrough_done: true, state: 'ASSOCIATED', uplink_ssid: 'HomeNet', networks: [{ ssid: 'HomeNet', bars: 3, locked: true, current: true }] });
+    await chrome.goto('/travelcat/#home');
+    ck('connected, but quiet: nothing to tap at first — the join may still be coming up', await cardIs('Connected, but quiet', 'Joined “HomeNet” — waiting for the internet.') && await chrome.ev(`document.querySelector('#status-action').hidden`), await subText());
+    await chrome.ev(`window.__advance(21000)`);
+    ck('…after about twenty seconds the card offers its way out', await chrome.waitFor(`!document.querySelector('#status-action').hidden && document.querySelector('#status-action').textContent === 'Pick a network'`, 4000), await subText());
+    await chrome.tap('#status-action');
+    ck('…and it is the picker — a list that is not empty does not scan by itself', await chrome.waitFor(`location.hash === '#networks' && !document.querySelector('#screen-networks').hidden`, 2500) && dev.scanPosts === 0, `scanPosts=${dev.scanPosts}`);
+    resetDev({ walkthrough_done: true, state: 'ASSOCIATED', uplink_ssid: null, networks: [{ ssid: 'Lobby_WiFi', bars: 3, locked: true }] });
+    await chrome.goto('/travelcat/#home');
+    ck('the hotel\'s network cable: "connected, no internet" is said of the cable, not of a network nobody joined', await cardIs('Connected, but quiet', 'Connected by cable — waiting for the internet.'), await subText());
+    dev.state.state = 'ONLINE';
+    ck('…and online by cable reads Online, with no Wi-Fi network named', await cardIs('Online', 'Sharing the internet from the network cable.') && await chrome.ev(`document.querySelector('#row-net-value').textContent === 'None'`), await subText());
+  } finally {
+    await chrome.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: clockScript.identifier });
+    dev.stateFailures = 0;
+    await chrome.goto('/travelcat/#home');   // a fresh document, on the real clock
+  }
+
+  /* ===== V. Who to ask, and the open Wi-Fi said out loud (DESIGN §5, §1). ===== */
+  const about = () => chrome.ev(`JSON.stringify({
+    title: document.querySelector('#about-heading').textContent,
+    last: [...document.querySelectorAll('#screen-settings .group-title')].pop().textContent,
+    afterReplay: !!(document.querySelector('#btn-replay').compareDocumentPosition(document.querySelector('#about-heading')) & Node.DOCUMENT_POSITION_FOLLOWING),
+    givenHidden: document.querySelector('#about-given').hidden, given: document.querySelector('#about-giver').textContent,
+    version: document.querySelector('#about-version').textContent, ask: document.querySelector('#about-ask').textContent,
+    sw: document.documentElement.scrollWidth, iw: window.innerWidth })`);
+  const ABOUT_DEFAULT = 'Ask the person who gave you Travel Cat', CONTACT = 'Aunt Robin (call or text 555-0100)';
+  resetDev({ walkthrough_done: true, state: 'ONLINE', uplink_ssid: 'HomeNet', support: null });
+  await chrome.goto('/travelcat/#settings');
+  await chrome.waitFor(`document.querySelector('#about-version').textContent.startsWith('Travel Cat 1.0.0')`, 3000);
+  const a0 = JSON.parse(await about());
+  ck('Settings ends with "About this Travel Cat": the version by name, and who to ask — the person who gave the cat when nobody is named',
+    a0.title === 'About this Travel Cat' && a0.last === 'About this Travel Cat' && a0.afterReplay && a0.givenHidden && a0.version.startsWith('Travel Cat 1.0.0 · ') && a0.ask === ABOUT_DEFAULT, JSON.stringify(a0));
+  ck('…and fits a phone width', a0.sw <= a0.iw + 1, JSON.stringify(a0));
+  resetDev({ walkthrough_done: true, state: 'ONLINE', uplink_ssid: 'HomeNet', support: CONTACT });
+  await chrome.goto('/travelcat/#settings');
+  await chrome.waitFor(`!document.querySelector('#about-given').hidden`, 3000);
+  const a1 = JSON.parse(await about());
+  ck('…with a support contact in the identity: who gave it is shown, and who to ask names that person and the way to reach them',
+    !a1.givenHidden && a1.given === CONTACT && a1.ask === `Ask ${CONTACT}`, JSON.stringify(a1));
+  await chrome.ev(`document.querySelector('#about-heading').scrollIntoView({ block: 'center' })`); await sleep(200);
+  await shot('settings-about.png');
+  const appSource = fs.readFileSync(path.join(WEB, 'js/app.js'), 'utf8');
+  ck('nothing the app says ends in "an admin" or "by cable": every dead end names a person', !/(\ban admin\b|by cable\b)[\s.,!?…—–-]*['"`]/i.test(appSource),   // a sentence may mention the cable; none may end by sending the person to one
+     (appSource.match(/.*(\ban admin\b|by cable\b)[\s.,!?…—–-]*['"`].*/i) || [''])[0].trim().slice(0, 160));
+  const WT_NOTE = 'Travel Cat’s Wi-Fi has no password, so anyone nearby can use it. To add one later: Settings → Wi-Fi password.';
+  resetDev({ walkthrough_done: false, wifi_password_set: false });
+  await chrome.goto('/travelcat/#home'); await chrome.ev(`localStorage.clear(); sessionStorage.clear()`);
+  await chrome.goto('/travelcat/#home');
+  await chrome.waitFor(`!document.querySelector('#walkthrough').hidden`, 4000);
+  for (const sel of ['#wt-begin', '#wt-name-next', '#wt-dns-next', '#wt-net-later']) { await chrome.ev(`document.querySelector('${sel}').click()`); await sleep(140); }
+  const note0 = await chrome.ev(`JSON.stringify({ shown: !document.querySelector('#wt-wifi-note').hidden, text: document.querySelector('#wt-wifi-note').textContent, bottom: Math.round(document.querySelector('#wt-done').getBoundingClientRect().bottom), vh: window.innerHeight })`);
+  const note = JSON.parse(note0);
+  ck('the walkthrough\'s last step says the Wi-Fi has no password, what that means, and where to add one', note.shown && note.text === WT_NOTE, note0);
+  await shot('walkthrough-open-wifi.png');
+  dev.state.wifi_password_set = true;
+  ck('…and stops saying it once a password is on', await chrome.waitFor(`document.querySelector('#wt-wifi-note').hidden`, 4000), await chrome.ev(`document.querySelector('#wt-wifi-note').hidden`));
+  await chrome.ev(`document.querySelector('#wt-done').click()`);
+  await chrome.waitFor(`document.querySelector('#walkthrough').hidden`, 3000);
+
   /* ===== P. Install as app — manifest, service worker, install prompt, in real Chrome on the
    * secure loopback origin (what TLS would give a phone) AND on a plain-http non-localhost
    * origin (what the router gives a phone today). The second origin exists only inside the test
@@ -2537,6 +2838,7 @@ try {
   ck('no JS exceptions / CSP errors', errs.length === 0, errs.join(' || '));
   await chrome.close();
   server.close();
+  if (secureServer) secureServer.close();
 }
 const bad = results.filter((r) => !r.ok);
 console.log(JSON.stringify({ total: results.length, failed: bad.length }));

@@ -35,4 +35,30 @@ if [ "$(schema)" -lt 2 ]; then
 	set_schema 2
 fi
 
+# schema 3 — the clock (docs/OTA.md §3.1). Every cron line and the quiet hour are read on the cat's own
+# clock, and a stock image leaves that at UTC (config_generate writes timezone 'GMT0', zonename 'UTC'):
+# 03:00 UTC is the evening in the United States. The zone a new image ships is US Mountain time, as a
+# POSIX rule with its daylight-saving dates. The image carries no zoneinfo package, so there is no
+# zonename to set: the rule alone is the zone (/etc/init.d/system writes it to /tmp/TZ, which every
+# process reads through /etc/TZ). The stock zonename goes with the stock rule: /etc/init.d/system
+# prefers a zonename whose zoneinfo file exists, so a later image with zoneinfo aboard would otherwise
+# fall back to UTC behind the rule's back. Only the stock default is replaced, once: a zone someone
+# chose for this cat afterwards is theirs and stays, zonename included.
+if [ "$(schema)" -lt 3 ]; then
+	case "$(uci -q get system.@system[0].timezone 2>/dev/null)" in ''|UTC|GMT0)
+		uci -q set system.@system[0].timezone='MST7MDT,M3.2.0,M11.1.0'
+		[ "$(uci -q get system.@system[0].zonename 2>/dev/null)" != UTC ] || uci -q delete system.@system[0].zonename
+		uci -q commit system
+	;;
+	esac
+	# The stamp moves only once the cat has really left the stock clock behind: the rule above, or a zone
+	# someone chose — read from /etc/config/system, the file the next boot reads, where a change uci has
+	# staged but could not commit does not show. A write that did not take is tried again at the next
+	# boot; stamped, it would be hidden for good.
+	case "$(sed -n "s/^[[:space:]]*option[[:space:]]\{1,\}timezone[[:space:]]\{1,\}'\(.*\)'[[:space:]]*$/\1/p" /etc/config/system 2>/dev/null)" in
+		''|UTC|GMT0) ;;
+		*) set_schema 3 ;;
+	esac
+fi
+
 exit 0
