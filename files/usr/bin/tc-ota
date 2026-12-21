@@ -22,6 +22,13 @@
 # (it stops every service — ubusd first, which is what kills the call — and becomes /sbin/upgraded),
 # so the updater asks the box what became of it (handoff, docs/OTA.md §9).
 #
+# Room comes first. The image lands in /tmp, which is RAM, so the box needs 16 MiB + the image free before
+# it is fetched — and a cat running the Library and an extra's worker on 128 MiB may not have it. An update
+# reboots the box, so whatever that reboot would stop and the next boot would start again may stop a little
+# earlier: when the room check refuses, the pass asks every installed extra to quiesce, then the Library's
+# services, then drops the kernel's caches, and looks again after each. What stopped comes back when the
+# update does not happen (docs/OTA.md §3.2).
+#
 # Usage: tc-ota run        the nightly pass (cron): gates, check, install when there is one
 #        tc-ota run --force   the same pass the moment someone asks for it (the PWA's "Update now",
 #                             an operator at a shell): no admin grant, no quiet hour — and every
@@ -60,6 +67,11 @@ WORK=/tmp/travelcat-ota
 IMG=$WORK/image.bin
 MEMINFO=${TC_OTA_MEMINFO:-/proc/meminfo}
 INIT_COMM=${TC_OTA_INIT_COMM:-/proc/1/comm}   # "upgraded" once procd has handed the box over to the flash
+HOOKS=/usr/lib/travelcat/extras-hook.sh   # what an installed extra is, and where its files are (docs/OTA.md §5.1)
+MEDIA=/usr/bin/tc-media                   # the Library's services: tc-media's to stop, and to start again
+DROPCACHES=${TC_OTA_DROPCACHES:-/proc/sys/vm/drop_caches}
+QUIET_WAIT=${TC_OTA_QUIET_WAIT:-30}       # seconds an extra gets to answer quiesce or resume
+ROOMFLAG=$RUN/ota.room                    # "<pid> <start time> <extras…>": a pass that stopped something for room (room_taken)
 
 DEFAULT_URL='https://github.com/tjbtiller/travel-cat/releases/download'
 HOUR=${TC_OTA_HOUR:-$(uci -q get travelcat.config.ota_hour 2>/dev/null)}
@@ -133,7 +145,8 @@ publish() {   # $1 = busy (checking|downloading|verifying|installing|settling) o
 		    | .busy = (if $busy == "" then null else $busy end)' \
 	  > "$STATUS.tmp" 2>/dev/null && mv -f "$STATUS.tmp" "$STATUS"
 }
-finish() {   # finish <exit code>: status is current; the lock was this process's fd 9
+finish() {   # finish <exit code>: status is current; the lock was this process's fd 9. Reached only with nothing
+	unquiet   # under way (flash exits by itself once procd has the update), so the room this pass took is given back
 	publish ""
 	rm -rf "$WORK"
 	exit "$1"
@@ -158,10 +171,11 @@ in_window() { [ "${TC_OTA_HOUR_NOW:-$(date +%H)}" = "$(printf '%02d' "$HOUR")" ]
 ui_quiet() { [ "$(age "$UI")" -ge "$UI_IDLE" ]; }
 user_mid_signin() { [ "$(jq -r .state "$ENGINE" 2>/dev/null)" = PORTAL ]; }
 setup_done() { [ "$(cfg walkthrough_done)" = 1 ]; }
+mem_free() { awk '/^MemAvailable:/ {print $2}' "$MEMINFO" 2>/dev/null; }
+tmp_free() { df -k /tmp 2>/dev/null | awk 'NR == 2 {print $4}'; }
 room_for() {   # $1 = bytes: RAM for the image and the upgrade's ramdisk, and /tmp to hold it
 	local mem tmp
-	mem=$(awk '/^MemAvailable:/ {print $2}' "$MEMINFO" 2>/dev/null)
-	tmp=$(df -k /tmp 2>/dev/null | awk 'NR == 2 {print $4}')
+	mem=$(mem_free); tmp=$(tmp_free)
 	[ "${mem:-0}" -ge $((16384 + $1 / 1024)) ] && [ "${tmp:-0}" -ge $((2048 + $1 / 1024)) ]
 }
 
@@ -178,6 +192,7 @@ num() { case "$1" in ''|*[!0-9]*|null) echo 0 ;; *) echo "$1" ;; esac; }
 blocked() { jq -e --argjson b "$1" '(.blocked // []) | index($b) != null' "$FSTATE" >/dev/null 2>&1; }
 
 problem_for() {   # one calm sentence per outcome; the PWA shows it as it is
+	local p
 	case $1 in
 	unsigned|insecure) echo "The update channel did not pass its security check. Nothing was changed." ;;
 	malformed|board) echo "The update channel answered with something this cat cannot use. Nothing was changed." ;;
@@ -185,7 +200,9 @@ problem_for() {   # one calm sentence per outcome; the PWA shows it as it is
 	blocked) echo "That update was withdrawn. This cat stays on the previous version until a newer one arrives." ;;
 	image) echo "The update file did not match what was signed. Nothing was changed." ;;
 	validator) echo "This cat cannot take that update. Nothing was changed." ;;
-	space) echo "Not enough free memory to update right now. Nothing was changed." ;;
+	space) p=$(what_stopped)
+	       if [ -n "$p" ]; then echo "Not enough free memory to update right now, even after pausing $p. Nothing was changed."
+	       else echo "Not enough free memory to update right now. Nothing was changed."; fi ;;
 	unsupported) echo "This cat cannot update itself. Ask $(who_to_ask) to update it for you." ;;
 	nostart) echo "The update could not start. Nothing was changed." ;;
 	unfinished) echo "The update did not finish. Ask $(who_to_ask) for help." ;;
@@ -244,6 +261,128 @@ record_check() {   # record_check [always]: "Checked <when>" survives reboots �
 	       --arg p "$(problem_for "$RC")" --arg o "$out"
 }
 
+# ---- making room (docs/OTA.md §3.2) ----------------------------------------------------------------------
+# An update reboots the box. Whatever that reboot would stop, and the next boot would start again, may stop
+# a little earlier — for the image to fit. So when the room check refuses, the pass asks, in this order and
+# only as far as the check asks:
+#   1. every installed extra, to quiesce. A worker is the bundle's to stop, through its own engine.sh — run
+#      as a command, never sourced: it is the bundle's shell, not this one (docs/OTA.md §5.1)
+#   2. the Library. tc-media quiesce stops its services; the stick stays mounted and no setting moves
+#   3. the kernel: its own caches, and what an earlier pass left of the image in /tmp
+# and looks again after each. Nothing here touches what takes the update: dnsmasq, the AP, the web server.
+# What stopped comes back when the update does not happen (unquiet, from finish); when it does, the boot
+# after it starts everything again. The gate itself never moves: still short is still a refusal.
+# A pass that is killed cannot give anything back itself, so the first thing it stops is written to
+# $ROOMFLAG with the pass's own pid and start time, and a watcher is left behind: once that pass is
+# gone (a recycled pid is not it — the start time says so) and no update is under way, the watcher runs
+# `tc-ota _unquiet`, which asks the extras to resume and removes the part of the image. The Library has
+# the same watcher of its own, in tc-media.
+QUIET_EXTRAS=""   # the extras that answered quiesce, as " name ": unquiet asks each to resume
+QUIET_LIBRARY=0   # 1 once the Library's services were stopped for this pass
+NEED=0            # KiB the image needs, for the figures logged after each step
+ROOMWATCH=0       # 1 once this pass left its watcher
+
+proc_start() {   # <pid> -> the time that process started (/proc/<pid>/stat, field 22): what tells a pid from the next process to wear it
+	local s
+	s=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+	s=${s##*) }
+	set -- $s
+	echo "${20:-}"
+}
+
+room_say() {   # the figures as the room check reads them, after a step
+	local mem tmp
+	mem=$(mem_free); tmp=$(tmp_free)
+	log "room: RAM ${mem:-0} of $((16384 + NEED)) KiB, /tmp ${tmp:-0} of $((2048 + NEED)) KiB$1"
+}
+
+room_taken() {   # something stopped for this pass: written down, and the watcher left behind once
+	printf '%s %s %s\n' "$$" "$(proc_start "$$")" "$QUIET_EXTRAS" > "$ROOMFLAG"
+	[ "$ROOMWATCH" = 1 ] && return 0
+	ROOMWATCH=1
+	( exec sh -c 'while [ -s "$3" ] && [ "$(sed "s/.*) //" "/proc/$1/stat" 2>/dev/null | cut -d" " -f20)" = "$2" ]; do sleep 2; done
+		[ -s "$3" ] && [ "$(cut -d" " -f1 "$3")" = "$1" ] && [ ! -e "$4" ] && exec /usr/bin/tc-ota _unquiet' \
+		room-watch "$$" "$(proc_start "$$")" "$ROOMFLAG" "$UPD_RUNNING" ) >/dev/null 2>&1 9>&- &
+}
+
+extra_hook() {   # extra_hook <name> <quiesce|resume> -> 0 = the bundle did it; anything else: not offered, failed, or silent
+	local f=$EXTRAS_LIB/$1/engine.sh pid waited=0
+	{ [ -f "$f" ] && [ ! -L "$f" ]; } || return 1   # as the engine loads it: a plain file, never a link
+	sh "$f" "$2" 9>&- >/dev/null 2>&1 &   # fd 9 is this pass's lock: nothing of the bundle's may hold it
+	pid=$!
+	until ! kill -0 "$pid" 2>/dev/null || [ "$waited" -ge "$QUIET_WAIT" ]; do sleep 1; waited=$((waited + 1)); done
+	if kill -0 "$pid" 2>/dev/null; then
+		log "room: $1 did not answer $2 within ${QUIET_WAIT}s - gone on without it"
+		kill "$pid" 2>/dev/null
+	fi
+	wait "$pid" 2>/dev/null   # its status (143 = this pass ended it)
+}
+
+make_room() {   # $1 = bytes. 0 = the room check passes now; QUIET_* is then what unquiet gives back
+	local need=$(( $1 / 1024 )) mem tmp n rc ram_short=0
+	NEED=$need
+	mem=$(mem_free); tmp=$(tmp_free)
+	log "room: RAM ${mem:-0} of $((16384 + need)) KiB, /tmp ${tmp:-0} of $((2048 + need)) KiB: making room"
+	[ "${mem:-0}" -lt $((16384 + need)) ] && ram_short=1
+	if [ -r "$HOOKS" ]; then
+		. "$HOOKS"
+		for n in $(extras_installed_names 2>/dev/null); do
+			extra_hook "$n" quiesce; rc=$?
+			if [ "$rc" -eq 0 ]; then QUIET_EXTRAS="$QUIET_EXTRAS$n "; room_taken; log "room: $n quiesced"
+			else log "room: $n does not offer quiesce ($rc)"; fi
+		done
+	fi
+	room_say ": after the extras"
+	room_for "$1" && return 0
+	# the Library's services hold RAM, not /tmp (their files are on the stick): only RAM's shortfall is theirs to fill
+	if [ "$ram_short" = 1 ] && [ -x "$MEDIA" ]; then
+		"$MEDIA" quiesce "$$" 9>&- >/dev/null 2>&1; rc=$?
+		if [ "$rc" -eq 0 ]; then QUIET_LIBRARY=1; room_taken; log "room: the Library's services are stopped"
+		else log "room: the Library was not stopped ($rc)"; fi
+		room_say ": after the Library"
+		room_for "$1" && return 0
+	fi
+	rm -f "$IMG.part"   # an earlier pass that died mid-download left its part of the image in /tmp, which is RAM
+	sync
+	if echo 3 > "$DROPCACHES" 2>/dev/null; then log "room: the kernel's caches are dropped"
+	else log "room: the kernel's caches could not be dropped"; fi
+	room_say ": after the kernel"
+	room_for "$1"
+}
+
+what_stopped() {   # what this pass stopped for room: the sentence when even that was not enough
+	local t=""
+	[ "$QUIET_LIBRARY" = 1 ] && t="the Library"
+	[ -n "$QUIET_EXTRAS" ] && t="${t:+$t and }your extras"
+	echo "$t"
+}
+
+unquiet() {   # the update did not happen: what this pass stopped for room is started again
+	local n rc
+	for n in $QUIET_EXTRAS; do
+		extra_hook "$n" resume; rc=$?
+		[ "$rc" -eq 0 ] || log "room: $n did not resume ($rc)"
+	done
+	rm -f "$ROOMFLAG"   # given back here: the watcher has nothing left to do
+	[ "$QUIET_LIBRARY" = 1 ] || return 0
+	"$MEDIA" resume 9>&- >/dev/null 2>&1 && log "room: given back - the Library is up again" \
+		|| log "room: tc-media resume did not take here; it follows by itself once this pass has ended"
+}
+
+cmd_unquiet_left() {   # _unquiet: a pass that stopped something for room was killed. Its watcher comes here once that pass is gone
+	local n rc names
+	names=$(cut -d' ' -f3- "$ROOMFLAG" 2>/dev/null)
+	log "room: the pass that took it was stopped - giving it back"
+	[ -r "$HOOKS" ] && . "$HOOKS"
+	for n in $names; do
+		extra_hook "$n" resume; rc=$?
+		[ "$rc" -eq 0 ] || log "room: $n did not resume ($rc)"
+	done
+	rm -f "$IMG.part"   # its download, if it was killed in the middle of one
+	rm -f "$ROOMFLAG"
+	log "room: given back - the pass that took it was stopped"
+}
+
 # ---- install: gates 4 and 5, then the flash --------------------------------------------------------------
 image_entry() {   # $1 = manifest -> this unit's "file sha256 size", or nothing (no identity, or none for it)
 	jq -r --arg key "$(unit_id)" '.units[$key] | select(.file? and .sha256? and (.size | type) == "number")
@@ -255,7 +394,7 @@ get_image() {   # $1 = manifest path, $2 = base -> IMG, verified against the man
 	RC=ok
 	set -- $(image_entry "$m") "$2"
 	[ -n "${1:-}" ] && [ -n "$4" ] || { RC=unsupported; return 1; }
-	room_for "$3" || { RC=space; return 1; }
+	room_for "$3" || make_room "$3" || { RC=space; return 1; }
 	publish downloading
 	fetch "$IMG.part" 1800 "$(release_dir "$4" "$m")/$1" || { rm -f "$IMG.part"; RC=image; return 1; }
 	mv -f "$IMG.part" "$IMG"
@@ -444,6 +583,7 @@ usage() {
 
 FORCE=0
 case "${1:-}" in
+_unquiet) cmd_unquiet_left ;;
 run)
 	[ $# -eq 1 ] || { [ $# -eq 2 ] && [ "$2" = --force ]; } || usage
 	[ $# -eq 2 ] && FORCE=1

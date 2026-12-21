@@ -18,8 +18,10 @@
 # the real flash, ntpd firing the hotplug chain, jffs2, the LED.
 #
 # `install` and `force` are the asked-for pass (tc-ota run --force): what the five gates stop, and the
-# two gates that hold whoever asks. `live` is opt-in: the real channel, mirrored into TC_OTA_CHANNEL_DIR,
-# against the image a cat really runs (TRAVELCAT_SIM_IMAGE) — "will tonight's pass take it?" (OTA.md §10).
+# two gates that hold whoever asks. `room` is a cat short of memory for the image with the Library and an
+# extra running: what the updater stops to make room, and what it starts again when the update does not
+# happen. `live` is opt-in: the real channel, mirrored into TC_OTA_CHANNEL_DIR, against the image a cat
+# really runs (TRAVELCAT_SIM_IMAGE) — "will tonight's pass take it?" (OTA.md §10).
 #
 # Usage: tools/simulate-ota.sh [scenario ...]      default: all; `list` names them
 # Needs what simulate-firstboot.sh needs, plus python3. Image: $TRAVELCAT_SIM_IMAGE or images/.
@@ -36,7 +38,8 @@ ROMFS=(--ro-bind "$B/romfs" /rom)   # what a booted box sees of its new squashfs
 HANDOFF=3   # TC_OTA_HANDOFF_WAIT: the seconds a non-zero `sysupgrade -v` may still turn into an upgrade
 RUNENV=(--setenv PATH /tc-sim/shims:/usr/sbin:/usr/bin:/sbin:/bin --setenv LC_ALL C --setenv TC_OTA_JITTER 0
         --setenv TC_OTA_POLL 1 --setenv TC_OTA_HEALTH_WAIT 4 --setenv TC_OTA_HOUR_NOW 03
-        --setenv TC_OTA_HANDOFF_WAIT "$HANDOFF" --setenv TC_OTA_INIT_COMM /tc-sim/mock/init-comm)
+        --setenv TC_OTA_HANDOFF_WAIT "$HANDOFF" --setenv TC_OTA_INIT_COMM /tc-sim/mock/init-comm
+        --setenv TC_OTA_DROPCACHES /tc-sim/mock/drop-caches)   # the kernel's caches are never dropped from a sandbox: the ask lands in the mock
 PASS=0; FAIL=0; OUT=; RC=; PORT=; CHAN_PID=; EXTRA=()
 
 ck() {   # ck <label> <got> <want>
@@ -62,6 +65,11 @@ stage() {
   extract_rootfs "$IMG" "$B/pristine"   # (which starts from an empty directory)
   mkdir -p "$B/pristine/tc-sim/shims" "$B/pristine/tc-sim/mock"
   cp -a files/. "$B/pristine/"   # what the next build ships in place of the image's copies
+  # TC_OTA_AS=<commit>: the device runs that commit's updater pair, /usr/bin/tc-ota and its tc-media — the
+  # bytes a cat runs (scenario live, docs/OTA.md §10; and the "before" of scenario room)
+  for f in tc-ota tc-media; do
+    [ -z "${TC_OTA_AS:-}" ] || { git -C "$OTA_ROOT" show "${TC_OTA_AS}:files/usr/bin/$f" > "$B/pristine/usr/bin/$f"; chmod 755 "$B/pristine/usr/bin/$f"; }
+  done
   for k in extras-state.json storage-state.json unit.conf unit.json tls/privkey.pem tls/fullchain.pem; do
     grep -q -x "/etc/travelcat/$k" "$B/pristine/lib/upgrade/keep.d/travelcat" ||   # the overlay ships the state + identity in the keep list
       { echo "overlay keep list lacks /etc/travelcat/$k" >&2; exit 1; }
@@ -134,10 +142,12 @@ case $url in
 http://127.0.0.1/travelcat/)
 	[ "$(cat "$M/app" 2>/dev/null)" = down ] && { printf 503; exit 0; }
 	[ -n "$out" ] && printf "<html>app</html>" > "$out"; printf 200 ;;
+http://*:8081/*) printf 207 ;;   # the Library listener (tc-media asks whether /dav answers): not served here, and never asked of the LAN
 *cgi-bin/tc-api*)
 	[ "$(cat "$M/api" 2>/dev/null)" = down ] && { printf 503; exit 0; }
 	if [ -n "$out" ]; then printf 200; else printf "{\"state\":\"OFFLINE\"}"; fi ;;
-*) [ -f "$M/slow-channel" ] && sleep 2; exec /usr/bin/curl "$@" ;;   # slow-channel: the channel takes its time (a status is watched meanwhile)
+*) [ -f "$M/slow-channel" ] && sleep 2; [ -f "$M/slow-image" ] && set -- --limit-rate 1M "$@"   # slow-channel: the channel takes its time (a status is watched meanwhile);
+   exec /usr/bin/curl "$@" ;;                                                   # slow-image: the image comes in at 1 MiB/s (a pass to be stopped mid-download)
 esac'
 }
 
@@ -366,6 +376,235 @@ scenario_install() {   # the asked-for pass: gates 4 and 5, then the flash itsel
   fresh; device_url "$base"; rm "$B/root/etc/travelcat/unit.json"; point "$rel" stable
   ota run --force
   ck "a cat without identity does not update itself" "$(status '.supported, .outcome' | tr '\n' ' ')$(sysupgrade_calls)" "false failed"
+}
+
+# ---- making room for an update (scenario room) -------------------------------------------------------------
+# What /proc/meminfo and df say is the mock's (TC_OTA_MEMINFO, a df shim for /tmp): a stub daemon lets its KiB
+# go when it is stopped and takes them back when it starts. The Library's four services are init-script stubs
+# tc-media starts and stops for real, on a mounted stick (TC_SIM_MOUNTS). The extras are two bundles: `tv`, with
+# a worker its engine.sh stops when asked to quiesce (docs/OTA.md §5.1), and `demo`, from before that verb
+# existed — it answers as every bundle does to an op that is not its own.
+room_mem() { printf 'MemAvailable: %s kB\n' "$1" > "$B/mock/meminfo"; }   # what /proc/meminfo says, in KiB
+room_trace() {   # what the extras and the Library's services were told, in order
+  grep -E '^(demo|tv|odd) |^(ksmbd|lighttpd|wsdd2|minidlna) (start|stop)$' "$B/mock/log" 2>/dev/null | tr '\n' ';'
+}
+room_said() { grep -F -- "log: -t tc-ota $1" "$B/mock/log" 2>/dev/null | sed 's/^log: -t tc-ota //' | tr '\n' ';'; }
+room_state() {   # the Library as tc-media keeps it: the markers of what is up, and whether a pass has it quiet
+  local m; m=$(ls "$B/tmp/run/travelcat/media.svc/" 2>/dev/null | sort | tr '\n' ' '); m=${m% }
+  printf '%s/%s' "${m:-none}" "$([ -e "$B/tmp/run/travelcat/media.quiesced" ] && echo quiet || echo noquiet)"
+}
+room_wait() {   # room_wait <a line of the log> -> yes once it is there: what follows the updater comes a moment later
+  local i; for i in $(seq 1 200); do grep -q -F -- "$1" "$B/mock/log" 2>/dev/null && break; sleep 0.2; done
+  grep -q -F -- "$1" "$B/mock/log" 2>/dev/null && echo yes || echo no
+}
+room_on() {   # on the device as it stands: the Library's services are up on a mounted stick, and two extras are installed
+  local svc daemon rss x
+  mkdir -p "$B/tmp/run/travelcat/media.svc" "$B/root/srv/media" "$B/root/tc-sim/shims" "$B/mock/pids"
+  printf '/dev/sda1 /srv/media ext4 rw,noatime 0 0\n' > "$B/mock/mounts"
+  for svc in ksmbd:ksmbd.mountd:500 lighttpd:lighttpd:900 wsdd2:wsdd2:300 minidlna:minidlnad:700; do
+    IFS=: read -r svc daemon rss <<<"$svc"
+    : > "$B/tmp/run/travelcat/media.svc/$svc"
+    cat > "$B/root/etc/init.d/$svc" <<EOF
+#!/bin/sh
+# $svc: a Library daemon on the bench. tc-media starts and stops it through this script, as on a cat
+M=/tc-sim/mock
+case "\$1" in
+start) /tc-sim/mock/mem -$rss; mkdir -p "\$M/pids"; : > "\$M/pids/$daemon"; echo "$svc start" >> "\$M/log" ;;
+stop)  /tc-sim/mock/mem +$rss; rm -f "\$M/pids/$daemon"; echo "$svc stop" >> "\$M/log" ;;
+esac
+EOF
+    chmod 755 "$B/root/etc/init.d/$svc"
+  done
+  cat > "$B/mock/mem" <<'EOF'
+#!/bin/sh
+# mem <KiB>: what /proc/meminfo says moves by this much — a stopped thing lets its memory go
+m=/tc-sim/mock/meminfo
+awk -v d="$1" '/^MemAvailable:/ { printf "MemAvailable: %d kB\n", $2 + d; next } { print }' "$m" > "$m.tmp" && mv -f "$m.tmp" "$m"
+EOF
+  for x in tv demo; do mkdir -p "$B/root/usr/lib/travelcat/extras/$x"; done
+  cat > "$B/root/usr/lib/travelcat/extras/tv/engine.sh" <<'EOF'
+#!/bin/sh
+# an extra with a worker, as the contract has it since the updater began asking (docs/OTA.md §5.1): asked to
+# quiesce, it stops the worker and lets its memory go; asked to resume, it takes the worker back
+case "$1" in
+quiesce) echo "tv quiesce" >> /tc-sim/mock/log; /tc-sim/mock/mem +1500 ;;
+resume)  echo "tv resume" >> /tc-sim/mock/log;  /tc-sim/mock/mem -1500 ;;
+*) exit 2 ;;
+esac
+EOF
+  cat > "$B/root/usr/lib/travelcat/extras/demo/engine.sh" <<'EOF'
+#!/bin/sh
+# an extra from before that contract: an op that is not its own is refused, as the engine's own hook refuses it
+echo "demo $1: not offered" >> /tc-sim/mock/log
+exit 2
+EOF
+  printf '%s\n' '{"schema":1,"installed":{"tv":{"version":"1.0.0"},"demo":{"version":"1.0.0"}},"seen":null,"seen_at":null,"last_check":null,"outcome":null,"problem":null,"action":null}' \
+    > "$B/root/etc/travelcat/extras-state.json"
+  cat > "$B/root/tc-sim/shims/pidof" <<'EOF'
+#!/bin/sh
+# pidof: a Library daemon is alive while its stub left a pid file (the image's own would look at this host's processes)
+M=/tc-sim/mock found=""
+for n in "$@"; do [ -e "$M/pids/$n" ] && found="$found 1234"; done
+[ -n "$found" ] && echo "$found" || exit 1
+EOF
+  cat > "$B/root/tc-sim/shims/lighttpd" <<'EOF'
+#!/bin/sh
+# lighttpd: tc-media asks it whether the config it wrote loads (-tt). The daemon itself is its init-script stub's
+echo "lighttpd $*" >> /tc-sim/mock/log
+[ "$1" = -tt ] && exit 0
+exit 1
+EOF
+  cat > "$B/root/tc-sim/shims/df" <<'EOF'
+#!/bin/sh
+# df: what /tmp has free is the mock's figure (mock/tmpfree, KiB); every other path is the real df's
+case "$*" in
+*'/tmp') printf 'Filesystem 1K-blocks Used Available Use%% Mounted on\nmock 1000000 0 %s 0%% /tmp\n' "$(cat /tc-sim/mock/tmpfree)" ;;
+*) exec /bin/df "$@" ;;
+esac
+EOF
+  chmod 755 "$B/mock/mem" "$B/root/tc-sim/shims/"{pidof,lighttpd,df} "$B/root/usr/lib/travelcat/extras/"*/engine.sh
+  echo 100000 > "$B/mock/tmpfree"
+  EXTRA=(--setenv TC_OTA_MEMINFO /tc-sim/mock/meminfo --setenv TC_SIM_MOUNTS /tc-sim/mock/mounts --setenv TC_MEDIA_LIGHTTPD_SETTLE 1)
+}
+
+room_odd() {   # a third bundle: it quiesces, and then cannot resume
+  mkdir -p "$B/root/usr/lib/travelcat/extras/odd"
+  cat > "$B/root/usr/lib/travelcat/extras/odd/engine.sh" <<'EOF'
+#!/bin/sh
+# an extra that quiesces and then fails to resume: the updater has to say so
+case "$1" in
+quiesce) echo "odd quiesce" >> /tc-sim/mock/log; /tc-sim/mock/mem +100 ;;
+resume)  echo "odd resume: failed" >> /tc-sim/mock/log; /tc-sim/mock/mem -100; exit 1 ;;
+*) exit 2 ;;
+esac
+EOF
+  chmod 755 "$B/root/usr/lib/travelcat/extras/odd/engine.sh"
+  jq '.installed.odd = {version: "1.0.0"}' "$B/root/etc/travelcat/extras-state.json" > "$B/x.json" && mv -f "$B/x.json" "$B/root/etc/travelcat/extras-state.json"
+}
+room_starts() { grep -c -E '^(ksmbd|lighttpd|wsdd2|minidlna) start$' "$B/mock/log" 2>/dev/null; }
+room_pass() {   # the asked-for pass in the background, on a channel that hands the image over slowly: the state a kill lands in.
+  local script i   # -> PASSPID; returns once the Library is stopped for it
+  touch "$B/mock/slow-image"
+  script=$(guestscript kill '/usr/bin/tc-ota run --force & p=$!; echo $p > /tc-sim/mock/ota.pid; wait $p; echo "pass rc=$?"')
+  on_box "$B/root" "$script" > "$B/pass.out" 2>&1 &
+  PASSPID=$!
+  for i in $(seq 1 200); do grep -q -F -- 'tc-ota room: the Library' "$B/mock/log" 2>/dev/null && break; sleep 0.1; done
+}
+room_kill() {   # room_kill <signal>: the updater's own process, while its part of the image is still coming in
+  local sig=$1 pid i
+  for i in $(seq 1 300); do [ "$(stat -c %s "$B/tmp/travelcat-ota/image.bin.part" 2>/dev/null || echo 0)" -gt 65536 ] && break; sleep 0.1; done   # $IMG.part
+  pid=$(cat "$B/mock/ota.pid" 2>/dev/null)
+  case "$pid" in ''|*[!0-9]*) echo "  (no updater pid in the mock)" >&2; return 1 ;; esac
+  grep -q -a 'tc-ota' "/proc/$pid/cmdline" 2>/dev/null || { echo "  (pid $pid is not an updater)" >&2; return 1; }
+  kill -"$sig" "$pid"
+}
+
+scenario_room() {   # short of memory with the Library and an extra running: the updater makes room, politely, and gives it back (docs/OTA.md §3.2)
+  local base rel new=$(( $(my_build) + 100 )) size need tmpneed stopped="minidlna stop;lighttpd stop;wsdd2 stop;ksmbd stop;"
+  size=$(stat -c %s "$IMG"); need=$(( 16384 + size / 1024 )); tmpneed=$(( 2048 + size / 1024 ))   # the gate, as tc-ota holds it
+  fresh; base=$BASE; device_url "$base"; rel=$(release "$new"); point "$rel" stable
+
+  # 2000 KiB short. The extra lets 1500 go — not enough, so the Library is asked too — and its services 2400
+  fresh; device_url "$base"; room_on; room_mem $(( need - 2000 ))
+  ota run --force
+  ck "the extras are asked first: one without the verb says so, the one with a worker quiesces — then the Library's services stop, as tc-media stops them" \
+     "$(room_trace)" "demo quiesce: not offered;tv quiesce;$stopped"
+  ck "…looking again after each: the extra's KiB were not enough and the Library's were, so the caches were left alone" "$(room_said 'room:')" \
+     "room: RAM $(( need - 2000 )) of $need KiB, /tmp 100000 of $tmpneed KiB: making room;room: demo does not offer quiesce (2);room: tv quiesced;\
+room: RAM $(( need - 500 )) of $need KiB, /tmp 100000 of $tmpneed KiB: after the extras;room: the Library's services are stopped;\
+room: RAM $(( need + 1900 )) of $need KiB, /tmp 100000 of $tmpneed KiB: after the Library;"
+  ck "the gate passes: the image is validated and flashed, settings kept" "$(sysupgrade_calls)$(flags)" "-T /tmp/travelcat-ota/image.bin;-v /tmp/travelcat-ota/image.bin;"
+  ck "…in flight on flash, the status says installing" "$(fstate '.pending | [.target, .from] | join(" ")') $(status .busy)" "$new $(my_build) installing"
+  ck "a taken update gives nothing back — the reboot brings everything up: nothing was resumed" "$(room_said 'given back')$(grep -c -E '^(tv resume|log: -t tc-media library quiet over)' "$B/mock/log")" "0"
+  ck "…the Library is left quiet for it" "$(room_state)" "none/quiet"
+  sleep 4   # longer than either watcher's look
+  ck "a taken update leaves update.running up: both watchers stand down — the reboot is what brings it all back" \
+     "$(room_trace | sed 's/.*ksmbd stop;//') $(room_state) $(room_said 'given back')" " none/quiet "
+
+  # short beyond any of it: all three steps, the gate holds, the sentence says what was tried — and everything is back
+  fresh; device_url "$base"; room_on; room_mem $(( need - 100000 ))
+  cp "$B/root/etc/config/travelcat" "$B/travelcat.before"; cp "$B/root/etc/config/fstab" "$B/fstab.before"
+  ota run --force
+  ck "still short after all three steps, in order — and everything started again before the updater returns" "$(room_trace)" \
+     "demo quiesce: not offered;tv quiesce;${stopped}tv resume;ksmbd start;wsdd2 start;lighttpd start;minidlna start;"
+  ck "…the kernel's own caches were the last thing asked for" "$(cat "$B/mock/drop-caches" 2>/dev/null)" 3
+  ck "…nothing downloaded, nothing flashed, and the sentence says what was tried" "$(sysupgrade_calls)$(status '.outcome, .problem' | tr '\n' ' ')" \
+     "failed Not enough free memory to update right now, even after pausing the Library and your extras. Nothing was changed."
+  ck "…the Library as it was, the status quiet again" "$(room_state) $(status .busy)" "ksmbd lighttpd minidlna wsdd2/noquiet null"
+  ck "…the stick never unmounted, and not one stored setting moved" \
+     "$(cmp -s "$B/travelcat.before" "$B/root/etc/config/travelcat" && cmp -s "$B/fstab.before" "$B/root/etc/config/fstab" && echo same || echo moved)" same
+
+  # /tmp short with RAM to spare: the Library's services keep nothing there (their files are on the stick), so it is left alone
+  fresh; device_url "$base"; room_on; room_mem $(( need + 5000 )); echo $(( tmpneed - 1 )) > "$B/mock/tmpfree"
+  ota run --force
+  ck "/tmp short is not the Library's to fill: the extras are asked, the Library is not stopped" "$(room_trace)" "demo quiesce: not offered;tv quiesce;tv resume;"
+  ck "…the caches are dropped all the same, and the gate still holds" "$(cat "$B/mock/drop-caches" 2>/dev/null) $(sysupgrade_calls)$(status .problem)" \
+     "3 Not enough free memory to update right now, even after pausing your extras. Nothing was changed."
+  ck "…the sentence names only what was tried; the Library never went quiet" "$(room_state)" "ksmbd lighttpd minidlna wsdd2/noquiet"
+
+  # room made, and then procd refuses the hand-off: the refusal stands — with everything back before the updater returns
+  fresh; device_url "$base"; room_on; room_mem $(( need - 2000 )); echo fail > "$B/mock/sysupgrade-start"
+  ota run --force
+  ck "validated, and the hand-off refused: outcome and sentence at once" "$(sysupgrade_calls)$(status '.outcome, .problem, .busy' | tr '\n' ' ')" \
+     "-T /tmp/travelcat-ota/image.bin;-v /tmp/travelcat-ota/image.bin;failed The update could not start. Nothing was changed. null"
+  ck "…nothing in flight, no flag" "$(fstate .pending)$([ -e "$B/tmp/run/travelcat/update.running" ] && echo flag)" null
+  ck "…the extra asked back and the Library up again, as it was" "$(room_trace) $(room_state)" \
+     "demo quiesce: not offered;tv quiesce;${stopped}tv resume;ksmbd start;wsdd2 start;lighttpd start;minidlna start; ksmbd lighttpd minidlna wsdd2/noquiet"
+
+  # the way back needs the same room: a rollback that is short makes it the same way, and one procd refuses gives it back
+  release 0 >/dev/null; point "$B/channel/v$(my_build)" stable
+  inflight "$new" "$new" "$(my_build)"; room_on; room_mem $(( need - 2000 ))
+  echo down > "$B/mock/app"; echo fail > "$B/mock/sysupgrade-start"; : > "$B/mock/log"
+  ota postboot
+  ck "a rollback makes room the same way, and flashes the previous release with it" \
+     "$(room_trace | sed 's/tv resume.*//')$(sysupgrade_calls)" \
+     "demo quiesce: not offered;tv quiesce;${stopped}-T /tmp/travelcat-ota/image.bin;-v /tmp/travelcat-ota/image.bin;"
+  ck "…refused by procd: given up, as before" "$(fstate '.pending, .outcome' | tr '\n' ' ')" "null failed"
+  ck "…and the Library is back, the extra asked back, before the updater returned" "$(room_trace | sed 's/.*ksmbd stop;//') $(room_state)" \
+     "tv resume;ksmbd start;wsdd2 start;lighttpd start;minidlna start; ksmbd lighttpd minidlna wsdd2/noquiet"
+  point "$rel" stable   # the channel offers the update again: pointed at the previous release, it was only the rollback's fixture
+
+  # a bundle that quiesces and then cannot resume: said, and the rest is given back all the same
+  fresh; device_url "$base"; room_on; room_odd; room_mem $(( need - 2000 )); echo fail > "$B/mock/sysupgrade-start"
+  ota run --force
+  ck "a bundle that quiesces and then fails to resume is said, not skipped silently" "$(room_said 'room: odd')" \
+     "room: odd quiesced;room: odd did not resume (1);"
+  ck "…and everything else is given back all the same" "$(room_trace) $(room_state)" \
+     "demo quiesce: not offered;odd quiesce;tv quiesce;${stopped}odd resume: failed;tv resume;ksmbd start;wsdd2 start;lighttpd start;minidlna start; ksmbd lighttpd minidlna wsdd2/noquiet"
+
+  # the pass killed mid-download (SIGKILL) — after a sync tried to start the Library under it
+  fresh; device_url "$base"; room_on; room_mem $(( need - 2000 )); room_pass
+  n0=$(room_starts); guest '/usr/bin/tc-media sync; echo "sync rc=$?"'
+  ck "while the updater lives, a sync the engine might start starts nothing" "$OUT $(( $(room_starts) - n0 )) $(room_state)" "sync rc=0 0 none/quiet"
+  room_kill KILL; wait "${PASSPID:-0}" 2>/dev/null
+  ck "SIGKILL mid-download: the Library comes back by itself" "$(room_wait 'minidlna start')" yes
+  ck "…the extra that quiesced is asked to resume, by the pass's own watcher" "$(grep -c '^tv resume$' "$B/mock/log")$(room_said 'room: given back')" \
+     "1room: given back - the pass that took it was stopped;"
+  ck "…and the part of the image it was downloading is gone, the Library as it was" \
+     "$([ -e "$B/tmp/travelcat-ota/image.bin.part" ] && echo there || echo gone) $(room_state)" "gone ksmbd lighttpd minidlna wsdd2/noquiet"
+
+  # …and stopped with SIGTERM: the same
+  fresh; device_url "$base"; room_on; room_mem $(( need - 2000 )); room_pass
+  room_kill TERM; wait "${PASSPID:-0}" 2>/dev/null
+  ck "SIGTERM mid-download: the Library comes back, the extra is asked to resume" "$(room_wait 'minidlna start') $(grep -c '^tv resume$' "$B/mock/log") $(room_state)" \
+     "yes 1 ksmbd lighttpd minidlna wsdd2/noquiet"
+
+  # a sync holding the lock when the Library is to come back: the quiet stays until the lock is free, and the watcher keeps asking.
+  # The asker and the lock holder are two live processes of the host (the sandbox shares the pid space), so their pids can be
+  # named to tc-media and then killed from here.
+  fresh; device_url "$base"; room_on
+  sleep 300 & SP=$!; sleep 300 & SH=$!
+  guest "/usr/bin/tc-media quiesce $SP; echo rc=\$?"
+  mkdir -p "$B/tmp/run/travelcat/media.sync.lock"; echo "$SH" > "$B/tmp/run/travelcat/media.sync.lock/pid"
+  guest "/usr/bin/tc-media resume; echo rc=\$?"
+  ck "a resume that finds a sync holding the lock gives up for now — and keeps the quiet" "$(echo "$OUT" | tail -n 1) $(room_state)" "rc=1 none/quiet"
+  ck "…and says so" "$(grep -c -F 'tc-media library quiet: not resumed yet' "$B/mock/log")" 1
+  kill "$SP" 2>/dev/null; ( sleep 12; kill "$SH" 2>/dev/null ) &   # the asker is gone: the watcher asks again, until the lock is free 12 s after that
+  ck "the asker gone: the watcher keeps asking until the lock is free, and the Library is back" "$(room_wait 'minidlna start') $(room_state)" \
+     "yes ksmbd lighttpd minidlna wsdd2/noquiet"
+  ck "…refused once more before that" "$(( $(grep -c -F 'tc-media library quiet: not resumed yet' "$B/mock/log") > 1 ))" 1
+  kill "$SH" "$SP" 2>/dev/null; wait "$SH" "$SP" 2>/dev/null
+  EXTRA=()
 }
 
 tick_shim() {   # the box's sleep, recorded — and, once, the second in which procd gives pid 1 to /sbin/upgraded
@@ -1036,9 +1275,10 @@ scenario_api() {   # the PWA's path: tc-api → the action spool → tc-state �
 scenario_live() {   # the channel as it stands, on the cat that has to take it — nothing staged here, nothing signed here.
                      # TC_OTA_CHANNEL_DIR mirrors <base>/stable/latest.json{,.sig} and the release directory the manifest
                      # names; TRAVELCAT_SIM_IMAGE is the image that cat runs (its own userland, stamp, identity and ROM
-                     # key); TC_OTA_AS=<commit> makes it run that commit's /usr/bin/tc-ota. `sysupgrade -T` is the image's
+                     # key); TC_OTA_AS=<commit> makes it run that commit's updater pair (staged by stage: /usr/bin/tc-ota
+                     # and its tc-media). `sysupgrade -T` is the image's
                      # real validator, as in e2e/dry-run.sh; only the flash is recorded (docs/OTA.md §10).
-  local dir=${TC_OTA_CHANNEL_DIR:-} base path file unit bid as=${TC_OTA_AS:-} m
+  local dir=${TC_OTA_CHANNEL_DIR:-} base path file unit bid as=${TC_OTA_AS:-} m   # $as: only to say which updater ran
   if [ -z "$dir" ]; then echo "  (not run: TC_OTA_CHANNEL_DIR is unset — docs/OTA.md §10)"; return 0; fi
   m=$dir/stable/latest.json
   [ -s "$m" ] && [ -s "$m.sig" ] || { echo "  FAIL live: no stable/latest.json{,.sig} under $dir"; FAIL=$((FAIL + 1)); return 0; }
@@ -1055,7 +1295,6 @@ case " $* " in *" -T "*) exec /sbin/sysupgrade -T "$2" >> "$M/sysupgrade-T.log" 
 [ "$(cat "$M/sysupgrade-start" 2>/dev/null)" != fail ]'
   base=$BASE
   fresh; device_url "$base"
-  [ -z "$as" ] || { git -C "$OTA_ROOT" show "$as:files/usr/bin/tc-ota" > "$B/root/usr/bin/tc-ota"; chmod 755 "$B/root/usr/bin/tc-ota"; }
   echo "  (the cat: build $(my_build) $(jq -r .commit "$B/root/etc/travelcat/version.json"), unit $unit, /usr/bin/tc-ota from ${as:-this tree}; the channel: build $bid for it, min_build $(jq -r .min_build "$m"))"
   ota check
   ck "a check offers this cat the channel's build: what the PWA reads as Update available" "$(jq -c '{offer: .available.build_id, current: .current.build_id, busy, outcome, problem}' "$B/tmp/run/travelcat/ota.json")" "{\"offer\":$bid,\"current\":$(my_build),\"busy\":null,\"outcome\":\"update-available\",\"problem\":null}"
@@ -1064,7 +1303,6 @@ case " $* " in *" -T "*) exec /sbin/sysupgrade -T "$2" >> "$M/sysupgrade-T.log" 
   ck "…the manifest's own url is adopted (on the real cat it already is the channel's)" "$OUT" "$(jq -r .url "$m")"
 
   fresh; device_url "$base"   # the same cat on another night: the pass itself, before the address could move
-  [ -z "$as" ] || { git -C "$OTA_ROOT" show "$as:files/usr/bin/tc-ota" > "$B/root/usr/bin/tc-ota"; chmod 755 "$B/root/usr/bin/tc-ota"; }
   ota run
   ck "the nightly pass (tc-ota run, the quiet hour) takes what the channel hands this cat: the real validator, then the flash" "$(sysupgrade_calls)" "-T /tmp/travelcat-ota/image.bin;-v /tmp/travelcat-ota/image.bin;"
   ck "…the image's own validator accepted it" "$(grep -c -i -E 'invalid|not supported|failed' "$B/mock/sysupgrade-T.log" 2>/dev/null)" 0
@@ -1072,7 +1310,6 @@ case " $* " in *" -T "*) exec /sbin/sysupgrade -T "$2" >> "$M/sysupgrade-T.log" 
   ck "…the status the PWA reads while it flashes, and the pass in flight on flash" "$(jq -c '{offer: .available.build_id, current: .current.build_id, busy, problem}' "$B/tmp/run/travelcat/ota.json")$(fstate '[(.pending | [.target, .from, .boots, .rollback] | map(tostring) | join(" "))] | join(" ")')" "{\"offer\":null,\"current\":$(my_build),\"busy\":\"installing\",\"problem\":null}$bid $(my_build) 0 false"
 
   fresh; device_url "$base"
-  [ -z "$as" ] || { git -C "$OTA_ROOT" show "$as:files/usr/bin/tc-ota" > "$B/root/usr/bin/tc-ota"; chmod 755 "$B/root/usr/bin/tc-ota"; }
   EXTRA=(--setenv TC_OTA_HOUR_NOW 14); mkdir -p "$B/tmp/run/travelcat/ui"; touch "$B/tmp/run/travelcat/ui/active"   # 14:00, the app open
   ota run --force; EXTRA=()
   if [ -n "$as" ]; then
@@ -1130,6 +1367,15 @@ SH
   for s in firstboot tcstate ota; do printf '#!/bin/sh\necho "RESULT stub %s"\n' "$s" > "$sk/tools/simulate-$s.sh"; done
   chmod 755 "$sk"/tools/simulate-*.sh; cp keys/ota.pubkey "$sk/keys/" 2>/dev/null || true
   git -C "$sk" init -q && git -C "$sk" add -A && git -C "$sk" -c user.name=sim -c user.email=sim@invalid commit -qm sim
+  proof_of() {   # proof_of <image> [identity] [ok] [sha256] [commit] -> the receipt build-image.sh writes
+    local img=$1 id com sha
+    id=$(ota_read_image "$img" etc/travelcat/version.json | jq -r .build_id)
+    com=$(ota_read_image "$img" etc/travelcat/version.json | jq -r .commit)
+    sha=$(sha256sum "$img" | awk '{print $1}')
+    mkdir -p "$sk/build/proof"
+    jq -n --arg id "$id" --arg c "${5:-$com}" --argjson ok "${3:-true}" --arg k "${2:-generic}" --arg v "${4:-$sha}" \
+      '{build_id: $id, commit: $c, ok: $ok, checks: [{name: "sim", pass: 1, fail: 0, seconds: 0, ok: true}], images: {($k): $v}}' > "$sk/build/proof/$id.json"
+  }
   pubrun() {   # pubrun [TLS_RENEW_DAYS]
     rc=0; ( cd "$sk" && env HOME=$B/fakehome TC_OTA_KEY=$TC_OTA_KEY TC_OTA_USIGN_IMAGE=$G ${1:+TLS_RENEW_DAYS=$1} "$sk/tools/publish-ota.sh" --no-build --no-upload ) > "$pub/publish.out" 2>&1 || rc=$?
   }
@@ -1141,6 +1387,27 @@ SH
   rm "$sk/images/$(basename "$G")"; ln -s "$G" "$sk/images/$(basename "$G")"
   stamp=$(ota_read_image "$G" etc/travelcat/version.json | jq -c .)
   clean=$(jq -r --arg p "$OWRT" '(.openwrt == $p) and (.commit | test("dirty") | not)' <<<"$stamp")
+  # ---- the proof receipt gate (build/proof/<build-id>.json), as build-image.sh writes it ----
+  pubrun
+  ck "a publish without a proof receipt is refused, nothing staged" "$rc $(grep -c 'no proof receipt' "$pub/publish.out") $(ls "$sk/build" 2>/dev/null | wc -l)" "1 1 0"
+  rc=0; ( cd "$sk" && env HOME=$B/fakehome TC_OTA_KEY=$TC_OTA_KEY TC_OTA_USIGN_IMAGE=$G TC_PROOF_WAIVED=1 "$sk/tools/publish-ota.sh" --no-build ) > "$pub/waiver-upload.out" 2>&1 || rc=$?
+  ck "a proof waiver never uploads: an uploading publish with the waiver and no receipt is refused" "$rc $(grep -c 'proof waiver never uploads' "$pub/waiver-upload.out")" "1 1"
+  rc=0; ( cd "$sk" && env HOME=$B/fakehome TC_OTA_KEY=$TC_OTA_KEY TC_OTA_USIGN_IMAGE=$G TC_PROOF_WAIVED=1 "$sk/tools/publish-ota.sh" --no-build --no-upload ) > "$pub/waiver-local.out" 2>&1 || rc=$?
+  ck "the waiver is for manual local staging only: --no-upload stages, and says the proof was waived" "$rc $(grep -c 'proof receipt WAIVED' "$pub/waiver-local.out") $(ls "$sk/build/ota" 2>/dev/null | wc -l)" "0 1 1"
+  rm -rf "$sk/build/ota"
+  proof_of "$G" generic false
+  pubrun
+  ck "……a receipt that is not green is refused" "$rc $(grep -c 'is not green' "$pub/publish.out")" "1 1"
+  proof_of "$G" generic true 0000000000000000000000000000000000000000000000000000000000000000
+  pubrun
+  ck "……a receipt whose sha256 is not the image's is refused" "$rc $(grep -c 'no longer matches the proof receipt' "$pub/publish.out")" "1 1"
+  proof_of "$G" generic true '' 0000000
+  pubrun
+  ck "……a receipt naming another commit than the stamp is refused" "$rc $(grep -c 'names a different commit' "$pub/publish.out")" "1 1"
+  proof_of "$G" A
+  pubrun
+  ck "……a receipt that does not cover the staged identity is refused" "$rc $(grep -c 'does not cover the generic image' "$pub/publish.out") $(ls "$sk/build/ota" 2>/dev/null | wc -l)" "1 1 0"
+  proof_of "$G"   # the receipt build-image.sh writes for a proven image: the real gate passes
   pubrun
   ck "the channel's image passes both gates" "$rc $(grep -c REFUSED "$pub/publish.out")" "0 0"
   if [ "$clean" = true ]; then
@@ -1232,7 +1499,7 @@ GT
 
 # ---- the bench -----------------------------------------------------------------------------------------------
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi   # sourced for a bench: helpers only
-SCENARIOS=(cron clock lock check install handoff gates force postboot health keep keep_identity api publish_guard tls_cert live)
+SCENARIOS=(cron clock lock check install room handoff gates force postboot health keep keep_identity api publish_guard tls_cert live)
 if [[ ${1:-} == list ]]; then printf '%s\n' "${SCENARIOS[@]}"; exit 0; fi
 stage
 BASE=$(channel)

@@ -6,6 +6,9 @@
 #   format <sdX> --confirm erase [--size B] [--password-stdin]
 #   sync                                generate configs + start/stop SMB/WebDAV/DLNA with mount state
 #   stop                                stop all library services (non-destructive)
+#   quiesce <pid>                       the same, for an update that is short of memory (tc-ota) — and they
+#                                       STAY stopped: until `resume`, or until that pid is gone
+#   resume                              the Library as it was before quiesce (a sync)
 #   eject                               stop services, sync, unmount /srv/media (non-destructive)
 #   rescan                              rebuild .travelcat/library.json + counts, trigger DLNA rescan
 #   set-password --stdin                store salted SHA-256 + token + htpasswd + ksmbd user
@@ -28,6 +31,7 @@
 set -u
 
 RUN=${TC_RUN:-/var/run/travelcat}
+QUIET=$RUN/media.quiesced   # "<pid> <start time>" of the process that has the Library quiet (cmd_quiesce): the start time tells it from the next process to wear its pid
 # Seconds the WebDAV endpoint gets to answer after lighttpd was started before it is declared
 # not serving. Whole seconds: this BusyBox's sleep takes no fractions (bench 2026-12-19: the old
 # loop's `sleep 0.5` failed on the spot, so two passes gave up at once while lighttpd still started)
@@ -317,9 +321,9 @@ lighttpd_config_ok() {   # 0 when lighttpd can load the generated config (every 
 	( IPKG_INSTROOT=; set +u; . /lib/functions.sh 2>/dev/null; user_exists http || user_add http )   # the library is not written for `set -u`
 	lighttpd -tt -f /etc/lighttpd/lighttpd.conf >/dev/null 2>&1
 }
-webdav_answers() {   # 0 when the DAV endpoint itself answers on :8081
-	local code
-	code=$(curl -s -o /dev/null -m 2 -X PROPFIND -w '%{http_code}' "http://$(lan_ip):8081/dav/" 2>/dev/null || true)
+webdav_answers() {   # 0 when the DAV endpoint itself answers on :8081. The Depth header is stated on purpose:
+	local code      # lighttpd 1.4.85 answers a PROPFIND without one (an infinite depth, that is) with 403, on any
+	code=$(curl -s -o /dev/null -m 2 -X PROPFIND -H 'Depth: 0' -w '%{http_code}' "http://$(lan_ip):8081/dav/" 2>/dev/null || true)   # folder, serving or not
 	case "$code" in 2*) return 0 ;; *) return 1 ;; esac
 }
 svc_start() {   # $1 name, $2 init script name (default same)
@@ -428,6 +432,12 @@ cmd_sync() {
 	mkdir -p "$RUN"
 	sync_lock_acquire || return 0
 	trap 'sync_lock_release' EXIT INT TERM HUP
+	if quiesced; then   # an update has the Library quiet: nothing starts under it (resume, or the next boot)
+		stop_services
+		sync_lock_release
+		trap - EXIT INT TERM HUP
+		return 0
+	fi
 	storage_probe
 	media_probe
 	if open_root; then
@@ -463,6 +473,70 @@ cmd_sync() {
 cmd_stop() {
 	stop_services
 	return 0
+}
+
+# ---- quiet for an update (tc-ota, docs/OTA.md §3.2) --------------------------------------------------------
+# An update that is short of memory asks the Library to make room. The services stop and STAY stopped
+# until the update is over — it reboots the box, and the next boot starts them again — or until
+# `tc-media resume`, which the updater calls when the update does not happen. The stick stays mounted
+# and nothing in uci moves. While the process that asked is still running, a sync started by something
+# else (a setting that changed, a pair that was renewed) does not bring the services back under the
+# update. A quiet always ends: a watcher no bigger than a shell brings the Library back itself once that
+# process is gone, however it went (the updater resumes it first whenever it can) — unless an update is
+# under way (tc-ota's update.running): then the reboot is what brings everything back. A pid alone is not
+# a process: the start time from /proc is kept beside it, so a pid recycled within the watcher's 2 s is
+# never mistaken for the updater still running.
+qstart() {   # <pid> -> when that process started (/proc/<pid>/stat, field 22): empty when there is no such process
+	local s
+	s=$(sed 's/.*) //' "/proc/$1/stat" 2>/dev/null) || return 1
+	set -- $s
+	echo "${20:-}"
+}
+
+quiesced() {   # 0 while the very process that asked for quiet is still running
+	local pid="" start=""
+	[ -s "$QUIET" ] || return 1
+	read -r pid start < "$QUIET" 2>/dev/null || true
+	[ -n "$pid" ] && [ -n "$start" ] && [ "$(qstart "$pid")" = "$start" ]
+}
+
+services_alive() {   # 0 while any of the four daemons is up
+	local svc
+	for svc in minidlna lighttpd wsdd2 ksmbd; do svc_alive "$svc" && return 0; done
+	return 1
+}
+
+cmd_quiesce() {   # quiesce <pid of the process that asks>. 0 = the Library was running and is stopped now;
+	local running=0 svc n=0   # 1 = it was not running (nothing stopped, nothing to bring back), or a sync held the lock
+	local start   # the asker's start time: with its pid, what the watcher will tell "gone" by
+	case "${1:-}" in ''|*[!0-9]*) return 2 ;; esac
+	start=$(qstart "$1")
+	[ -n "$start" ] || return 2   # no such process: nobody to wait for, nobody to bring the Library back for
+	mkdir -p "$RUN"
+	sync_lock_acquire || { log "library quiet: not stopped, a sync is under way"; return 1; }   # it would start what this stops
+	for svc in minidlna lighttpd wsdd2 ksmbd; do [ -f "$(svc_marker "$svc")" ] && running=1; done
+	services_alive && running=1
+	[ "$running" = 1 ] || { sync_lock_release; return 1; }
+	stop_services
+	# the memory is the daemons': this answers "quiet" when they are really gone (lighttpd finishes a stream it
+	# is serving first — as long as procd lets it)
+	while [ "$n" -lt 6 ] && services_alive; do sleep 1; n=$((n + 1)); done
+	printf '%s %s\n' "$1" "$start" > "$QUIET"
+	sync_lock_release
+	( exec sh -c 'while [ -s "$3" ] && [ "$(sed "s/.*) //" "/proc/$1/stat" 2>/dev/null | cut -d" " -f20)" = "$2" ]; do sleep 2; done
+		[ -s "$3" ] && [ ! -e "$4" ] || exit 0   # given back already, or an update is under way: the reboot is what brings it back
+		n=0; until /usr/bin/tc-media resume; do n=$((n + 1)); [ "$n" -lt 12 ] && [ -s "$3" ] || exit 1; sleep 5; done' \
+		quiet-watch "$1" "$start" "$QUIET" "$RUN/update.running" ) >/dev/null 2>&1 9>&- &
+	log "library quiet: the services are stopped for an update (asked by pid $1)"
+	return 0
+}
+
+cmd_resume() {   # the update is over and did not happen, or its updater is gone: the Library is as it was
+	sync_lock_acquire || { log "library quiet: not resumed yet, a sync is under way"; return 1; }   # the marker stays: the watcher asks again
+	rm -f "$QUIET"
+	sync_lock_release
+	cmd_sync
+	log "library quiet over: the Library is back"
 }
 
 # ---- format (Layout A) --------------------------------------------------------------------------------
@@ -912,6 +986,8 @@ detect|status) cmd_detect ;;
 format) cmd_format "$@" ;;
 sync) cmd_sync ;;
 stop) cmd_stop ;;
+quiesce) cmd_quiesce "${1:-}" ;;
+resume) cmd_resume ;;
 eject) cmd_eject ;;
 rescan|scan) cmd_rescan ;;
 set-password) cmd_set_password "$@" ;;
@@ -926,6 +1002,6 @@ playlist-delete) cmd_playlist_delete "$@" ;;
 playlist-list) cmd_playlist_list ;;
 playlist-load) cmd_playlist_load "${1:-}" ;;
 *)
-	echo "usage: tc-media detect|sync|stop|eject|rescan|format <sdX> --confirm erase [--size B] [--password-stdin]|set-password --stdin|upload <dir> <name> <src>|commit-upload <dir> <name> <tmp> <size>|mkdir <dir>|rename <path> <name>|move <path> <dir>|delete <path>|playlist-save <name> <tracks-json>|playlist-delete <name>|playlist-list|playlist-load <name>" >&2
+	echo "usage: tc-media detect|sync|stop|eject|rescan|format <sdX> --confirm erase [--size B] [--password-stdin]|set-password --stdin|upload <dir> <name> <src>|commit-upload <dir> <name> <tmp> <size>|mkdir <dir>|rename <path> <name>|move <path> <dir>|delete <path>|playlist-save <name> <tracks-json>|playlist-delete <name>|playlist-list|playlist-load <name>|quiesce <pid>|resume" >&2
 	exit 2 ;;
 esac

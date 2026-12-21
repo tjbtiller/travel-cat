@@ -21,12 +21,25 @@
 #
 # Usage: e2e/selftest-abort.sh   (≈4 min; no network host is touched)
 set -uo pipefail
+# Everything long-lived this run starts — the bench server, the slowed run — starts in its OWN
+# process group (setsid), and the exit trap kills every owned group TERM-then-KILL, so no
+# helper can outlive the run and be reparented to init (the orphan shape that held a lock).
+OWNED_GROUPS=()
+own_group() { setsid "$@" >/dev/null 2>&1 & OWNED_GROUPS+=("$!"); }
+own_groups_kill() {
+  local g
+  for g in "${OWNED_GROUPS[@]}"; do kill -TERM -- -"$g" 2>/dev/null || :; done
+  sleep 0.5
+  for g in "${OWNED_GROUPS[@]}"; do kill -KILL -- -"$g" 2>/dev/null || :; done
+}
+trap own_groups_kill EXIT
 SELF=$(cd "$(dirname "$0")" && pwd -P); E2E=$SELF            # the entry points under test
-[[ $(basename "$(cd "$SELF/.." && pwd -P)") == tools ]] && HERE="$(cd "$SELF/../.." && pwd -P)/build/ota-staging" || HERE="$(cd "$SELF/.." && pwd -P)"   # the bench they are proved for
+REPO=$(cd "$SELF/../.." && pwd -P)                            # the repo that owns this script
+[[ $(basename "$(dirname "$SELF")") == tools ]] && HERE="$REPO/build/ota-staging" || HERE="$(dirname "$SELF")"   # the bench: a build/ path inside the repo
 HERE=${TC_E2E_HERE:-$HERE}
 # shellcheck source=../STATE.env
 . "$HERE/STATE.env"
-WT=${TC_E2E_WORKTREE:-$HOME/Projects/travel-cat.ota-e2e}
+WT=${TC_E2E_WORKTREE:-$REPO}   # the repo the script lives in — never a named sibling worktree
 IMG=${TC_E2E_BASELINE_IMAGE:-$HERE/channel/v$BASE/$(jq -r '.units.A.file' "$HERE/channel/v$BASE/manifest.json")}   # the bench's own copy: the images/ dir gets rebuilt under it
 [[ $(sha256sum "$IMG" | cut -d' ' -f1) == "$BASE_A_SHA" ]] || { echo "$IMG is not the baseline this channel was staged for" >&2; exit 1; }
 cd "$WT"
@@ -93,6 +106,7 @@ EOF
 step() { "$E2E/run-e2e.sh" "$1" >"$S/$1.log" 2>&1; echo $?; }
 slowkill() {   # run a step, hold its first tc-ota call, deliver $1 to it (pid / -pgid), return its rc
   SIMCAT_SLOW='/usr/bin/tc-ota check' SIMCAT_SLEEP="${2:-12}" setsid "$E2E/run-e2e.sh" check >"$S/kill.log" 2>&1 & local pid=$! i
+  OWNED_GROUPS+=("$pid")
   for i in $(seq 150); do [[ -e $SIMCAT_STATE/.slowed ]] && break; sleep 0.1; done
   kill "-$1" "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
 }
@@ -218,7 +232,8 @@ p=""; pc=""; for q in $(seq 18200 18230); do
   ss -ltn 2>/dev/null | grep -q -E ":$q " && continue
   if [[ -z $p ]]; then p=$q; elif [[ -z $pc ]]; then pc=$q; break; fi
 done
-( cd "$S" && python3 -m http.server "$p" --bind 127.0.0.1 >/dev/null 2>&1 ) & spid=$!
+  own_group bash -c "cd '$S' && exec python3 -m http.server $p --bind 127.0.0.1"   # double quotes: $S and $p expand HERE
+  spid=${OWNED_GROUPS[${#OWNED_GROUPS[@]}-1]}
 for i in $(seq 50); do curl -s -o /dev/null --max-time 1 "http://127.0.0.1:$p/" && break; sleep 0.1; done
 probe() { ( export HOST=127.0.0.1 TC_E2E_SSH_PORT="$1" TC_E2E_HTTP_PORT="$1"; reachable; echo $? ); }
 up=$(probe "$p"); down=$(probe "$pc")

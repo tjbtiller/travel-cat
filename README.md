@@ -92,18 +92,32 @@ Key documents:
 
 ## Build and test
 
+**Development loops live in [`docs/DEV-LOOP.md`](docs/DEV-LOOP.md)** (agent lanes: `AGENTS.md`
+is binding). The short form — verify what changed, prove the artifact once:
+
+```sh
+tools/dev/push.sh web/js/app.js     # edit -> unit B over SSH, smoke-checked, in seconds
+tools/dev/land.sh                   # rebase -> tiered verify -> fast-forward feat/open-wifi + main -> lan
+tools/dev/release.sh --dry-run      # build -> full proof ONCE (build/proof/<id>.json) -> publish
+                                    # (consumes the receipt) -> GitHub snapshot -> flash B then A by API
+```
+
+Router access goes through `tools/dev/cat.sh <A|B> <op>` (unit lease, SSID + identity
+assertion, fails closed). Hot-push is unit B only; unit A sees released, proven images.
+
 Prerequisites: `bash`, `make`, `curl`, `tar`, `zstd`, `jq`, `sha256sum`, `bwrap`,
 `qemu-mipsel-static`, `unsquashfs`, and Node.js + headless Chrome for the PWA simulator.
 Building needs network access for the official OpenWrt ImageBuilder and package indexes.
+Direct build and simulators (what the release proof runs, once, on the built images):
 
 ```sh
 # 1. Generate placeholders for the per-unit identity files (gitignored)
 tools/gen-identity.sh
 
-# 2. Build images: one per identity plus an identity-less generic fallback
+# 2. Build images (writes build/proof/<build-id>.json — the full matrix runs here, once)
 tools/build-image.sh all
 
-# 3. Headless proofs (no hardware, no root)
+# 3. The tiered simulators stand alone for a single surface
 tools/simulate-firstboot.sh all   # image first-boot, factory resets, HTTP serving, validator
 tools/simulate-tcstate.sh         # state engine on the image's own userland
 tools/simulate-ota.sh             # signed-updater scenarios against a local mock channel
@@ -113,7 +127,8 @@ node tools/simulate-web.mjs       # PWA onboarding, protection, VPN flows (headl
 tools/make-cards.sh all
 ```
 
-Release helpers: `tools/bump-version.sh`, `tools/ota-keygen.sh`, `tools/publish-ota.sh`,
+Release helpers: `tools/bump-version.sh`, `tools/ota-keygen.sh`, `tools/publish-ota.sh`
+(refuses to publish without a green `build/proof/<build-id>.json`; it never re-runs suites),
 `tools/promote-ota.sh`, and `tools/watch-upstream.sh` (systemd units in `tools/systemd/`).
 
 ## Identity and configuration

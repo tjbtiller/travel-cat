@@ -50,7 +50,8 @@ audit onto the public line: the cat's clock runs on US Mountain time (`70-travel
 so the quiet hour and every cron line fall at a real local hour — docs/OTA.md §3.1), a wired `wan`
 uplink with a default route is judged by `tc-state`, the Library's files reach the app on its https
 address through a TLS listener on lighttpd (`lighttpd-mod-mbedtls` joins `PACKAGES`: 224 packages now;
-every image is 11,272,467 B and pads to `0xac0000`, 65,536 B more than build `202612202009`), the
+all three images are 11,272,467 B, the generic included, with its metadata at `0xac0000` — 65,536 B more
+than build `202612202009` gave the generic; the boundary is recomputed from the artifact for every build, §1), the
 Library's hidden files are refused on both listeners, the identity carries a support contact and
 every dead end names a person, and the PWA carries the audit's copy and next-step fixes (DESIGN §5).
 Proofs on `5252f0d`, on these images: firstboot GREEN, tcstate **824/824** (one LED timing miss in
@@ -135,21 +136,29 @@ There is **no factory image** for this device: the ImageBuilder emits only `squa
 (`make info`: profile `cudy_tr1200-v1`, SupportedDevices `cudy,tr1200-v1 R46`). Stock firmware accepts only
 Cudy-signed files, hence Cudy's own intermediate image for hop 1.
 
-Image layout (all three): kernel 2,124,003 bytes, squashfs at byte 2,124,003 — **9,082,676** (A),
-**9,082,692** (B), **9,082,520** (generic) bytes — then padding to the next boundary and the JSON
-metadata (275 B: `"version":"25.12.6"`, `"revision":"r33311-981c978eff"`, `"board":"cudy_tr1200-v1"`).
-The boundary is not the same for all three: the generic image's squashfs ends at 11,206,523 and pads
-to **0xab0000** (11,206,656) → 11,206,931 B; each unit image's ends at 11,206,679 (A) / 11,206,695
-(B), past 0xab0000, and pads to **0xac0000** (11,272,192) → 11,272,467 B. 10.69 MiB (generic;
-the unit images 10.75 MiB) of a 15.5 MiB firmware partition — about
+Image layout (all three): kernel 2,124,003 bytes, squashfs at byte 2,124,003 — **9,102,216** (A),
+**9,102,224** (B), **9,102,076** (generic) bytes, each read from its own superblock's `bytes_used` —
+then `0xff` padding up to a boundary, and the JSON metadata (275 B: `"version":"25.12.6"`,
+`"revision":"r33311-981c978eff"`, `"board":"cudy_tr1200-v1"`).
+
+**The boundary is a rule, not a number, and it moves with each build's sizes.** The metadata starts
+(`de ad c0 de`) at the first 64 KiB boundary at or above the end of the rootfs — so each image pads to
+the next such boundary, and the images of one build can land on different ones. Recompute it per
+build from the artifact, never copy it from a previous one: the size is boundary + 275. This build:
+A ends at 11,226,219, B at 11,226,227, the generic at 11,226,079 — all past `0xab0000`, all padded
+to **`0xac0000`** (11,272,192) → 11,272,467 B each (sha256 in the table above; the offset read with
+`dd skip=11272192 bs=1`). 10.75 MiB of a 15.5 MiB firmware partition — about
 4.8 MiB left for settings and packages.
 
 ## 2. Recipe
 
 - OpenWrt 25.12.6, target `ramips/mt76x8`, profile **`cudy_tr1200-v1`**, kernel 6.12.112, `apk` package manager.
-- Packages added over the default set:
-  `travelmate https-dns-proxy jq curl uhttpd uhttpd-mod-ubus luci luci-app-travelmate luci-app-https-dns-proxy wireguard-tools kmod-wireguard block-mount e2fsprogs kmod-usb-storage kmod-usb-storage-uas kmod-fs-ext4 kmod-tun sfdisk ksmbd-server kmod-fs-ksmbd wsdd2 lighttpd lighttpd-mod-auth lighttpd-mod-authn_file lighttpd-mod-webdav_min minidlna libffmpeg-mini-any`
-  (extroot + Tailscale prerequisites plus Library MVP SMB/WebDAV/DLNA services; the target `ramips/mt76x8` index supplies `block-mount`; closure brings the manifest to 221 packages)
+- Packages added over the default set. This is `PACKAGES` in `tools/build-image.sh`, verbatim — the line to
+  compare it with is `sed -n 's/^PACKAGES="\(.*\)"$/\1/p' tools/build-image.sh`; never re-type it by hand:
+  `travelmate https-dns-proxy jq curl uhttpd uhttpd-mod-ubus luci luci-app-travelmate luci-app-https-dns-proxy wireguard-tools kmod-wireguard block-mount e2fsprogs kmod-usb-storage kmod-usb-storage-uas kmod-fs-ext4 kmod-tun sfdisk ksmbd-server kmod-fs-ksmbd wsdd2 lighttpd lighttpd-mod-auth lighttpd-mod-authn_file lighttpd-mod-mbedtls lighttpd-mod-webdav_min minidlna libffmpeg-mini-any`
+  (extroot + Tailscale prerequisites plus Library MVP SMB/WebDAV/DLNA services, and `lighttpd-mod-mbedtls` for
+  the Library's TLS listener; the target `ramips/mt76x8` index supplies `block-mount`; the closure brings the
+  manifest to 224 packages — the line count of any `images/*.manifest`)
 - Overlay staged by `tools/build-image.sh`: `files/`, plus `web/` as `/www/travelcat/`, `keys/ota.pubkey`
   as `/etc/travelcat/ota.pubkey`, and a build stamp `/etc/travelcat/version.json` (VERSION, UTC
   build_id, commit; `TC_BUILD_ID` overrides) for every image; per-unit also `identities/unit-<X>.conf`
@@ -366,7 +375,7 @@ Also proven by the same run:
   so the same suites pass for any gitignored identity set.
 - **USB extroot + Tailscale (merged `feat/extroot-engine` @ `126d24b`, UI `feat/extroot-ui` @ `81b8817`):**
   baked `block-mount`, `e2fsprogs`, `kmod-usb-storage`, `kmod-usb-storage-uas`, `kmod-fs-ext4`,
-  `kmod-tun`, `sfdisk` (manifest now 221 packages with Library); `/sbin/block`, `/usr/sbin/{mke2fs,e2fsck,sfdisk}`,
+  `kmod-tun`, `sfdisk` (manifest 224 packages with Library); `/sbin/block`, `/usr/sbin/{mke2fs,e2fsck,sfdisk}`,
   `lib/modules/6.12.112/{usb-storage,uas,ext4,tun}.ko` and `/etc/config/fstab` option (a)
   (`anon_mount 0`, `delay_root 5`, `travelcat-extroot` label fallback) verified in the squashfs;
   `tc-storage` + `storage.sh` probe/format/extras worker with locks/status; `tc-state` publishes
@@ -412,7 +421,7 @@ Also proven by the same run:
     in `61-travelcat-net` (only radars/paths whose driver is `mt7615e`, channels ≥32; fixes the
     VHT80 data-plane stall documented in `FLASH-CHEAT.md`).
   - `feat/library-mvp` (`3a0edd5c`, merged `3bd0c40`): baked `ksmbd-server`, `kmod-fs-ksmbd`,
-    `wsdd2`, `lighttpd`, `lighttpd-mod-auth`, `lighttpd-mod-authn_file`, `lighttpd-mod-webdav_min`, `minidlna`, `libffmpeg-mini` (221-package
+    `wsdd2`, `lighttpd`, `lighttpd-mod-auth`, `lighttpd-mod-authn_file`, `lighttpd-mod-mbedtls`, `lighttpd-mod-webdav_min`, `minidlna`, `libffmpeg-mini` (224-package
     manifest); `media.sh`/`tc-media` (format/eject/sync/upload commit/index/playlists), Library
     state + `library.*` ops in `tc-state`/`tc-api`, `/etc/config/fstab` `travelcat-media → /srv/media`,
     `62-travelcat-library` removing package boot links (tc-media owns services), schema 2 migrator
@@ -660,6 +669,14 @@ interface). Settings → Wi-Fi password sets/clears the AP's own WPA2 password o
 physical side-switch grant that gates `update.install`, manual `ota.install`, and Advanced tier.
 Bench-only for OTA: the live GitHub channel (`tjbtiller/travel-cat` must be public) and a real signed
 release/rollback run (`docs/OTA.md` §7–8; `FLASH-CHEAT.md`).
+
+Changed in the **source** since build `202612210036`, and so in none of the images above yet:
+`tc-media`'s WebDAV liveness probe states `Depth: 0` (`webdav_answers`). lighttpd 1.4.85 answers a
+`PROPFIND` without a `Depth` header with 403 on any folder and with 207 given one, so a serving WebDAV
+was marked down at every sync and the app showed `webdav: false` (seen on a real cat on this build, and
+reproduced against the image's own lighttpd). The first-boot media flow now asks the image's real lighttpd
+with `tc-media`'s own probe function; a probe without the header fails that check. This paragraph goes
+when the next build is recorded here.
 
 ## 9. Reproduce
 

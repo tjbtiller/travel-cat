@@ -16,6 +16,10 @@
 #   engine.sh                          sourced by the engine at its start and again whenever the
 #                                      channel client installs, removes or restores a bundle.
 #                                      Definitions only — nothing in it may act while loading.
+#   engine.sh quiesce | engine.sh resume
+#                                      run as a command by tc-ota when an update is short of memory (docs/OTA.md
+#                                      §3.2): the bundle stops its worker for the update and answers 0, and starts
+#                                      it again on resume. Optional — anything else is skipped.
 #   admin-ops                          optional: one op or CGI script name per line that needs the
 #                                      60 s side-switch grant. Asked by tc-api, asked again by
 #                                      the engine before the action runs.

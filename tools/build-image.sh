@@ -16,7 +16,7 @@
 # key and serves https once a pair is on the cat: kept across an upgrade, or pushed with
 # tools/tls-push.sh. Both are checked on the built image, not only on the overlay.
 #
-# Usage: tools/build-image.sh [--public-identity] [--stage-only] [A|B|generic|all]
+# Usage: tools/build-image.sh [--public-identity] [--stage-only] [--no-proof] [A|B|generic|all]
 #   default target: all. --public-identity (or TC_PUBLIC_IDENTITY=1) bakes the generic public
 #   identity (Travel Cat / Unit A express / unit-a, or B) into the A/B builds too, without
 #   touching identities/unit-*.json; accents are preserved from the local identity when present.
@@ -211,8 +211,9 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --public-identity) PUBLIC_IDENTITY=1 ;;
     --stage-only) STAGE_ONLY=1 ;;
+    --no-proof) NO_PROOF=1 ;;
     all|A|B|generic) targets=$1 ;;
-    *) echo "usage: $0 [--public-identity] [--stage-only] [A|B|generic|all]" >&2; exit 2 ;;
+    *) echo "usage: $0 [--public-identity] [--stage-only] [--no-proof] [A|B|generic|all]" >&2; exit 2 ;;
   esac
   shift
 done
@@ -242,3 +243,80 @@ for t in $list; do build_one "$t"; done
 ( cd "$OUT" && sha256sum travelcat-* > SHA256SUMS )
 echo "== $OUT/SHA256SUMS"
 cat "$OUT/SHA256SUMS"
+
+# ---- the proof -------------------------------------------------------------------------------------------
+# One proof per shipped artifact: the FULL matrix runs on the images this run built, exactly
+# once, and the result plus the image sha256s is build/proof/<build-id>.json. tools/publish-ota
+# requires that receipt (and verifies the images on disk still hash-match it) instead of
+# re-running suites — a publish without a matching green receipt is refused. The dev loop never
+# comes through here: edit -> tools/dev/push.sh, land -> tools/dev/land.sh; only a release builds.
+if [ "${NO_PROOF:-0}" != 1 ]; then
+  mkdir -p build/proof
+  proof=build/proof/$BUILD_ID.json
+  body=build/proof/.$BUILD_ID.body.json
+  echo "== full matrix on the built images (one proof: build/proof/$BUILD_ID.json)"
+  t_proof=$SECONDS
+  if [ -x tools/dev/verify.sh ]; then
+    # the tiered verifier's full tier (perf/sim-fast's slot wrapper parallelizes inside); the
+    # artifact is the HEAD tree, so the receipt names it rather than "the last commit"
+    tools/dev/verify.sh --full --base "$(git rev-parse HEAD)" --head "$(git rev-parse HEAD)" --receipt "$body"
+  else
+    # the suites directly, behind one flock, until perf/sim-fast lands
+    # per-suite lock, taken with --close: the suite and its guests NEVER inherit the lock's
+    # file description, so an orphaned guest cannot hold the proof lock after the run.
+    # Every suite runs once (+ one red-scenario rerun) even if an earlier suite is red: the
+    # receipt reports every red, so one flake never leaves the other suites unobserved.
+    : > "$body.checks"
+    mkdir -p "build/proof-logs/$BUILD_ID"
+    for check in "firstboot:tools/simulate-firstboot.sh all" \
+                 "tcstate:tools/simulate-tcstate.sh" \
+                 "ota:tools/simulate-ota.sh" \
+                 "web:node tools/simulate-web.mjs" \
+                 "e2e:tools/e2e/selftest-abort.sh"; do
+      name=${check%%:*}; cmd=${check#*:}
+      echo "== proof check: $name"
+      t_c=$SECONDS; rc=0
+      out=$(flock --close -w 3600 "$PWD/build/.tc-fullproof.lock" sh -c "$cmd </dev/null") || rc=$?   # the suite's exit code is the truth; one that cannot run is red
+      printf '%s\n' "$out" > "build/proof-logs/$BUILD_ID/$name.1.log"; tail -3 "build/proof-logs/$BUILD_ID/$name.1.log"
+      # the receipt entry: rc, best-effort counts (null when absent), ok = rc == 0 — parsing
+      # can never be fatal (tools/dev/proof-check.sh; a count-less summary once killed this step)
+      entry=$(tools/dev/proof-check.sh "$name" "$rc" "$((SECONDS - t_c))" <<<"$out" | jq -c '. + {decided: "first"}')
+      if [ "$rc" -ne 0 ]; then
+        # one timing flake costs one rerun OF THE FAILED SCENARIOS ONLY (the suite's own RESULT
+        # lines name them; a suite without RESULT lines reruns whole), never the whole matrix —
+        # the rerun decides, and the receipt records both attempts. The suite list continues:
+        # every suite runs, every red is reported.
+        scens=$(printf '%s\n' "$out" | grep -E '^RESULT [^:]+: .*fail=[1-9]' | sed -E 's/^RESULT ([^:]+):.*/\1/' | tr '\n' ' ')
+        case $name in
+          tcstate|ota) rc_cmd="tools/simulate-$name.sh $scens" ;;
+          firstboot) rc_cmd="tools/simulate-firstboot.sh --stage $scens" ;;
+          *) rc_cmd=$cmd ;;
+        esac
+        echo "== $name red (rc $rc) — one rerun of: ${scens:-the whole suite}"
+        t_r=$SECONDS; rc=0
+        out=$($rc_cmd 2>&1 </dev/null) || rc=$?
+        printf '%s\n' "$out" > "build/proof-logs/$BUILD_ID/$name.2.log"; tail -3 "build/proof-logs/$BUILD_ID/$name.2.log"
+        entry=$(jq -cn --argjson e "$entry" --argjson e2 "$(tools/dev/proof-check.sh "$name" "$rc" "$((SECONDS - t_r))" <<<"$out")" \
+          '$e + {first: {rc: $e.rc, pass: $e.pass, fail: $e.fail}, rerun: {rc: $e2.rc, pass: $e2.pass, fail: $e2.fail, seconds: $e2.seconds}, decided: "rerun", ok: $e2.ok}')
+        [ "$rc" -eq 0 ] && echo "== $name green on the rerun — a timing flake, both attempts in the receipt"
+      fi
+      printf '%s\n' "$entry" >> "$body.checks"
+      [ "$rc" -eq 0 ] || echo "FULL MATRIX RED on $name (rc $rc, rerun also red) — logs: build/proof-logs/$BUILD_ID/$name.{1,2}.log" >&2
+    done
+    jq -n --argjson checks "$(jq -s . "$body.checks")" \
+      '{tier: "full", checks: $checks, ok: (all(.checks[]; .ok))}' > "$body"
+    jq -e '.ok == true' "$body" >/dev/null || { echo "FULL MATRIX RED — see build/proof-logs/$BUILD_ID/ ; no proof written" >&2; exit 1; }
+    rm -f "$body.checks"
+  fi
+  imgs=$(jq -n '{}')
+  for t in $list; do
+    imgs=$(jq -cn --argjson o "$imgs" --arg k "$t" --arg v "$(sha256sum "$OUT/travelcat-$OPENWRT-unit-$t-sysupgrade.bin" | awk '{print $1}')" \
+      '$o + {($k): $v}')
+  done
+  jq -cn --argjson v "$body" --arg id "$BUILD_ID" --arg c "$(git rev-parse --short HEAD 2>/dev/null || echo unknown)" \
+    --argjson imgs "$imgs" --argjson secs "$((SECONDS - t_proof))" \
+    '$v + {build_id: $id, commit: $c, images: $imgs, proof_seconds: $secs}' > "$proof.tmp"
+  mv -f "$proof.tmp" "$proof"
+  rm -f "$body"
+  echo "== proof green: $proof ($((SECONDS - t_proof))s)"
+fi

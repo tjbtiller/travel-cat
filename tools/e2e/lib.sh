@@ -15,7 +15,7 @@ SELF=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 HERE=${TC_E2E_HERE:-$HERE}
 # shellcheck source=../STATE.env
 . "$HERE/STATE.env" || { echo "no STATE.env — run e2e/stage-candidate.sh first" >&2; exit 1; }
-WT=${TC_E2E_WORKTREE:-$HOME/Projects/travel-cat.ota-e2e}
+WT=${TC_E2E_WORKTREE:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)}   # the repo the script lives in — never a named sibling worktree
 PORT=${URL##*:}
 HOST=${TC_E2E_HOST:-192.168.77.1}
 CTRL=${TC_E2E_CTRL:-/tmp/tc-e2e-ssh.sock}

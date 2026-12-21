@@ -176,7 +176,36 @@ on demand. There is no `tc-ota install`: one asked-for command, and it is the ni
 
 ### 3.2 Install
 
-1. Room check: `MemAvailable ≥ 16 MiB + image`, `/tmp` free ≥ image + 2 MiB.
+1. Room check: `MemAvailable ≥ 16 MiB + image`, `/tmp` free ≥ image + 2 MiB. The image lands in
+   `/tmp`, which is RAM, and so does what `sysupgrade` needs beside it. **Short is not at once a
+   refusal.** An update reboots the box, so whatever that reboot would stop and the next boot would
+   start again may stop a little earlier for it — in this order, and only as far as the check still
+   asks, with a look again after each:
+   1. every installed extra is asked to quiesce: `sh /usr/lib/travelcat/extras/<name>/engine.sh
+      quiesce`, run as a command and never sourced (§5.1). 0 = it stopped its worker and let its
+      memory go; anything else — a bundle from before the verb existed answers 2 — is skipped and
+      said in the log. Thirty seconds each.
+   2. the Library: `tc-media quiesce <pid>` stops lighttpd, minidlna, wsdd2 and ksmbd the way
+      `tc-media stop` does. The stick stays mounted and no setting moves, and they *stay* stopped
+      while the updater lives: a `tc-media sync` the engine starts meanwhile starts nothing. Only
+      when RAM is the short side — the services keep nothing in `/tmp`, their files are on the stick.
+   3. the kernel: the updater's own leftover `image.part` (tmpfs is RAM), `sync`, then
+      `echo 3 > /proc/sys/vm/drop_caches`.
+
+   When the check passes the update goes on, and the reboot brings everything back. When it still
+   refuses — or anything after it refuses or fails — the updater gives the room back before it
+   returns: `engine.sh resume` for each extra that answered (a bundle that answers non-zero is
+   said in the log, as one that declines `quiesce` is), then `tc-media resume`. **A quiet always
+   ends.** The first thing a pass stops is written down with the pass's own pid and start time, and
+   two watchers are left behind — `tc-media`'s for the Library, the updater's for the extras and its
+   part of the image. Once that pass is gone (a recycled pid is not it: the start time says so) and
+   no update is under way (`update.running`), they give everything back; a resume that finds a
+   `sync` holding tc-media's lock keeps the quiet and is asked again. Every step's figures are in the
+   log (`room:` lines: the entry figures, then after the extras, the Library and the kernel). The
+   thresholds do not move. A cat that is still short is refused as before, and
+   the sentence now says what was tried: "Not enough free memory to update right now, even after
+   pausing the Library and your extras. Nothing was changed." Nothing that takes the update is
+   touched — dnsmasq, the AP, the web server. The rollback in §3.3 makes room the same way.
 2. Download to `/tmp/travelcat-ota/image.bin` (tmpfs; the flash is never a scratchpad).
 3. **On flash, before the flash:** `pending = {target, from, started, boots: 0, rollback: false}`
    in `/etc/travelcat/ota-state.json` — the only file of ours an upgrade keeps. The backup
@@ -349,6 +378,7 @@ them (`/usr/lib/travelcat/extras-hook.sh`, sourced by `tc-api` and `tc-state`):
 | `POST ?op=<name>.<op>` | queued for `tc-state` like any write op. The engine hands the spool file to `<id>_engine_action <op> <spool-file>`, which the bundle defines in `engine.sh`. Exit status 75 = "ask again next pass", as for the engine's own actions. |
 | `?op=extras/<name>/cgi/<script>[/path]` | `exec`'s `usr/lib/travelcat/extras/<name>/cgi/<script>` (a plain executable file, never a link) with `PATH_INFO=/path`, `TC_EXTRA_NAME`, `TC_EXTRA_OP`, the `QUERY_STRING` as it came and the POST body on stdin. The script writes the whole response, headers first. Anything else — unknown name, not installed, no such script, a path that climbs or carries anything but URL path characters — is `Status: 404`. |
 | `engine.sh` | sourced into the engine's own shell at every start (boot, `tc-state restart`) and again whenever `tc-extras` installs, removes or restores a bundle (it keeps a counter in `/var/run/travelcat/extras.gen`; the engine compares it every pass). Definitions only: shell options and `IFS` are put back after it, a file that does not parse is skipped with a log line, and a bundle that fails to load never stops the engine. |
+| `engine.sh quiesce` / `engine.sh resume` | asked by `tc-ota` when an update is short of memory (§3.2), as a command: `sh engine.sh quiesce`. The bundle stops its worker, lets its memory go and answers 0; `resume` follows when the update does not happen, and is to start it again. Anything else — nothing to stop, or a bundle from before the verbs — is skipped. Thirty seconds each; a bundle that stays silent is killed and gone on without. A bundle that quiesces something the reboot would not bring back must bring it back itself when no `resume` comes (the updater was killed) — at the latest the next time it is needed. A worker that the next request wakes anyway needs no `resume`. |
 | `admin-ops` | optional, one op or CGI script name per line: these need the 60 s side-switch grant. `tc-api` refuses them without it and `tc-state` asks again before the action runs, so no bundle gets around the admin law (DESIGN §4). |
 
 `<name>` matches `^[a-z][a-z0-9-]*$` (32 characters at most, and never `extras`); `<op>` is
@@ -472,6 +502,7 @@ shim that records every invocation and plays back what procd made of the hand-of
 | `check` | offer on show (build/version/size/notes); signature: tampered bytes, another key, another board, too far behind; unreachable is not an error; plain http off loopback refused; same/older = up to date; offer outlives a reboot; a check never downloads or flashes |
 | `install` | the asked-for pass: `sysupgrade -T` then `sysupgrade -v`, never `-n`/`-F`; pending marker on flash before the flash; `update.running` flag; sha256 and size mismatches, a refusing validator, a sysupgrade that gives up before the hand-off, no RAM, a blocked build, a cat without identity — each stops before the flash, says so at once and leaves nothing behind; `unblock` |
 | `force` | `tc-ota run --force`: with auto-update off, the walkthrough flag gone, the clock unset, the app open at 14:00 and no side-switch grant ever on the cat, it takes the signed release — `busy` `checking` at once, no skip, no jitter; a tampered image, a tampered manifest, another key, another board are refused exactly as at night; a portal sign-in and a settling update still hold; nothing offered is said so; `tc-ota install` is usage |
+| `room` | a cat 2000 KiB short with the Library's four services and an extra's worker running (`/proc/meminfo` and `df` are the mock's; the daemons are stubs `tc-media` starts and stops for real): the extra is asked first — a bundle without the verb says so and is skipped — then the Library's services stop, and the check passes there, so the caches are left alone; the update goes to the flash and nothing is resumed. Short beyond all of it: three steps, the gate holds, the sentence names what was tried, everything is back before the updater returns and no stored setting moved. `/tmp` short with RAM to spare: the Library is left alone. A hand-off procd refuses, and a rollback procd refuses (`postboot`): given back. A pass that ends without giving it back: the Library comes back by itself. A bundle that quiesces and then fails to resume: said. The pass killed mid-download, by SIGKILL and by SIGTERM, after a `tc-media sync` tried to start the Library under it: the watchers give it back — the extra asked to resume, the part of the image gone. A resume that finds a sync holding the lock: the quiet stays, and the watcher keeps asking until the lock is free. `TC_OTA_AS=<commit>` is the "before" — the same cat on the previous updater is refused at once |
 | `handoff` | what a non-zero `sysupgrade -v` means, read from the box (§3.2, §9): an accepted hand-off — the call dies `Connection failed`, pid 1 becomes `upgraded`, at once or on the updater's next look — keeps the image byte for byte, the marker and the flag for stage2, and is confirmed after the reboot; procd answering the hand-off with an error is a failure at once; a call that dies with nothing starting is a failure after the grace window — and neither refusal leaves the nightly pass blocked |
 | `gates` | each nightly gate skips (auto off, walkthrough unfinished, clock unset, wrong hour, portal sign-in, app in use, still settling) and writes nothing; all open = it installs; no uplink = try tomorrow |
 | `postboot` | healthy = confirmed; unhealthy or three boots = rollback to the previous release (signed, verified) with the bad build withdrawn; no way back = "needs manual support"; still the old image once/twice; foreign build; nothing pending |
@@ -598,12 +629,14 @@ powered side by side: two different minutes in the quiet hour, no interaction.
 | `outcome: "unreachable"` for days | no internet at night (normal on trip), or the channel moved/GitHub is down | nothing; if it persists at home, `tc-ota check` by ssh shows curl's error |
 | `outcome: "failed"`, "could not start" | the hand-off was refused, or nothing started within 60 s of `sysupgrade -v` returning — after the download and every check passed | read `/var/run/travelcat/ota.log` at once (tmpfs, gone after a reboot: tail it over ssh during the attempt). "Failed to create the configuration backup" names a file under `/etc`; anything after "Commencing upgrade" is procd's own answer to the hand-off. Without flashing anything: `sysupgrade -b - >/dev/null; echo $?` |
 | `outcome: "failed"`, "too far behind" | the release needs a migration the updater cannot do | update that cat by cable |
+| `outcome: "failed"`, "Not enough free memory to update right now" | less than 16 MiB + the image free — when the sentence goes on "even after pausing …", the updater already asked every extra to quiesce, stopped the Library's services and dropped the caches for it (§3.2), and all of that is back | `logread \| grep 'room:'` has the figures before and after each step; a cat with a 72 MB RSS class add-on aboard (Tailscale, docs/EXTRAS-STORAGE-MUSIC.md §5) may be too full to take an update by itself: update it by cable |
 | no answer at all after an update, no AP | the image does not boot: the one case software cannot undo | Cudy u-boot TFTP recovery with the stock firmware (reset button at boot, RESEARCH §4, FLASH-CHEAT §9), then hops 2–3 again. Have the stock firmware in `images/upstream/cudy/` before the cats leave |
 | the app shows nothing / stale after a toggle | `ota` is `null` early in boot | wait a minute; `tc-ota status` by ssh rebuilds it |
 | Update now did nothing, and said after 20 s that it did not start | the asked-for pass was held by the one gate that holds whoever asks: someone was mid sign-in to a network, or an update is still settling | wait for the sign-in or the settle; if the row keeps saying so with neither true, read `logread | grep tc-ota` for the `skip:` line |
 
 Operator commands on a cat: `tc-ota status` · `tc-ota health` · `tc-ota check` · `tc-ota run --force`
-· `tc-ota unblock <build_id>` · `uci set travelcat.config.ota_{auto,channel,hour,url}`.
+· `tc-ota unblock <build_id>` · `uci set travelcat.config.ota_{auto,channel,hour,url}` ·
+`tc-media resume` (the Library back, should it ever be found stopped for an update that is not under way).
 
 **Will tonight's pass take it?** Before a cat has to take a release on its own — a cat stuck on
 a build whose only way forward is the nightly line — run that build's own updater against the
@@ -621,7 +654,8 @@ TC_OTA_CHANNEL_DIR="$d" TRAVELCAT_SIM_IMAGE=<the cat's image> \
   TC_OTA_OLDER_IMAGE=1 TC_OTA_AS=<its commit> tools/simulate-ota.sh live
 ```
 
-`TC_OTA_AS` makes the device run that commit's `/usr/bin/tc-ota` (the bytes the cat runs);
+`TC_OTA_AS` makes the device run that commit's updater pair — `/usr/bin/tc-ota` and its `tc-media`, the
+bytes the cat runs (it stages them for every scenario, `room`'s "before" included);
 `TC_OTA_OLDER_IMAGE=1` lets a shipped image under this tree's overlay. A green `live` is: a
 check offers the channel's build, and the quiet-hour pass takes it through the real validator,
 byte for byte.

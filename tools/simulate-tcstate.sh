@@ -36,6 +36,25 @@ TICK=1 PROBE_EVERY=3 DOH_EVERY=3 SCAN_CACHE=4 JOIN_TIMEOUT=3 VPN_TIMEOUT=4 TAILS
 source tools/simulate-firstboot.sh
 # shellcheck source=tools/extras-lib.sh
 . tools/extras-lib.sh   # the private extras channel as the host stages it (and ota-lib.sh: the release key, usign)
+# This run owns its guests: on ANY exit — clean, red, or killed — every qemu whose sandbox
+# root is this run's staged tree (build/sim-tcstate/) is killed, so a guest `tail -f` can
+# never be reparented to init and outlive the suite that started it. Guests of OTHER
+# worktrees are never matched: the sandbox root is this checkout's own build path.
+kill_run_guests() {
+  local d r base
+  base=$(cd "$(dirname "$0")/.." && pwd -P)/build/sim-tcstate
+  for d in /proc/[0-9]*; do
+    r=$(readlink "$d/root" 2>/dev/null) || continue
+    case $r in "$base"|"$base"/*)
+      kill -TERM "${d#/proc/}" 2>/dev/null || :
+      sleep 0.2
+      kill -KILL "${d#/proc/}" 2>/dev/null || : ;;
+  esac
+  done
+}
+trap kill_run_guests EXIT
+trap kill_run_guests INT
+trap kill_run_guests TERM
 sim_prologue "$@"
 B=$PWD/build/sim-tcstate
 

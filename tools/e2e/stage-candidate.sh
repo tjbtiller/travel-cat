@@ -15,13 +15,13 @@
 # Usage: e2e/stage-candidate.sh --baseline-dir DIR --baseline-id N [--url http://127.0.0.1:8080] [--notes TEXT]
 #   DIR = the images/ directory of the integrated build (travelcat-open's), holding
 #         travelcat-25.12.6-unit-{A,B}-sysupgrade.bin with /etc/travelcat/version.json build_id N.
-# Builds in $TC_E2E_WORKTREE (default ~/Projects/travel-cat.ota-e2e), a clean checkout of the
+# Builds in $TC_E2E_WORKTREE (default: the repo this script lives in), a clean checkout of the
 # integrated tree with its own ImageBuilder copy — never in ~/Projects/travel-cat/imagebuilder.
 set -euo pipefail
 SELF=$(cd "$(dirname "$0")" && pwd -P)
 [[ $(basename "$(cd "$SELF/.." && pwd -P)") == tools ]] && HERE="$(cd "$SELF/../.." && pwd -P)/build/ota-staging" || HERE="$(cd "$SELF/.." && pwd -P)"   # the bench (lib.sh: the same rule)
 mkdir -p "$HERE"
-WT=${TC_E2E_WORKTREE:-$HOME/Projects/travel-cat.ota-e2e}
+WT=${TC_E2E_WORKTREE:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)}   # the repo the script lives in — never a named sibling worktree
 URL=${TC_OTA_URL:-http://127.0.0.1:18081}
 NOTES="First OTA end-to-end candidate: same tree as the baseline, one build newer"
 base_dir= base_id=
@@ -38,7 +38,7 @@ done
 [[ -n $base_dir && $base_id =~ ^[0-9]{12}$ ]] || { sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 [[ $(cd "$WT" && git status --porcelain --untracked-files=no | wc -l) -eq 0 ]] || { echo "$WT is not clean" >&2; exit 1; }
 cd "$WT"
-# shellcheck source=../../travel-cat.ota-e2e/tools/ota-lib.sh
+# shellcheck source=../ota-lib.sh
 . tools/ota-lib.sh
 TC_OTA_UPLOAD=none   # bench staging never uploads, whatever ~/.config/travel-cat/ota.conf says
 [[ -s $TC_OTA_KEY ]] || { echo "no release key at $TC_OTA_KEY" >&2; exit 1; }

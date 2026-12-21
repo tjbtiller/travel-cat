@@ -13,7 +13,7 @@ SELF=$(cd "$(dirname "$0")" && pwd -P)
 [[ $(basename "$(cd "$SELF/.." && pwd -P)") == tools ]] && HERE="$(cd "$SELF/../.." && pwd -P)/build/ota-staging" || HERE="$(cd "$SELF/.." && pwd -P)"   # the bench (lib.sh: the same rule)
 # shellcheck source=../STATE.env
 . "$HERE/STATE.env"
-WT=${TC_E2E_WORKTREE:-$HOME/Projects/travel-cat.ota-e2e}
+WT=${TC_E2E_WORKTREE:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)}   # the repo the script lives in — never a named sibling worktree
 IMG=${TC_E2E_BASELINE_IMAGE:-$HERE/channel/v$BASE/$(jq -r '.units.A.file' "$HERE/channel/v$BASE/manifest.json")}   # the bench's own copy: images/ gets rebuilt under it
 [[ $(sha256sum "$IMG" | cut -d' ' -f1) == "$BASE_A_SHA" ]] || { echo "$IMG is not the baseline this channel was staged for" >&2; exit 1; }
 cd "$WT"

@@ -786,6 +786,12 @@ EOF
   ok "the app at http://travel.cat gets a Library photo from :8081" "$(curl "${m[@]}" -o "$WORK/body" -w '%{http_code} %{content_type}' "http://travel.cat:$mport/Photos/a.png")" "200 image/png"
   ok "…byte for byte the file on the stick" "$(cmp -s "$WORK/body" "$root/srv/media/Photos/a.png" && echo same || echo differs)" same
   ok "…a Range request is answered, as a video seek asks" "$(curl "${m[@]}" -H 'Range: bytes=0-7' -o /dev/null -w '%{http_code}' "http://travel.cat:$mport/Photos/a.png")" 206
+  # the probe tc-media judges the endpoint by, asked of the image's own lighttpd: the product's own function with
+  # nothing changed but the port. lighttpd 1.4.85 answers a PROPFIND only with a Depth header — 403 without one,
+  # on any folder — so a probe that sends none marks a serving WebDAV as down (the cat showed webdav:false for it)
+  { echo 'lan_ip() { echo 127.0.0.1; }'; sed -n '/^webdav_answers()/,/^}/p' "$root/usr/bin/tc-media" | sed "s/:8081\\//:$mport\\//"; echo 'webdav_answers; echo "probe rc=$?"'; } > "$WORK/guest-probe.sh"
+  # the same sandbox flags as the server's: the network stays the host's, or loopback would not reach it
+  ok "…and the probe tc-media judges the WebDAV endpoint by is answered by the image's own lighttpd" "$(sandbox "$root" "$WORK/guest-probe.sh" --unshare-user --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try 2>&1 | sed -n 's/^probe rc=//p')" 0
   media_plain_checks
   kill ${HTTPD_PID:-0} 2>/dev/null || true; wait ${HTTPD_PID:-0} 2>/dev/null || true; trap - EXIT
   echo "        lighttpd said: $(grep -v -E '^(server\.startup|server\.started|$)' "$WORK/http/media.log" 2>/dev/null | head -n 2 | tr '\n' ';' | cut -c1-160)"

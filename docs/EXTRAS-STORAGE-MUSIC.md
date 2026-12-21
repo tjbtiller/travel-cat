@@ -651,8 +651,10 @@ exact from the 25.12.6 index; apk sizes exact.
 **Memory interaction with OTA:** `tc-ota` checks `MemAvailable ≥ 16 MiB + image (~11.8 MB with the
 new packages) ≈ 28 MB` before downloading into tmpfs. With media services idle (~10–20 MB on top
 of baseline) roughly 38–48 MB remains — expected OK, but a running minidlna scan could push it
-over. Proposal: tc-ota calls a lightweight "library quiet" hook (or tc-media pauses scans during
-the quiet hour) and the bench measures MemAvailable with services up + one playback + a scan.
+over. Since the room fix (docs/OTA.md §3.2) the updater calls for it: when the check refuses,
+`tc-media quiesce` stops the services for the update — the stick stays mounted and no setting
+moves — and `tc-media resume` starts them again when the update does not happen (the reboot does
+when it does). Still to measure on the bench: MemAvailable with services up + one playback + a scan.
 **Tailscale (72 MB RSS class) + media services is not expected to fit; warn in UI and do not
 auto-enable both; bench if owner insists.**
 

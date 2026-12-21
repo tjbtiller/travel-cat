@@ -1,0 +1,39 @@
+#+TITLE: Lane brief — travel-cat <branch>
+#+AUTHOR: dev loop (template — fill the bracketed lines, keep it identity-free)
+
+* Task
+<one paragraph: what this lane ships, the branch name, the worktree path>
+
+* The loops (docs/DEV-LOOP.md is binding)
+- edit → router: =tools/dev/push.sh <paths…>= (unit B only; restarts only the owning service)
+- land: =tools/dev/land.sh= (rebase → tiered verify → lock → fast-forward feat/open-wifi + main → lan → QC restamp)
+- release: =tools/dev/release.sh= (owner-run or a dedicated release lane; build → proof once → publish → snapshot → flash both units)
+
+* Standing orders — do them, never ask
+- worktree work; land with land.sh
+- unit lease (tools/dev/unit-lease.sh); queue instead of ending the turn
+- restart a router service; hot-push unit B; re-import a playlist
+- flash both routers by API after a green proof receipt
+- every router request through tools/dev/cat.sh (it asserts SSID + identity and fails closed)
+
+* Stop lines — owner only
+factory reset · stick erase/format · sudo · GitHub history or dev-history pushes ·
+Wi-Fi credentials or identity changes · the Beryl · anything the guard refuses.
+Unit A is never hot-pushed.
+
+* Verification
+- tier from =tools/dev/what.sh <base> <head>=; run =tools/dev/verify.sh --receipt …= before landing
+- full matrix once per shipped artifact (build/proof/<build-id>.json); publish consumes it, never re-runs
+- red only under load → re-run once inside the slot; green alone ⇒ timing flake, report BOTH runs
+- every simulator runs =< /dev/null=; one heavy suite on the box at a time (a backgrounded sim's
+  never-ending stdin pipe can hang a guest =tc-api= call and hold the suite lock)
+
+* Lane behaviour
+- no wall-clock budgets: stop only at a red you cannot resolve or a stop line
+- one report at the end; no waiting for acknowledgements
+- peers coordinate directly (write agent://<id>); never FYI-blast
+- independent review only for tier-3 and the risky surfaces (updater/OTA, storage/format, network join, TLS)
+
+* Boundaries
+- nothing under identities/ or docs-private/ leaves this host (no names, SSIDs, keys in commits/docs/reports)
+- commit explicit paths only; footer Co-Authored-By: omp; never force; GitHub never sees development history

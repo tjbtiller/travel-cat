@@ -75,7 +75,7 @@ Practical
     .on-bench (the cat is on the bench right now), .restore-pending, logs/. Facts print only
     digests, never keys or hashes.
   - Which key logs in is written nowhere: the bench offers every key of the bench tree's owner list
-    ($TC_E2E_WORKTREE/files/etc/travelcat/owner-ssh.pubkey, default ~/Projects/travel-cat.ota-e2e)
+    ($TC_E2E_WORKTREE/files/etc/travelcat/owner-ssh.pubkey, default: the repo the script lives in)
     whose private half is in ~/.ssh, and nothing else. The image's dropbear verifies RSA only, and
     the owner's RSA key is not one of OpenSSH's default identities — so after a change to the list:
     move the bench tree, stage again, and `e2e/run-e2e.sh owner-login` is the proof. A flashed cat

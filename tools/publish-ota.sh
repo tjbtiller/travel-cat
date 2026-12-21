@@ -69,12 +69,29 @@ tls_assert_cert_fresh "$img"
 stamp=$(ota_read_image "$img" etc/travelcat/version.json | jq -c .)
 [[ $(jq -r .openwrt <<<"$stamp") == "$pin" && $(jq -r .commit <<<"$stamp") != *dirty* ]] || ota_die "images/ are older than the tree — rebuild (drop --no-build)"
 
-ota_log "simulators on these exact images"
-tools/simulate-firstboot.sh all | tail -n 1
-tools/simulate-tcstate.sh | tail -n 1
-tools/simulate-ota.sh | tail -n 1
-
+# The proof rides the artifact (tools/build-image.sh wrote it when the images were built):
+# one full-matrix run on these exact images, never again here. A publish without a matching
+# green receipt is refused.
 id=$(jq -r .build_id <<<"$stamp")
+if [ "${TC_PROOF_WAIVED:-}" = 1 ]; then
+  # An explicit, loud, LOCAL-ONLY waiver: the ota simulator's publisher scenarios stage
+  # fixture images that never went through build-image.sh. It can never reach a channel —
+  # an uploading publish refuses it outright — and it says so in the log.
+  [[ $do_upload = 0 || $TC_OTA_UPLOAD == none ]] || ota_die "TC_PROOF_WAIVED=1 is for local staging only (TC_OTA_UPLOAD=none or --no-upload) — a proof waiver never uploads"
+  ota_log "NOTICE: proof receipt WAIVED (TC_PROOF_WAIVED=1) — staging without a proof; this is never a release"
+else
+  proof=build/proof/$id.json
+  [[ -s $proof ]] || ota_die "no proof receipt for build $id (build/proof/$id.json missing) — the images carry no full-matrix proof; build with tools/build-image.sh (drop --no-build), never publish unproven images"
+  [[ $(jq -r '.ok // false' "$proof") == true ]] || ota_die "the proof receipt for build $id is not green — refused"
+  pkey=$identity; [[ $identity == generic ]] || pkey=$identity
+  got=$(jq -r --arg k "$pkey" '.images[$k] // empty' "$proof")
+  want=$(sha256sum "$img" | awk '{print $1}')
+  [[ -n $got ]] || ota_die "the proof receipt for build $id does not cover the $identity image — refused"
+  [[ $got == "$want" ]] || ota_die "images/$img no longer matches the proof receipt (rebuilt or edited after the proof ran) — refused; rebuild and reprove"
+  [[ $(jq -r '.commit // ""' "$proof") == "$(jq -r .commit <<<"$stamp")" ]] || ota_die "the proof receipt names a different commit than the image stamp — refused"
+  ota_log "proof receipt build/proof/$id.json green: $(jq -r '.checks | map(.name) | join(", ")' "$proof")"
+fi
+
 out=$(ota_release_dir "$id")
 [ ! -e "$out" ] || ota_die "build $id was staged already — a build is published once (wait a minute and rebuild, or set TC_BUILD_ID)"
 if [[ $identity == generic ]]; then
