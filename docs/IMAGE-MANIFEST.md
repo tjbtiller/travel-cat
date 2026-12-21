@@ -211,10 +211,11 @@ generic image has none):
   -rw-------  root/root      74  /etc/travelcat/unit.conf
   -rw-------  root/root     152  /etc/travelcat/unit.json
   -rw-r--r--  root/root     221  /etc/travelcat/version.json
-  -rwxr-xr-x  root/root    1566  /etc/uci-defaults/60-travelcat-identity
+  -rwxr-xr-x  root/root    1622  /etc/uci-defaults/60-travelcat-identity
   -rwxr-xr-x  root/root    5794  /etc/uci-defaults/61-travelcat-net
   -rwxr-xr-x  root/root     468  /etc/uci-defaults/62-travelcat-library
   -rwxr-xr-x  root/root    2450  /etc/uci-defaults/63-travelcat-root
+  -rwxr-xr-x  root/root    1133  /etc/uci-defaults/65-travelcat-portal
   -rwxr-xr-x  root/root    1885  /etc/uci-defaults/70-travelcat-migrate
   -rw-r--r--  root/root    1660  /lib/upgrade/keep.d/travelcat
   -rwxr-xr-x  root/root    5547  /usr/bin/tc-blocklist

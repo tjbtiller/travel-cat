@@ -9,11 +9,13 @@ How the images were built and proven: `docs/IMAGE-MANIFEST.md`.
 > password in Settings → Wi-Fi password (both radios, 8–63 chars; link-drop pending +
 > rejoin hint; DESIGN §1/§5). The card's WIFI QR is
 > `WIFI:T:nopass;S:<ssid>;;`.
-> **Bench caveat:** before an uplink is configured an iPhone joining the open SSID will
-> probe captive.apple.com, which dnsmasq cannot resolve (no upstream) and which this
-> router does not intercept — expect an iOS "no internet" note, not a CNA sheet;
-> `http://travel.cat` still resolves locally. Test it on the phone before picking an
-> uplink (DESIGN §1 trade-off).
+> **Bench caveat:** before an uplink is configured and before the walkthrough is done, a phone
+> joining the open SSID gets the OS sign-in prompt: tc-state pins the probe hostnames
+> (captive.apple.com, the Android/Windows/Firefox checks) to the cat for that window, and the
+> /www CGI stubs answer them with a 302 to `http://travel.cat/`. The pins lift the moment the
+> cat is online or setup is done — after setup nothing is intercepted, and a phone that joins
+> mid-setup with an uplink already sees plain internet. Test the sign-in sheet on the phone
+> before picking an uplink (DESIGN §1 trade-off).
 >
 > **The PWA's trusted address is `https://travelcat.tyler-browning.com`** — same router,
 > same files, a publicly trusted Let's Encrypt cert; dnsmasq pins the name to the router

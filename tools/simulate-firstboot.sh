@@ -227,6 +227,18 @@ else
   ck "generic: dropbear unbound" "$(uci -q get dropbear.@dropbear[0].Interface)" ""
 fi
 ck "trusted https name pinned in both modes" "$(uci -q get dhcp.@dnsmasq[0].address | grep -c travelcat.tyler-browning.com)" 1
+# the first-run signpost (tc-state owns the probe-hostname pins at runtime): the probe PATHS are the
+# image's job — each one a cgi_prefix over an executable stub that shares the single 302 answer.
+# A ROM from before the signpost carries none of it: named as such here, asserted whenever the
+# files are present (a newer image, or this tree's overlay staged by tools/simulate-tcstate.sh).
+if [ -f /www/tc-portal-common ]; then
+  # uci -q get flattens a list to one space-separated line: match words, not lines
+  ck "the OS probes are answered: every probe path is a cgi_prefix" "$(for p in generate_204 gen_204 hotspot-detect.html connecttest.txt ncsi.txt success.txt canonical.html; do case " $(uci -q get uhttpd.main.cgi_prefix) " in *" /$p "*) printf 1 ;; *) printf 0 ;; esac; done)" "1111111"
+  ck "…and each probe path is an executable stub over one shared answer" "$(for p in generate_204 gen_204 hotspot-detect.html connecttest.txt ncsi.txt success.txt canonical.html; do [ -x /www/$p ] && printf 1 || printf 0; done)" "1111111"
+  ck "65-travelcat-portal consumed (the wiring ran on this image, identity or not)" "$([ -e /etc/uci-defaults/65-travelcat-portal ] && echo present || echo removed)" removed
+else
+  echo "  NOTE this ROM predates the first-run signpost's probe answers (no /www/tc-portal-common): asserted with this tree's files/ staged (tools/simulate-tcstate.sh)"
+fi
 # The trusted https origin (DESIGN §install): the cert is in every image; the private key only in a
 # real-identity ROM. TLS_WANT is what the image's identity class promises, never what is found here.
 ck "the cert is in the image" "$(head -c 27 /etc/travelcat/tls/fullchain.pem 2>/dev/null)" "-----BEGIN CERTIFICATE-----"
@@ -370,6 +382,9 @@ do_boot() {  # <label> <image> [identity tar, sandbox path]
   # what the image's own overlay carries, before any staging: an image is judged whole, and only its own
   grep -q mod_mbedtls "$WORK/$1/root/usr/bin/tc-media" 2>/dev/null && romtls=1
   grep -q 'schema)" -lt 3' "$WORK/$1/root/etc/uci-defaults/70-travelcat-migrate" 2>/dev/null && romclock=1
+  # this boot asserts the signpost's wiring whenever its root carries the stubs (a current-tree
+  # image or staging does) — the whole-suite guard refuses a run where nothing proved it
+  if [ -e "$WORK/$1/root/www/tc-portal-common" ]; then PORTAL_EXERCISED=1; fi
   guest_boot "${3:-}" "" "$romclock" "$romtls" > "$WORK/guest-boot.sh"
   run_guest "$WORK/$1/root" "$WORK/guest-boot.sh"
 }
@@ -489,6 +504,7 @@ do_identity_profiles() {  # normal vs --public-identity staged overlays (no imag
     cp -a "$WORK/identity/root" "$WORK/identity/$prof"
     rm -f "$WORK/identity/$prof/etc/travelcat/identity-override.conf"
     cp -a "$ovl/." "$WORK/identity/$prof/"
+    if [ -e "$WORK/identity/$prof/www/tc-portal-common" ]; then PORTAL_EXERCISED=1; fi   # the overlay carries this tree's signpost: this boot asserts its wiring
     [ "$prof" != public ] || rm -f "$WORK/identity/$prof/etc/travelcat/tls/privkey.pem"   # that root came from the key-bearing unit-A image; the public build's own squashfs has no key
     guest_boot "" "" 1 "$romtls" > "$WORK/guest-boot-id-$prof.sh"   # this tree's overlay is on it: everything this tree ships is enforced
     out=$WORK/identity/boot-$prof.log
@@ -530,6 +546,9 @@ do_stock() {  # <generic image> with its identity files removed: the stock behav
   echo "== first boot: generic image with no identity files (stock behaviour)"
   extract_rootfs "$1" "$root"
   rm -f "$root/etc/travelcat/unit.conf" "$root/etc/travelcat/unit.json" "$root/etc/travelcat/identity-override.conf"
+  # a stock unit is always waiting for setup — exactly when a phone needs the sign-in prompt —
+  # so this boot proves the wiring like any other (release 202612212042 caught it not firing)
+  if [ -e "$root/www/tc-portal-common" ]; then PORTAL_EXERCISED=1; fi
   guest_boot "" keyless > "$WORK/guest-boot.sh"   # no identity-override.conf here by hand: still the generic, keyless image
   run_guest "$root" "$WORK/guest-boot.sh"
 }
@@ -941,6 +960,12 @@ case "${1:-all}" in
     do_http "$A" || BAD=$((BAD+1))
     do_http "$G" || BAD=$((BAD+1))   # the channel image: http only, then https once the owner's push lands
     do_ownerlogin "$A" "$B" "$G" || BAD=$((BAD+1))
+    # the signpost's wiring must be PROVED by some boot in this run, never merely untested: a whole
+    # suite over ROMs that predate the feature used to go green while proving nothing about it
+    if [ -f files/www/tc-portal-common ] && [ "${PORTAL_EXERCISED:-0}" != 1 ]; then
+      echo "  FAIL the tree carries the first-run signpost but no boot in this run proved its wiring — every image here predates it; prove against a current-tree image"
+      BAD=$((BAD + 1))
+    fi
     echo "== simulation: $([ "$BAD" -eq 0 ] && echo GREEN || echo "$BAD step(s) FAILED")"
     [ "$BAD" -eq 0 ]
     ;;

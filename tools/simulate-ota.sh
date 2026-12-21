@@ -193,6 +193,7 @@ reboot() {   # a reboot: tmpfs is gone, the flash (root) is not. $1 = the build 
   fi
 }
 logged() { grep -q -F -- "$1" "$B/mock/log"; }
+log_count() { grep -c -F -- "$1" "$B/mock/log" || true; }   # the skip lines stay in the log across a scenario's gates
 wireless_fixture() {   # wireless_fixture <radio0-up> <radio1-up> <ap-disabled> <interfaces> — real netifd 25.12 shape:
   # an array of radios (the radio has up); its interfaces carry config/ifname/section/stations/vlans
   # and NO up key (only the radio is up).
@@ -686,6 +687,17 @@ scenario_gates() {   # the nightly pass asks, gate by gate: would anyone be surp
   guest "uci set travelcat.config.ota_auto=1; uci set travelcat.config.walkthrough_done=0; uci commit travelcat; chmod 0644 /etc/config/travelcat"; ota run
   ck "walkthrough unfinished" "$(logged 'walkthrough is not finished' && echo yes || echo no)" yes
   guest "uci set travelcat.config.walkthrough_done=1; uci commit travelcat; chmod 0644 /etc/config/travelcat"
+  # handed over: walkthrough.restart kept the flag (setup_show is the signpost) — the nightly pass
+  # must not learn a new skip on a cat waiting for its person. The skip lines stay in the log from
+  # the gates above, so this is asserted by count: no NEW walkthrough skip, exactly one NEW clock skip.
+  local wskip cskip
+  wskip=$(log_count 'walkthrough is not finished'); cskip=$(log_count 'clock is not set yet')
+  guest "uci set travelcat.config.walkthrough_show=1; uci commit travelcat; chmod 0644 /etc/config/travelcat"
+  rm -f "$B/tmp/run/travelcat/ntp.synced"; ota run
+  ck "setup showing again on a handed-over cat: past the walkthrough gate (this run stops at the clock's)" \
+    "$(log_count 'walkthrough is not finished')$(log_count 'clock is not set yet')" "$((wskip))$((cskip + 1))"
+  guest "uci -q delete travelcat.config.walkthrough_show; uci commit travelcat; chmod 0644 /etc/config/travelcat"
+  touch "$B/tmp/run/travelcat/ntp.synced"   # the next gate removes it itself
   rm "$B/tmp/run/travelcat/ntp.synced"; ota run
   ck "clock still the image's build date" "$(logged 'clock is not set yet' && echo yes || echo no)" yes
   touch "$B/tmp/run/travelcat/ntp.synced"

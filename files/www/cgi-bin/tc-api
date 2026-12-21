@@ -10,8 +10,9 @@
 # No install needs the side-switch token: a firmware update or an extra is whatever tc-ota /
 # tc-extras verified the signature of (DESIGN §4). The token (/var/run/travelcat/admin.token, 60s TTL) still
 # stands behind the destructive and privileged ops — storage.enable, library.enable, tier.set to
-# advanced, a bundle's admin ops. An extra from the private extras channel (tc-extras) asks an
-# explicit confirm in the body, and nothing else.
+# advanced, walkthrough.restart (setup again for a new home: the uplink is forgotten), a bundle's
+# admin ops. An extra from the private extras channel (tc-extras) asks an explicit confirm in the
+# body, and nothing else.
 # LAN-only is enforced by uhttpd binding (uci-defaults), not here. Same-origin;
 # no CORS headers by design.
 set -eu
@@ -48,6 +49,9 @@ if [ "$op" = "state" ]; then
   if [ ! -s "$STATE" ] && [ -r /etc/config/travelcat ]; then
     wt_boot=$(sed -n "s/^[ 	]*option[ 	]*walkthrough_done[ 	]*'\\([^']*\\)'.*/\\1/p" /etc/config/travelcat 2>/dev/null | head -n 1)
     case "$wt_boot" in 1|true|yes) defaults=${defaults/\"walkthrough_done\":false/\"walkthrough_done\":true} ;; esac
+    # the hand-over signpost (walkthrough.restart): setup shows again although the flag itself is
+    # still done — read here, applied by the jq on the slow path below
+    wt_show=$(sed -n "s/^[ 	]*option[ 	]*walkthrough_show[ 	]*'\\([^']*\\)'.*/\\1/p" /etc/config/travelcat 2>/dev/null | head -n 1)
   fi
   set -- --argjson d "$defaults"
   if [ -s "$STATE" ]; then set -- "$@" --slurpfile s "$STATE"; body='($d + $s[0])'
@@ -60,8 +64,10 @@ if [ "$op" = "state" ]; then
         --arg tier "$(uci -q get travelcat.config.tier || echo simple)" \
         --arg family "$(uci -q get travelcat.config.family_name || true)" \
         --argjson night "$(uci -q get travelcat.config.led_night || echo 0)" \
+        --arg show "${wt_show:-}" \
         '$d + {dns_profile: $dns, tier: $tier, family_name: (if $family == "" then null else $family end),
-               led_night: ($night == 1)}')
+               led_night: ($night == 1),
+               walkthrough_done: ($d.walkthrough_done and ($show != "1" and $show != "true" and $show != "yes"))}')
     set -- --argjson d "$defaults"
     body='$d'
   fi
@@ -250,6 +256,12 @@ case "$op" in
       emit '{"error":"admin","hint":"flip the side switch (60s)"}'
     else
       enqueue_body "$op" "$raw" && emit '{"ok":true,"queued":true}'
+    fi ;;
+  walkthrough.restart)
+    if ! admin_granted; then
+      emit '{"error":"admin","hint":"flip the side switch (60s)"}'
+    else
+      enqueue "$op" && emit '{"ok":true,"queued":true}'
     fi ;;
   wifi.password.set)
     raw=$(cat)

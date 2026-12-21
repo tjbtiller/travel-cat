@@ -372,6 +372,11 @@ function mockApi(op, body) {
       state: 'not_installed', auth_url: null, error: null };
     return { ok: true, queued: true };
   } else if (op === 'walkthrough.done') m.walkthrough_done = true;
+  else if (op === 'walkthrough.restart') {
+    m.walkthrough_done = false; m.uplink_ssid = null; m.state = 'OFFLINE'; m.joining = null;
+    m.saved_networks = [];
+    m.networks = (m.networks || []).map((n) => ({ ...n, current: false, saved: false, trusted: false }));
+  }
   else if (op === 'rename') m.family_name = b.family_name || null;
   else if (op === 'tier.set') m.tier = b.tier;
   else if (op === 'led.set') m.led_night = !!b.night;
@@ -2045,6 +2050,64 @@ function openAdminTierSheet(tier, initialError) {
       setSheetError('The switch went back before Travel Cat could switch — flip it again.');
       waitText('Flip the side switch again to retry.');
       attempt();
+    }, () => waitText(ADMIN_REARM_HINT), () => {
+      waitText('Travel Cat didn’t feel the switch in the last five minutes. Flip it, then tap Try again.');
+      $('#sheet-actions').prepend(storageActButton({ label: 'Try again', kind: 'primary', id: 'admin-retry', fn: attempt }));
+    });
+  };
+  attempt();
+}
+
+/* Handing the cat to someone else (DESIGN §6): the walkthrough shows again, pre-filled, and the
+ * saved uplink is forgotten — the one step the recipient makes is their own Wi-Fi. Identity, extras
+ * and their data, Live TV, the Library on its USB stick, the TLS pair and the update channel all
+ * stay. Same admin gate as the other admin operations: the side slider. */
+function setupAgainErrorText(err) {
+  if (err && err.code === 'admin') return 'The unlock expired before the switch took effect — flip the side switch again and try again.';
+  if (err && (err.offline || err.code === 'offline')) return 'Can’t reach Travel Cat right now — flip the switch again in a moment.';
+  return 'Couldn’t set that up — try again.';
+}
+
+function openSetupAgainSheet() {
+  openSheet({
+    type: 'setup-again',
+    title: 'Set up again',
+    body: [
+      el('p', { class: 'sheet-text' }, 'This prepares Travel Cat for a new home: it forgets the Wi-Fi network it joins, and the first-run guide opens again. The person who receives it picks their own Wi-Fi — that is the one step that needs them.'),
+      el('p', { class: 'sheet-text' }, 'Everything else stays: the cat’s name and its Wi-Fi name, the extras and Live TV, the Library on its USB stick, and its automatic updates. The guide opens with your choices already filled in.'),
+      el('p', { class: 'sheet-status', id: 'admin-wait' }, 'Flip the switch on the side of Travel Cat to allow this — it unlocks for 60 seconds.'),
+    ],
+    actions: [{ label: 'Cancel', kind: 'ghost', onClick: closeSheet }],
+  });
+  const seq = U.sheet && U.sheet.seq;
+  const waitText = (text) => setText($('#admin-wait'), text);
+  const attempt = () => {
+    const again = $('#admin-retry');
+    if (again) again.remove();
+    startAdminWait('setup-again', seq, async () => {
+      setSheetError('');
+      waitText('Unlocked — setting up again…');
+      try {
+        await api('walkthrough.restart', {});
+        const applied = await engineApplied((st) => !!st && st.walkthrough_done === false, ADMIN_APPLY_MS);
+        if (!sheetIs('setup-again', seq)) return;
+        if (applied) {
+          U.wtDoneAt = 0;   // the save-confirmation grace must not hold the walkthrough shut
+          try { localStorage.removeItem('tc-wt-pending'); sessionStorage.removeItem('tc-wt-dismissed'); } catch (err) { /* private mode */ }
+          closeSheet();
+          toast('Setup starts in a moment.', 2200);
+          schedulePoll(250);   // the guide opens by itself as soon as the state says setup is pending
+          return;
+        }
+        setSheetError('The switch went back before Travel Cat could set it up — flip it again.');
+        waitText('Flip the side switch again to retry.');   // the Advanced sheet's own words after a drop
+        attempt();
+      } catch (err) {
+        if (!sheetIs('setup-again', seq)) return;
+        setSheetError(setupAgainErrorText(err));
+        waitText('Flip the side switch again to retry.');
+        attempt();
+      }
     }, () => waitText(ADMIN_REARM_HINT), () => {
       waitText('Travel Cat didn’t feel the switch in the last five minutes. Flip it, then tap Try again.');
       $('#sheet-actions').prepend(storageActButton({ label: 'Try again', kind: 'primary', id: 'admin-retry', fn: attempt }));
@@ -5336,6 +5399,7 @@ function wire() {
 
   $('#row-led').addEventListener('click', toggleLed);
   $('#row-update').addEventListener('click', openUpdateSheet);
+  $('#row-setup-again').addEventListener('click', openSetupAgainSheet);
   $('#row-reboot').addEventListener('click', openRebootSheet);
   $('#row-forget').addEventListener('click', () => {
     if (S.state.uplink_ssid) openForgetSheet(S.state.uplink_ssid);

@@ -12,8 +12,10 @@ binding. The short form:
   slot and reported as a timing flake with both runs if it passes alone.
 - **Standing orders (no asking):** worktree + `land.sh`, unit lease, restart a router service,
   hot-push to unit B, re-import a playlist, flash both routers by API after a green receipt.
-  Every router request goes through `tools/dev/cat.sh` (lease + SSID + identity assertion, fails
-  closed).
+  Every router request goes through `tools/dev/cat.sh`, or through `tools/dev/push.sh` — which
+  holds the unit's lease for the whole push and asserts the active SSID and the cat's name
+  before its first write and again before each later write. Both fail closed, and unit A is
+  never hot-pushed.
 - **Stop lines (owner only):** factory reset, stick erase/format, `sudo`, GitHub history or
   development-history pushes, Wi-Fi credentials or identity changes, the Beryl, anything the
   identity/secret guard refuses. Unit A is never hot-pushed.

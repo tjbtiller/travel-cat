@@ -1,0 +1,3 @@
+#!/bin/sh
+# Android and Firefox connectivity probe -> the portal answer (tc-portal-common): the OS sign-in prompt opens http://travel.cat/
+. /www/tc-portal-common

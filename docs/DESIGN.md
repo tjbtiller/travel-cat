@@ -596,7 +596,12 @@ available under LuCI for advanced users.
 Walkthrough runs ONCE per "armed" device (flag in `/etc/travelcat/state`; cleared by
 re-arm §1.1). *(2026-12-14: the flag is the uci option `travelcat.config.walkthrough_done`,
 set by `tc-api ?op=walkthrough.done` and committed — a factory reset drops it with the rest of
-`/etc/config`, a PWA "reset to armed" must `uci delete` it.)* It is a full-screen overlay in the PWA; every step has a cat mascot
+`/etc/config`.)* *(2026-12-21: handing a configured cat to a new home is the admin-gated
+`walkthrough.restart` op: it sets `travelcat.config.walkthrough_show=1` — the engine then
+publishes `walkthrough_done=false`, so the PWA and the first-run signpost show setup again
+pre-filled — and forgets the saved uplink. The flag itself stays 1 so the updater's
+"unfinished walkthrough" gate never skips the nightly pass on a cat waiting for its person;
+`walkthrough.done` clears the signpost.)* It is a full-screen overlay in the PWA; every step has a cat mascot
 moment and exactly one primary action. Skippable where marked.
 
 ```

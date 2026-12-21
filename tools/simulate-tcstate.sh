@@ -617,6 +617,15 @@ wifi() {   # wifi none | nosig | assoc [ssid] — what network.wireless status a
   fi
   printf '{"radio0":{"up":true,"pending":false,"interfaces":[{"section":"default_radio0","ifname":"phy0-ap0","config":{"mode":"ap","ssid":"%s"}}]},"radio1":{"up":true,"pending":false,"interfaces":[%s]}}\n' "$ID_SSID" "$sta" > "$MOCK/ubus/wireless.json"
 }
+scan_results_wpa3() {   # the same radios, one scan later: the home-Wi-Fi security kinds a recipient meets
+  cat > "$MOCK/ubus/scan-radio0.json" <<'EOF'
+{"results":[{"ssid":"WPA3 Only Home","signal":-58,"channel":6,"encryption":{"enabled":true,"wpa":[3],"authentication":["SAE"],"ciphers":["CCMP"]}},{"ssid":"Office Suite","signal":-70,"channel":1,"encryption":{"enabled":true,"wpa":[2],"authentication":["802.1X"],"ciphers":["CCMP"]}},{"ssid":"CoffeeShop_Free","signal":-80,"channel":11,"encryption":{"enabled":false}}]}
+EOF
+  cat > "$MOCK/ubus/scan-radio1.json" <<'EOF'
+{"results":[{"ssid":"HomeMix","signal":-50,"channel":36,"encryption":{"enabled":true,"wpa":[2,3],"authentication":["PSK","SAE"],"ciphers":["CCMP"]}},{"ssid":"OldTrusty","signal":-72,"channel":40,"encryption":{"enabled":true,"wpa":[2],"authentication":["PSK"],"ciphers":["TKIP","CCMP"]}}]}
+EOF
+}
+
 scan_results() {   # two radios' iwinfo scan: same SSID on both bands, one hidden, one open network
   cat > "$MOCK/ubus/scan-radio0.json" <<'EOF'
 {"results":{"00:11:22:33:44:00":{"ssid":"Hilton Honors","signal":-67,"channel":6,"encryption":{"enabled":true,"wpa":[2],"authentication":["PSK"],"ciphers":["CCMP"]}},"00:11:22:33:44:01":{"ssid":"","signal":-50,"channel":11,"encryption":{"enabled":false}}}}
@@ -1003,9 +1012,12 @@ scenario_actions() {
   cgi b3b network.scan '{}'
   has "a request after the cache window scans again" 10 bash -c "test \$(grep -c '^scan radio1$' '$LOG') -ge $((n0 + 2))"
   for _ in $(seq 1 50); do [[ -f $B/tmp/run/travelcat/scan.running ]] || break; sleep 0.1; done
-  has "picker list: one entry per SSID, strongest hit, four bars" 10 jq -e '. == [{"ssid":"Hilton Honors","bars":4,"locked":true,"radio":"radio1"},{"ssid":"Cafe Free","bars":2,"locked":false,"radio":"radio1"}]' "$B/tmp/run/travelcat/networks.json"
+  # the entries carry the beacon's personal-security kinds (sae/psk from the authentication
+  # suites): Hilton Honors' strongest hit is radio1's transition-mode beacon — PSK and SAE both
+  # offered, so both flags true, and the join stays psk2; Cafe Free is open, so both false
+  has "picker list: one entry per SSID, strongest hit, four bars, security kinds" 10 jq -e '. == [{"ssid":"Hilton Honors","bars":4,"locked":true,"sae":true,"psk":true,"radio":"radio1"},{"ssid":"Cafe Free","bars":2,"locked":false,"sae":false,"psk":false,"radio":"radio1"}]' "$B/tmp/run/travelcat/networks.json"
   cgi b4 state '{}' GET
-  ck "GET state serves the picker list through the CGI (saved/trusted annotated)" "$(echo "$OUT" | jq -c '.networks')" '[{"ssid":"Hilton Honors","bars":4,"locked":true,"radio":"radio1","current":false,"saved":true,"trusted":false},{"ssid":"Cafe Free","bars":2,"locked":false,"radio":"radio1","current":false,"saved":false,"trusted":false}]'
+  ck "GET state serves the picker list through the CGI (saved/trusted annotated)" "$(echo "$OUT" | jq -c '.networks')" '[{"ssid":"Hilton Honors","bars":4,"locked":true,"sae":true,"psk":true,"radio":"radio1","current":false,"saved":true,"trusted":false},{"ssid":"Cafe Free","bars":2,"locked":false,"sae":false,"psk":false,"radio":"radio1","current":false,"saved":false,"trusted":false}]'
   cgi b5 network.join '{"ssid":"Cafe Free"}'
   at_state "open network join in progress" 4 '.joining == "Cafe Free"'
   has "direct join reloaded wifi again" 4 bash -c "test \$(grep -c '^wifi reload$' '$LOG') -ge 2"
@@ -1142,7 +1154,7 @@ scenario_api() {   # web/js/app.js is the contract: every field it reads and op 
       echo "$OUT" | grep -q '"error":"unknown op"' || bad="$bad $op(answer)"
     elif [[ $op == admin.request ]]; then
       echo "$OUT" | grep -q '"granted":false' || bad="$bad $op"
-    elif [[ $op == storage.enable ]]; then
+    elif [[ $op == storage.enable || $op == walkthrough.restart ]]; then
       echo "$OUT" | grep -q '"error":"admin"' || bad="$bad $op"
     else
       echo "$OUT" | grep -q '"queued":true' || bad="$bad $op"
@@ -1277,6 +1289,55 @@ scenario_connect() {   # onboarding/uplink reliability: direct join readiness, i
   has "active forget restarts travelmate" 4 bash -c "test \$(grep -c '^travelmate restart$' '$LOG') -gt $tf"
   wifi none; ifstatus down
   at_state "offline after forgetting the active uplink" 5 '.state == "OFFLINE" and .uplink_ssid == null'
+}
+
+scenario_wpa3() {   # joining the new home is the one thing a recipient must do right (DESIGN §6):
+  boot_engine      # the scan carries the beacon's security kinds, the join picks sae for a
+  # WPA3-only network, and WPA2 and transition mode join exactly as they always have. What the
+  # image's wpad cannot do (802.1X enterprise) is not special-cased: it fails the way every
+  # unjoinable network always has, and the app's one sentence says so.
+  scan_results_wpa3
+  drop_action network.scan '{}'
+  has "picker list ready with all five entries" 12 bash -c "jq -e 'length == 5' '$B/tmp/run/travelcat/networks.json'"   # the scan's answer, not adopt's empty []
+  console w1 'cat /var/run/travelcat/networks.json'
+  ck "the scan carries the security kinds, strongest first" "$(echo "$OUT" | jq -c '[.[] | {ssid, sae, psk, locked}]')" '[{"ssid":"HomeMix","sae":true,"psk":true,"locked":true},{"ssid":"WPA3 Only Home","sae":true,"psk":false,"locked":true},{"ssid":"Office Suite","sae":false,"psk":false,"locked":true},{"ssid":"OldTrusty","sae":false,"psk":true,"locked":true},{"ssid":"CoffeeShop_Free","sae":false,"psk":false,"locked":false}]'
+
+  # a WPA3-only network joins — as sae, on the station and in the uplink record
+  captive ok
+  drop_action network.join '{"ssid":"WPA3 Only Home","psk":"new-home-psk-1"}'
+  at_state "WPA3-only joining" 6 '.joining == "WPA3 Only Home"'
+  wifi assoc "WPA3 Only Home"; ifstatus up; captive ok
+  at_state "WPA3-only associated + leased → ONLINE" 8 '.state == "ONLINE" and .uplink_ssid == "WPA3 Only Home"'
+  console w2 'for s in $(uci show wireless | sed -n "s/^wireless\.\([^.]*\)=wifi-iface$/\1/p"); do [ "$(uci -q get wireless.$s.ssid)" = "WPA3 Only Home" ] && echo "$(uci -q get wireless.$s.encryption) $(uci -q get wireless.$s.disabled)"; done'
+  ck "the station is sae, enabled" "$OUT" "sae 0"
+  console w3 'for s in $(uci -q show travelmate | sed -n "s/^travelmate\.\([^.]*\)=uplink$/\1/p"); do uci -q get "travelmate.$s.ssid"; done'
+  ck "…and the uplink record remembers the network (travelmate records hold ssid+device; the station carries the encryption)" "$OUT" "WPA3 Only Home"
+
+  # a transition-mode network joins exactly as before: psk2
+  drop_action network.join '{"ssid":"HomeMix","psk":"mix-psk-123"}'
+  at_state "HomeMix joining" 6 '.joining == "HomeMix"'
+  wifi assoc "HomeMix"; ifstatus up; captive ok
+  at_state "transition-mode → ONLINE as ever" 8 '.state == "ONLINE" and .uplink_ssid == "HomeMix"'
+  console w4 'for s in $(uci show wireless | sed -n "s/^wireless\.\([^.]*\)=wifi-iface$/\1/p"); do [ "$(uci -q get wireless.$s.ssid)" = "HomeMix" ] && uci -q get wireless.$s.encryption; done'
+  ck "transition mode is psk2, as it always was" "$OUT" psk2
+
+  # a WPA2 network joins exactly as before: psk2
+  drop_action network.join '{"ssid":"OldTrusty","psk":"old-psk-123"}'
+  wifi assoc "OldTrusty"; ifstatus up; captive ok
+  at_state "WPA2 → ONLINE as ever" 8 '.state == "ONLINE" and .uplink_ssid == "OldTrusty"'
+  console w5 'for s in $(uci show wireless | sed -n "s/^wireless\.\([^.]*\)=wifi-iface$/\1/p"); do [ "$(uci -q get wireless.$s.ssid)" = "OldTrusty" ] && uci -q get wireless.$s.encryption; done'
+  ck "WPA2 is psk2, as it always was" "$OUT" psk2
+
+  # what the image's wpad cannot do (802.1X): no special case — the join attempt runs, fails, and
+  # the existing one-sentence failure is what the PWA shows. Here: the engine's own timeout path.
+  wifi none; ifstatus down
+  at_state "offline before the enterprise-only join" 5 '.state == "OFFLINE" and .joining == null'
+  drop_action network.join '{"ssid":"Office Suite","psk":"suite-psk-1"}'
+  at_state "Office Suite joining" 6 '.joining == "Office Suite"'
+  at_state "enterprise-only fails the way every unjoinable network does: timeout, OFFLINE" 10 '.joining == null and .state == "OFFLINE"'
+  has "the timeout is the ordinary one" 3 grep -q "join timed out: 'Office Suite'" "$LOG"
+  console w6 'for s in $(uci show wireless | sed -n "s/^wireless\.\([^.]*\)=wifi-iface$/\1/p"); do [ "$(uci -q get wireless.$s.ssid)" = "Office Suite" ] && uci -q get wireless.$s.encryption; done'
+  ck "…attempted as psk2 (never sae): the refusal is honest, not a mis-typed WPA3 join" "$OUT" psk2
 }
 
 scenario_trust() {   # saved-network trust toggle + blocklist gating (DESIGN §4)
@@ -1466,6 +1527,79 @@ AllowedIPs = 0.0.0.0/0
   at_state "disconnect while connecting cancels the countdown" 6 '.vpn.state == "off" and .vpn.connected == false and .vpn.error == null and .vpn.failed_id == null'
   sleep 5
   ck "no late timeout error after manual disconnect" "$(sval '"\(.vpn.state) \(.vpn.error) \(.vpn.failed_id)"')" "off null null"
+}
+
+scenario_handover() {   # handing the cat to someone else (DESIGN §6): walkthrough.restart shows setup
+  boot_engine           # again, pre-filled, and forgets the uplink — nothing else, ever; the first-run
+  # signpost (the portal probe pins, tc-state's worker) goes up while there is no uplink and setup is
+  # pending, and comes down the moment the cat is online or setup is done — no walled garden after.
+  # ONE console line: the guest console reads one line per tag, and a multiline command runs only
+  # its first line — the setup below must land whole for the restart to have an uplink to forget.
+  console h0 'uci -q set travelcat.config.walkthrough_done=1; uci -q set travelcat.config.family_name="Miller"; uci -q set travelcat.config.dns_profile="quad9"; uci -q set travelcat.config.ota_auto=1; uci -q set travelmate.home=uplink; uci -q set travelmate.home.ssid="HomeNet"; uci -q set travelmate.home.encryption="psk2"; uci -q set travelmate.home.key="home-key-1"; uci -q set travelmate.home.priority="1"; uci -q set wireless.trm_home=wifi-iface; uci -q set wireless.trm_home.mode="sta"; uci -q set wireless.trm_home.ssid="HomeNet"; uci -q set wireless.trm_home.network="trm_wwan"; uci -q set wireless.trm_home.encryption="psk2"; uci -q set wireless.trm_home.key="home-key-1"; uci -q set wireless.trm_home.device="radio1"; uci -q set wireless.trm_home.disabled="1"; uci -q set travelcat.home=saved; uci -q set travelcat.home.ssid="HomeNet"; uci -q set travelcat.home.trusted="1"; uci commit travelmate; uci commit wireless; uci commit travelcat; echo "sections=$(uci -q show travelmate | grep -c "=uplink$")"'
+  ck "the configured cat exists: one uplink, one station, one saved record" "$(echo "$OUT" | tail -n 1)" "sections=1"
+  wifi assoc; ifstatus up; captive ok
+  at_state "a configured, online cat" 12 '.state == "ONLINE" and .walkthrough_done == true and .family_name == "Miller"'
+  console h1 'uci -q get dhcp.@dnsmasq[0].address | grep -c connectivitycheck'
+  ck "no probe pins on a done, online cat" "$OUT" 0
+  ck "…and no signpost log line yet" "$(log_count 'portal signpost')" 0
+
+  # the tc-api gate, then the flip with the grant
+  cgi h2 walkthrough.restart '{}'
+  ck "walkthrough.restart is refused by tc-api without a grant" "$OUT" '{"error":"admin","hint":"flip the side switch (60s)"}'
+  console h3 "$(slider pressed); echo ok"
+  cgi h4 walkthrough.restart '{}'
+  ck "…queued with a fresh grant" "$OUT" '{"ok":true,"queued":true}'
+  at_state "setup pending again — the PWA's guide will open — with the family's choices intact" 12 '.walkthrough_done == false and .family_name == "Miller" and .dns_profile == "quad9"'
+  wifi none; ifstatus down
+  at_state "the forgotten uplink is gone from the world too" 8 '.state == "OFFLINE" and .uplink_ssid == null and .joining == null'
+  has "the signpost went up: the probe pins are in dnsmasq" 10 bash -c "grep -q connectivitycheck.gstatic.com '$B/root/etc/config/dhcp'"
+  console h5 'uci -q get dhcp.@dnsmasq[0].address | tr " " "\n" | grep -c "/192.168.77.1"'
+  ck "…the nine probe hosts are pinned and the cat's own two names stay" "$OUT" 11
+  ck "…one log line for the flip" "$(log_count 'portal signpost on')" 1
+  console h6 'uci -q get travelcat.config.walkthrough_done; uci -q get travelcat.config.walkthrough_show'
+  ck "walkthrough_done stays 1 in uci — the updater's nightly gate keeps reading it (the ota suite proves the pass)" "$(echo "$OUT" | head -n 1)" 1
+  ck "…and the signpost flag is what says show setup again" "$(echo "$OUT" | sed -n 2p)" 1
+  console h7 'echo "uplink=$(uci -q show travelmate | grep -c "=uplink$") sta=$(uci -q show wireless | grep -c "mode=sta") saved=$(uci -q show travelcat | grep -c "=saved$") fam=$(uci -q get travelcat.config.family_name) dns=$(uci -q get travelcat.config.dns_profile) ap=$(uci -q get wireless.default_radio0.ssid) apkey=$(uci -q show wireless | grep -c "default_radio1.key=")"'
+  ck "the uplink is forgotten whole (records, station, saved trust) — the AP and its password untouched" "$OUT" "uplink=0 sta=0 saved=0 fam=Miller dns=quad9 ap=$ID_SSID apkey=0"
+  has "…and travelmate was handed the wheel back" 12 bash -c "test \$(grep -c '^travelmate restart\$' '$LOG') -ge 1"
+  console h6d 'grep -c walkthrough /tc-sim/mock/log'
+  ck "hand-back trace: the full line is the engine's own" "$OUT" 1   # the no-op line is asserted after the second call below
+
+  # safe to call twice: nothing left to forget, one log line, no second signpost flip
+  drop_action walkthrough.restart '{}'
+  has "the second call logs its no-op" 8 grep -q 'walkthrough restart: setup shows again (no uplink was saved)' "$LOG"
+  ck "…and no second flip of the pins" "$(log_count 'portal signpost on')" 1
+
+  # refused while a firmware update is in flight — the same check the updater's reboot gate uses.
+  # The flag holds the uptime the pass started at (tc-ota writes int(/proc/uptime)); write it the
+  # way tc-ota does — a bare touch or a small constant reads as a stale flag and is removed.
+  console h8 'awk "{print int(\$1) - 1}" /proc/uptime > /var/run/travelcat/update.running; echo ok'
+  drop_action walkthrough.restart '{}'
+  has "refused while a firmware update is in flight" 8 grep -q 'action refused: walkthrough.restart during a firmware update' "$LOG"
+  console h9 'rm -f /var/run/travelcat/update.running; uci -q get travelcat.config.walkthrough_show'
+  ck "…and the refusal changed nothing" "$OUT" 1
+
+  # the recipient picks their own Wi-Fi while setup is still pending: the signpost comes down at once
+  wifi assoc; ifstatus up; captive ok
+  at_state "their network joined, setup still pending" 8 '.state == "ONLINE" and .walkthrough_done == false'
+  has "the signpost came down once there was an uplink" 10 count_reaches 'portal signpost off' 1
+  console h10 'uci -q get dhcp.@dnsmasq[0].address | grep -c connectivitycheck'
+  ck "…no pins left while the cat is online: the probes pass through" "$OUT" 0
+  stop_engine; reset_world; boot_engine   # the pins must also be re-asserted by a fresh engine on the same flash
+  at_state "engine back up, still mid-setup, offline" 12 '.state == "OFFLINE" and .walkthrough_done == false'
+  has "…the fresh engine puts the signpost up again" 10 bash -c "grep -q connectivitycheck.gstatic.com '$B/root/etc/config/dhcp'"
+  # done again: the walkthrough flag lands, the signpost flag clears, the pins stay down
+  drop_action walkthrough.done '{}'
+  at_state "the recipient finishes setup" 8 '.walkthrough_done == true'
+  console h11 'uci -q get travelcat.config.walkthrough_show'
+  ck "walkthrough.done cleared the signpost flag" "$OUT" ""
+  wifi none; ifstatus down
+  at_state "offline again after setup" 8 '.state == "OFFLINE"'
+  has "…and a done cat keeps no probe pins even offline (the worker lifts them)" 10 bash -c "test \$(grep -c connectivitycheck '$B/root/etc/config/dhcp') -eq 0"
+  # the fresh engine's log is what remains (reset_world truncates at the re-boot above): one flip
+  # each way since it took over, on from the re-assert, off when the recipient finished setup —
+  # the worker's flip trails the published state by a tick, so this is a wait, not an instant read
+  has "…the fresh engine's signpost tells both directions once" 10 bash -c "test \$(grep -c 'portal signpost on' '$LOG') -ge 1 && test \$(grep -c 'portal signpost off' '$LOG') -ge 1"
 }
 
 scenario_wifi_password() {   # owner sets/changes/clears the AP passphrase; WPA2-PSK on both radios (DESIGN §1/§5)
@@ -2542,7 +2676,7 @@ EOF
   ck "…and only what is installed: the one that left while the engine ran is not asked for" "$(grep -c "action refused: unknown op 'late.ping'" "$LOG")" 2
 }
 # ---- main -------------------------------------------------------------------------------------------------
-SCENARIOS=(walk wired adopt dns portal_dance degraded actions led ota init api generic restart drain connect trust vpn vpn_timeout wifi_password admin storage storage_resume storage_safety storage_yank extras extras_channel extras_hooks library storage_race storage_lock)
+SCENARIOS=(walk wired adopt dns portal_dance degraded actions led ota init api generic restart drain connect trust vpn vpn_timeout wifi_password admin handover wpa3 storage storage_resume storage_safety storage_yank extras extras_channel extras_hooks library storage_race storage_lock)
 if [[ ${1:-} == list ]]; then printf '%s\n' "${SCENARIOS[@]}"; exit 0; fi
 if [[ ${1:-} == bench ]]; then   # bench '<command>' — one command on a fresh device (engine off), for writing scenarios
   [[ $# -eq 2 ]] || { echo "usage: $0 bench '<command>'" >&2; exit 2; }

@@ -34,6 +34,12 @@ DOH_EVERY=${TC_DOH_EVERY:-60}       # DoH watchdog while ONLINE
 SCAN_CACHE=${TC_SCAN_CACHE:-60}     # picker scans run ONLY on request (network.scan); results this fresh are reused
 
 CAPTIVE_URL='http://captive.apple.com/hotspot-detect.html'   # the endpoint iOS itself uses
+# The first-run signpost: while the cat has no uplink and the walkthrough is not done, these probe
+# hostnames resolve to the cat and the /www CGI stubs answer them with a 302 to http://travel.cat/
+# — the OS shows its "sign in to network" prompt, and tapping it opens the app. No pins, no
+# interception once the cat is online or setup is done: the probes pass through.
+PORTAL_PIN_HOSTS='connectivitycheck.gstatic.com connectivitycheck.android.com www.google.com captive.apple.com www.msftconnecttest.com www.msftncsi.com dns.msftconnecttest.com dns.msftncsa.com detectportal.firefox.com'
+PORTAL_PIN_IP='192.168.77.1'
 DOH_PORT=5353
 DOH_QUERY='AAABAAABAAAAAAAAB2V4YW1wbGUDY29tAAABAAE'           # example.com A, RFC 8484 GET
 DNSMASQ='dhcp.@dnsmasq[0]'
@@ -63,6 +69,7 @@ joining="" join_at=0 tm_stopped=0 dns_worker_pid="" overlay_bad_since=0
 LED="" LED_ON=255 led_cur="" blink_pid=""
 # trust + DNS blocklist (DESIGN §4): protection = strict | lenient | paused
 uplink_trusted="" protection=paused block_source=off block_entries=0 dns_dirty=0
+portal_pins_on=""                      # the DNS worker's own: whether the signpost pins are in dnsmasq now
 block_updated=0 block_busy=0 block_error=""
 # AP security (user's own Wi-Fi password; the key never leaves /etc/config/wireless) + physical admin grant
 wifi_password_set=0 wifi_password_rev=0 admin_unlocked=0 admin_seconds_left=0
@@ -217,6 +224,33 @@ doh_stop() {
 	[ "$doh_on" = 1 ] || return 0
 	/etc/init.d/https-dns-proxy stop >/dev/null 2>&1
 	doh_on=0
+}
+
+portal_pins_present() {   # what dnsmasq serves right now: one marker entry is the whole set's witness
+	case "$(uci -q get "$DNSMASQ".address 2>/dev/null)" in
+	*connectivitycheck.gstatic.com*) return 0 ;;
+	esac
+	return 1
+}
+
+portal_pins_assert() {   # the first-run signpost, owned like every other dnsmasq record (worker only).
+	local on=0 h u          # Flips are rare: no uplink + setup not done. A flip is one uci commit and
+	[ "$state" = OFFLINE ] && [ "$(jsonfilter -i "$STATE" -e '@.walkthrough_done' 2>/dev/null)" != true ] && on=1
+	[ "$on" = "$portal_pins_on" ] && return 0
+	portal_pins_on=$on
+	if [ "$on" = 1 ]; then
+		for h in $PORTAL_PIN_HOSTS; do
+			u="$DNSMASQ.address=/$h/$PORTAL_PIN_IP"
+			uci -q del_list "$u"
+			uci add_list "$u"
+		done
+		log "portal signpost on: the setup screen opens by itself while there is no uplink"
+	else
+		for h in $PORTAL_PIN_HOSTS; do uci -q del_list "$DNSMASQ.address=/$h/$PORTAL_PIN_IP"; done
+		log "portal signpost off: the probes pass through"
+	fi
+	uci commit dhcp
+	/etc/init.d/dnsmasq restart >/dev/null 2>&1
 }
 
 dns_assert() {   # the portal-vs-privacy dance (DESIGN §3.1) and the degraded fallback (§3.2),
@@ -457,6 +491,10 @@ read_cfg() {
 	family_name=$(uci -q get travelcat.config.family_name)
 	walkthrough_done=$(uci -q get travelcat.config.walkthrough_done)
 	[ "$walkthrough_done" = 1 ] && walkthrough_done=1 || walkthrough_done=0
+	# the hand-over signpost (walkthrough.restart) means setup shows again, though the flag itself is
+	# still done: the updater's own "unfinished walkthrough" gate keeps reading the flag, and stays
+	# open — a cat waiting for its person still takes its nightly update (docs/OTA.md §3.1).
+	[ "$(uci -q get travelcat.config.walkthrough_show)" = 1 ] && walkthrough_done=0
 	wifi_password_rev=$(uci -q get travelcat.config.wifi_password_rev)
 	case "$wifi_password_rev" in ''|*[!0-9]*) wifi_password_rev=0 ;; esac
 	wifi_password_read
@@ -502,18 +540,25 @@ scan_now() {   # refresh the picker's list from the radios, in the background: a
 	touch "$RUN/scan.running"
 	( d=$RUN/scan.$$
 	rm -rf "$d"; mkdir -p "$d"
-	# per radio: ssid, signal, whether any encryption is on. Two passes on purpose: jq 1.8 aborts on
-	# input_filename under --slurp. Then one entry per SSID: strongest hit, four bars, best radio.
+	# per radio: ssid, signal, whether any encryption is on, and the personal-security kinds the
+	# beacon offers (iwinfo's authentication suite names): SAE = WPA3, PSK = WPA2 — what the join
+	# needs to tell sae from psk2, and what an enterprise-only network lacks either way. Two passes
+	# on purpose: jq 1.8 aborts on input_filename under --slurp. Then one entry per SSID: strongest
+	# hit, four bars, best radio.
 	for r in $(uci show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.]*\)=wifi-device$/\1/p'); do
 		ubus -t 30 -S call iwinfo scan "{\"device\":\"$r\"}" 2>/dev/null |
+			# tostring+contains, not any(): the image's jq 1.8 aborts on the generator form under qemu,
+			# and a dead per-radio jq is an empty picker
 			jq -c --arg r "$r" '[.results[]? | select((.ssid // "") != "")
-				| {ssid, signal, radio: $r, locked: (.encryption.enabled // false)}]' > "$d/$r.list" 2>/dev/null ||
+				| {ssid, signal, radio: $r, locked: (.encryption.enabled // false),
+				   sae: ((.encryption.authentication // []) | tostring | contains("SAE")),
+				   psk: ((.encryption.authentication // []) | tostring | contains("PSK"))}]' > "$d/$r.list" 2>/dev/null ||
 			rm -f "$d/$r.list"
 	done
 	echo '[]' > "$d/none.list"
 	jq -sc 'add | group_by(.ssid) | sort_by(-.[0].signal)
 		| map(max_by(.signal) | {ssid, bars: (if .signal >= -60 then 4 elif .signal >= -72 then 3
-		     elif .signal >= -82 then 2 else 1 end), locked, radio})' "$d"/*.list > "$d/networks.json" 2>/dev/null &&
+		     elif .signal >= -82 then 2 else 1 end), locked, sae, psk, radio})' "$d"/*.list > "$d/networks.json" 2>/dev/null &&
 		mv -f "$d/networks.json" "$NETWORKS"
 	rm -rf "$d" "$RUN/scan.running" ) >/dev/null 2>&1 &
 }
@@ -682,7 +727,14 @@ act_network_join() {
 			log "action refused: network.join psk must be 8..63 characters"
 			return
 		fi
-		enc=psk2
+		# the scan list says what the beacon offers: a WPA3-only network (SAE, no PSK suite) joins as
+		# sae — the image's own wpad speaks it. WPA2 and transition mode stay psk2, exactly as before;
+		# no scan record, or an enterprise-only network: psk2 too — what it cannot join fails the way
+		# every unjoinable network always has, and the app says so in its one sentence.
+		case $(jq -r --arg s "$ssid" '(.[] | select(.ssid == $s) | "\(.sae // false) \(.psk // false)") // ""' "$NETWORKS" 2>/dev/null) in
+		'true false') enc=sae ;;
+		*) enc=psk2 ;;
+		esac
 	fi
 	[ -n "$(uci -q get travelmate.global.trm_iface)" ] || /etc/init.d/travelmate setup >/dev/null 2>&1
 	iface=$(uci -q get travelmate.global.trm_iface)
@@ -1197,7 +1249,42 @@ act_library_playlist_delete() {
 
 act_walkthrough_done() {   # DESIGN §6: once per armed unit; a factory reset drops it with /etc/config
 	uci set travelcat.config.walkthrough_done=1
+	uci -q delete travelcat.config.walkthrough_show   # the hand-over signpost is off: setup is done again
 	cfg_commit
+}
+
+act_walkthrough_restart() {   # handing the cat to someone else (DESIGN §6): the walkthrough shows again,
+	local s found=0                # pre-filled, and the one step the recipient makes is their own Wi-Fi.
+	if job_busy "$RUN/update.running" 1800; then
+		log "action refused: walkthrough.restart during a firmware update"
+		return
+	fi
+	if ! admin_granted; then   # the grant may have expired between the queue and this pass (tier.set's own rule)
+		log "action refused: walkthrough.restart without an admin grant"
+		return
+	fi
+	uci set travelcat.config.walkthrough_show=1
+	# the saved uplink is forgotten: uplink records, its stations, the saved/trust entries with them.
+	# Everything the recipient inherits stays: identity, extras and their data, Live TV, the Library
+	# (the stick is never unmounted), the TLS pair, the update channel.
+	for s in $(uci -q show travelmate 2>/dev/null | sed -n 's/^travelmate\.\([^.]*\)=uplink$/\1/p'); do
+		uci -q delete "travelmate.$s"; found=1
+	done
+	for s in $(uci -q show wireless 2>/dev/null | sed -n 's/^wireless\.\([^.]*\)=wifi-iface$/\1/p'); do
+		[ "$(uci -q get "wireless.$s.mode")" = sta ] || continue
+		uci -q delete "wireless.$s"; found=1
+	done
+	for s in $(uci -q show travelcat 2>/dev/null | sed -n 's/^travelcat\.\([^.]*\)=saved$/\1/p'); do
+		uci -q delete "travelcat.$s"; found=1
+	done
+	[ "$found" = 1 ] || { cfg_commit; log "walkthrough restart: setup shows again (no uplink was saved)"; return; }
+	uci commit travelmate
+	uci commit wireless
+	cfg_commit
+	joining=""
+	/etc/init.d/travelmate restart >/dev/null 2>&1
+	( wifi reload >/dev/null 2>&1 ) &
+	log "walkthrough restart: setup shows again, uplink forgotten (identity, extras, Live TV, Library, TLS, updates kept)"
 }
 
 act_rename() {   # greeting only — the SSID stays what the card says
@@ -1326,6 +1413,7 @@ drain_actions() {
 		portal.check) force_probe=1 ;;
 		reboot) act_reboot ;;
 		walkthrough.done) act_walkthrough_done ;;
+		walkthrough.restart) act_walkthrough_restart ;;
 		rename) act_rename "$f" ;;
 		tier.set) act_tier_set "$f" ;;
 		wifi.password.set) act_wifi_password_set "$f" ;;
@@ -1528,6 +1616,7 @@ tick() {   # one pass: consume actions, look at the world, decide, publish (DNS 
 dns_worker() {
 	local last_state="" last_profile="" st
 	degraded=0 doh_at=0 doh_fail=0 doh_ok=0 doh_on=0 dns_cur="" dns_dirty=0
+	portal_pins_present && portal_pins_on=1 || portal_pins_on=0   # never restart dnsmasq to learn what it serves
 	while :; do
 		now
 		if [ -f "$RUN/dns.dirty" ]; then
@@ -1546,6 +1635,7 @@ dns_worker() {
 		fi
 		[ "$state" = ONLINE ] || degraded=0
 		dns_assert
+		portal_pins_assert
 		doh_watch
 		d=$(cat "$RUN/dns.degraded" 2>/dev/null || true)
 		if [ "$degraded" != "$d" ]; then

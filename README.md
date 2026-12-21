@@ -39,6 +39,13 @@ mascot, and microcopy; everything else stays quiet.
   password (WPA2-PSK on both bands) from Settings, with reconnect guidance after the link drops.
 - **Physical admin gate** — the side mode switch grants a 60-second admin token for updates
   and Advanced tier; the PWA surfaces the countdown and expiry plainly.
+- **Handing a Travel Cat to someone else** — Settings → Advanced → "Set up again" (after the
+  side switch) prepares the cat for a new home: the first-run guide opens again with your
+  choices filled in, and the saved Wi-Fi network is forgotten so the one thing the recipient
+  does is join their own Wi-Fi. Everything else stays — the cat's name and Wi-Fi name, the
+  extras and Live TV, the Library on its USB stick, and the automatic updates. While setup is
+  pending and no network is joined, a phone that joins the cat's Wi-Fi gets the system's
+  "sign in to network" prompt, and tapping it opens the setup guide by itself.
 - **WireGuard VPN** — import a standard `.conf` (Home VPN) or set up Mullvad with only a
   16-digit account number; keys stay on the router and a kill switch prevents leaks when the
   tunnel drops.

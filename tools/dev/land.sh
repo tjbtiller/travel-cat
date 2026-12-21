@@ -15,7 +15,9 @@
 # A landing proves the surface it changed, green on the final tree; the full matrix is owed
 # once, on the built image. The proof is chosen in this order:
 #   TC_LAND_CHECKS   exactly that list — suite[:scenario ...], e.g. 'ota:publish_guard
-#                    tcstate:library firstboot:http' — printed in the landing line;
+#                    tcstate:library firstboot:http' — printed in the landing line; firstboot
+#                    is always the whole suite (its simulator has no --stage: the scenario
+#                    part is a label, and a failed suite's alone-rerun is tools/dev/proof-rerun.sh's);
 #   tools/dev/what.sh + verify.sh (perf/sim-fast)   the tier for the diff (tier 0: no simulator);
 #   neither present  decided by path: docs, docs-private/, tools/dev/, host tools and
 #                    comments-only shell edits are simulator-free (diff hygiene + shellcheck +
@@ -46,15 +48,14 @@ path_needs_sim() {   # <file> -> 0: a simulator tier; 1: simulator-free by path;
   printf '%s\n' "$1" | grep -q -E "$FREE_RE" && return 1 || return 0
 }
 spec_lines() {   # <suite[:scenario ...]> -> one command per line: exactly what TC_LAND_CHECKS runs
-  local suite=${1%%:*} rest="" s
+  local suite=${1%%:*} rest=""
   [ "$1" = "$suite" ] || rest=${1#*:}
   case $suite in
     tcstate|ota) echo "tools/simulate-$suite.sh $rest" ;;
-    # a bare firstboot stage mode (http, identity-tool, …) dies at a stage's first intentional
-    # refusal under set -e: only --stage <name> carries the guard, so every firstboot:<stage>
-    # goes through it; a bare `firstboot` is the whole suite
-    firstboot) if [ -n "$rest" ]; then for s in $rest; do echo "tools/simulate-firstboot.sh --stage $s"; done
-               else echo "tools/simulate-firstboot.sh all"; fi ;;
+    # firstboot runs whole, whatever is asked of it: the simulator on this line has no --stage (a
+    # stage mode dies at a stage's first intentional refusal under set -e, and `--stage <name>` only
+    # ever printed the usage line, rc 2), and its stage names carry spaces anyway
+    firstboot) echo "tools/simulate-firstboot.sh all" ;;
     web) echo "node tools/simulate-web.mjs" ;;
     e2e) echo "tools/e2e/selftest-abort.sh" ;;
     *) die "unknown suite '$suite' — firstboot, tcstate, ota, web, e2e" ;;
@@ -73,15 +74,42 @@ case ${1:-} in
              tools/gen-identity.sh AGENTS.md README.md VERSION; do
       if path_needs_sim "$f"; then echo "land.sh --selftest: RED — $f is simulator-free" >&2; fail=1; fi
     done
-    case "$(spec_lines firstboot:http)" in *'tools/simulate-firstboot.sh --stage http') ;;
-      *) echo "land.sh --selftest: RED — firstboot:<stage> must run through --stage" >&2; fail=1 ;; esac
-    if [ "$(spec_lines firstboot)" != "tools/simulate-firstboot.sh all" ]; then
-      echo "land.sh --selftest: RED — a bare firstboot must be the whole suite, never an empty proof" >&2; fail=1; fi
+    # firstboot is the whole suite, with or without a stage asked for: no simulator on this line takes --stage
+    for spec in firstboot firstboot:http 'firstboot:generic (none)'; do
+      [ "$(spec_lines "$spec")" = "tools/simulate-firstboot.sh all" ] || { echo "land.sh --selftest: RED — '$spec' must run the whole firstboot suite, never --stage" >&2; fail=1; }
+    done
+    case "$(spec_lines tcstate:library)$(spec_lines ota:install)" in
+      'tools/simulate-tcstate.sh librarytools/simulate-ota.sh install') ;;
+      *) echo "land.sh --selftest: RED — tcstate:<scenario> and ota:<scenario> must name the simulator's own scenario" >&2; fail=1 ;; esac
+    # a failed suite's alone-rerun (the proof step's, and proof-rerun.sh's one answer): the scenarios a
+    # simulator takes, the whole suite for one that does not — a firstboot stage never reaches --stage
+    pr() { tools/dev/proof-rerun.sh "$@"; }
+    [ "$(pr firstboot 'tools/simulate-firstboot.sh all' 'generic (none)')" = "tools/simulate-firstboot.sh all" ] \
+      || { echo "land.sh --selftest: RED — a red firstboot stage must rerun the whole suite (its simulator has no --stage)" >&2; fail=1; }
+    [ "$(pr firstboot 'tools/simulate-firstboot.sh all')" = "tools/simulate-firstboot.sh all" ] || { echo "land.sh --selftest: RED — a red firstboot reruns whole" >&2; fail=1; }
+    [ "$(pr tcstate 'tools/simulate-tcstate.sh' connect library)" = "tools/simulate-tcstate.sh connect library" ] \
+      || { echo "land.sh --selftest: RED — a red tcstate reruns its failed scenarios alone" >&2; fail=1; }
+    [ "$(pr ota 'tools/simulate-ota.sh' install)" = "tools/simulate-ota.sh install" ] || { echo "land.sh --selftest: RED — a red ota reruns its failed scenario alone" >&2; fail=1; }
+    [ "$(pr tcstate 'tools/simulate-tcstate.sh')" = "tools/simulate-tcstate.sh" ] || { echo "land.sh --selftest: RED — a suite that named no scenario reruns whole" >&2; fail=1; }
+    [ "$(pr web 'node tools/simulate-web.mjs' x)" = "node tools/simulate-web.mjs" ] || { echo "land.sh --selftest: RED — a suite without scenarios reruns its own command" >&2; fail=1; }
+    # the failed stages of a suite's output, one per line, spaces kept — and never fatal: a red suite
+    # that names no failed RESULT line (the web suite answers with a JSON summary) once ended the proof
+    # step under set -e before that suite's rerun and before the next suite ran
+    [ "$(printf '%s\n' '{"total":392,"failed":2}' | pr --failed)" = "" ] || { echo "land.sh --selftest: RED — an output with no failed RESULT line has no failed stages" >&2; fail=1; }
+    ( set -euo pipefail; mapfile -t f < <(printf '%s\n' '{"total":392,"failed":2}' | pr --failed); [ "${#f[@]}" = 0 ] ) \
+      || { echo "land.sh --selftest: RED — reading a red suite's stages must not kill a caller under set -e" >&2; fail=1; }
+    [ "$(printf '%s\n' 'RESULT actions: pass=50 fail=2' 'RESULT library: pass=114 fail=0' | pr --failed)" = "actions" ] \
+      || { echo "land.sh --selftest: RED — the failed stages of a suite's output, one per line" >&2; fail=1; }
+    [ "$(printf '%s\n' 'RESULT generic (none): pass=79 fail=1' 'RESULT ota: pass=16 fail=1' | pr --failed)" = "$(printf '%s\n' 'generic (none)' 'ota')" ] \
+      || { echo "land.sh --selftest: RED — a stage name keeps its spaces and parentheses" >&2; fail=1; }
+    grep -q 'proof-rerun.sh --failed' tools/build-image.sh || { echo "land.sh --selftest: RED — the proof step must read a red suite's stages through tools/dev/proof-rerun.sh --failed" >&2; fail=1; }
+    grep -q 'tools/dev/proof-rerun.sh' tools/build-image.sh || { echo "land.sh --selftest: RED — the proof step must take its rerun command from tools/dev/proof-rerun.sh" >&2; fail=1; }
+    grep -q -- '--stage \$' tools/build-image.sh && { echo "land.sh --selftest: RED — the proof step passes --stage to a simulator: none on this line takes it" >&2; fail=1; }
     # the proof receipt's per-suite entry: the suite's exit code decides, counts are best-effort
     pc() { printf '%s' "$3" | tools/dev/proof-check.sh "$1" "$2" 0; }
     [ "$(pc web 1 '{"total": 377, "failed": 3}' | jq -r '.ok, .fail, .pass' | tr '\n' ' ')" = "false 3 374 " ] \
       || { echo "land.sh --selftest: RED — a JSON summary with failures: rc decides, counts parsed" >&2; fail=1; }
-    [ "$(pc tcstate 0 '== simulation: GREEN — 824 checks passed in 30 scenario(s)' | jq -r '.ok, .fail, .pass' | tr '\n' ' ')" = "true null 824 " ] \
+    [ "$(pc tcstate 0 '== simulation: GREEN — 824 checks passed in 30 scenario(s)' | jq -r '.ok, .fail, .pass' | tr '\n' ' ')" = "true 0 824 " ] \
       || { echo "land.sh --selftest: RED — a summary with no failed field must never be fatal" >&2; fail=1; }
     [ "$(pc ota 0 'RESULT ota: pass=257 fail=0' | jq -r '.ok, .pass, .fail' | tr '\n' ' ')" = "true 257 0 " ] \
       || { echo "land.sh --selftest: RED — RESULT counts" >&2; fail=1; }
@@ -91,11 +119,70 @@ case ${1:-} in
       || { echo "land.sh --selftest: RED — a suite that cannot be run is red, never skipped" >&2; fail=1; }
     [ "$(pc suite 1 'RESULT x: pass=9 fail=0' | jq -r .ok)" = "false" ] \
       || { echo "land.sh --selftest: RED — a non-zero rc is red whatever the counts say" >&2; fail=1; }
+    # the count is the suite's own word, never a sum over lines that repeat or nest other results
+    # (a sum once turned tcstate's 823 into 916 and a 29-check rerun into 122); the stage results a
+    # suite prints one per line, the indented ones too, are firstboot's best-effort count
+    [ "$(pc tcstate 1 '== first boot of the image with this overlay (simulate-firstboot.sh'"'"'s own checks): RESULT identity (rom): pass=93 fail=0
+RESULT connect: pass=28 fail=1
+== simulation: 1 failed check(s), 0 bad scenario(s) — 823 checks passed in 30 scenario(s)' | jq -r '.ok, .pass, .fail' | tr '\n' ' ')" = "false 823 1 " ] \
+      || { echo "land.sh --selftest: RED — the simulation summary is the count; a nested RESULT line is never added" >&2; fail=1; }
+    [ "$(pc tcstate 0 '== first boot of the image with this overlay (simulate-firstboot.sh'"'"'s own checks): RESULT identity (rom): pass=93 fail=0
+RESULT connect: pass=29 fail=0
+== simulation: GREEN — 29 checks passed in 1 scenario(s)' | jq -r '.pass, .fail' | tr '\n' ' ')" = "29 0 " ] \
+      || { echo "land.sh --selftest: RED — a one-scenario rerun counts its own checks only" >&2; fail=1; }
+    [ "$(pc firstboot 0 '== first boot: unit-A
+RESULT identity (rom): pass=93 fail=0
+  RESULT ownerlogin: pass=4 fail=0
+== simulation: GREEN' | jq -r '.pass, .fail' | tr '\n' ' ')" = "97 0 " ] \
+      || { echo "land.sh --selftest: RED — stage results, the indented ones too, are counted when the suite has no total" >&2; fail=1; }
+    # the receipt itself (tools/dev/proof-receipt.sh): assembled from the entries the proof loop
+    # recorded — valid JSON with tier, checks, ok, commit and every image's sha256 — and green only
+    # when every entry is. These are the two inputs the old inline writer got wrong: ANY green set
+    # of entries (under jq -n it read .checks, which is null: "Cannot iterate over null", and wrote
+    # nothing), and the finished receipt's own fields (it handed jq the body's PATH for its content).
+    RT=$(mkdir -p "$PWD/build" && mktemp -d "$PWD/build/selftest-proof-receipt.XXXXXX") || { echo "land.sh --selftest: RED — no scratch dir for the receipt cases" >&2; exit 1; }
+    RTID=202612211747
+    mkdir -p "$RT/tools" "$RT/images" "$RT/build/proof"
+    echo 'OPENWRT=25.12.6' > "$RT/tools/build-image.sh"
+    printf 'fixture image\n' > "$RT/images/travelcat-25.12.6-unit-generic-sysupgrade.bin"
+    pr() { tools/dev/proof-receipt.sh "$RT" "$RTID" "$@"; }
+    pr_entries() { printf '%s\n' "$@" > "$RT/build/proof/.$RTID.body.json.checks"; }
+    pr_entries '{"name":"firstboot","rc":0,"pass":659,"fail":0,"seconds":152,"ok":true,"decided":"first"}' \
+      '{"name":"tcstate","rc":0,"pass":823,"fail":0,"seconds":809,"ok":true,"first":{"rc":1,"pass":823,"fail":1},"rerun":{"rc":0,"pass":29,"fail":0,"seconds":48},"decided":"rerun"}'
+    if pr generic --proof-seconds 2110 >/dev/null; then
+      got=$(jq -c '{tier, ok, n: (.checks | length), decided: .checks[1].decided, commit, build_id, sha: .images.generic, proof_seconds}' "$RT/build/proof/$RTID.json" 2>/dev/null)
+      [ "$got" = "{\"tier\":\"full\",\"ok\":true,\"n\":2,\"decided\":\"rerun\",\"commit\":\"$(git rev-parse --short HEAD)\",\"build_id\":\"$RTID\",\"sha\":\"$(sha256sum "$RT/images/travelcat-25.12.6-unit-generic-sysupgrade.bin" | awk '{print $1}')\",\"proof_seconds\":2110}" ] \
+        || { echo "land.sh --selftest: RED — the receipt: tier, checks, ok, commit and the image sha256 (got: ${got:-not valid JSON})" >&2; fail=1; }
+      [ ! -e "$RT/build/proof/.$RTID.body.json.checks" ] \
+        || { echo "land.sh --selftest: RED — the entries a receipt was written from are consumed, not left to be assembled twice" >&2; fail=1; }
+    else
+      echo "land.sh --selftest: RED — a green set with a rerun-decided entry writes a green receipt" >&2; fail=1
+    fi
+    rm -f "$RT/build/proof/$RTID.json"
+    pr_entries '{"name":"ota","rc":0,"pass":296,"fail":0,"seconds":695,"ok":true}' '{"name":"e2e","rc":1,"pass":57,"fail":1,"seconds":171,"ok":false}'
+    if pr generic >/dev/null 2>&1 || [ -e "$RT/build/proof/$RTID.json" ]; then
+      echo "land.sh --selftest: RED — one not-ok entry: red, and no receipt written" >&2; fail=1; fi
+    pr_entries 'not a check entry'
+    if pr generic >/dev/null 2>&1 || [ -e "$RT/build/proof/$RTID.json" ]; then
+      echo "land.sh --selftest: RED — a line that is not a check entry refuses the receipt" >&2; fail=1; fi
+    pr_entries '{"name":"ota","rc":0,"pass":296,"fail":0,"seconds":695,"ok":true}'
+    [ "$(pr generic --completed 'assembled by hand' --proof-seconds 0 >/dev/null && jq -r '.ok, .completed, (.images | keys | join(","))' "$RT/build/proof/$RTID.json" | tr '\n' ' ')" = "true assembled by hand generic " ] \
+      || { echo "land.sh --selftest: RED — --completed is recorded; only the targets asked for are named" >&2; fail=1; }
+    rm -rf "$RT"
     if ! tools/dev/unit-lease.sh --selftest >/dev/null 2>&1; then
       echo "land.sh --selftest: RED — unit-lease --selftest" >&2; fail=1; fi
+    if ! out=$(tools/dev/cat.sh --selftest 2>&1); then   # its gate, its lease on every exit path, and the raw form: one request, one answer
+      echo "land.sh --selftest: RED — cat.sh --selftest: $(grep 'RED' <<<"$out" | head -1)" >&2; fail=1; fi
     if ! grep -q 'dev wifi list --rescan no' tools/dev/cat.sh || grep -q 'con show --active' tools/dev/cat.sh; then
       echo "land.sh --selftest: RED — cat.sh must compare the active SSID (the beacon), never a profile NAME" >&2; fail=1; fi
-    [ $fail = 0 ] && echo "land.sh --selftest: green — classification, firstboot --stage, the proof receipt's rc-decides rule, the exclusive lease, and the SSID-by-beacon rule"
+    # the release's flash step, against a stand-in unit (no router): a dry run that touches nothing, a bundle
+    # behind the store going through extras.install, a scan while the cat is away, ONE retry after a memory
+    # refusal, fail-closed on the wrong unit, red by name for no TLS key, DNS, the Channels tab
+    if ! out=$(tools/dev/flash-unit.sh --selftest 2>&1); then
+      echo "land.sh --selftest: RED — flash-unit --selftest: $(tail -1 <<<"$out")" >&2; printf '%s\n' "$out" | grep 'RED' >&2; fail=1; fi
+    if ! out=$(tools/dev/tv-shot.sh --selftest 2>&1); then
+      echo "land.sh --selftest: RED — tv-shot --selftest: $(tail -1 <<<"$out")" >&2; fail=1; fi
+    [ $fail = 0 ] && echo "land.sh --selftest: green — classification, firstboot whole, the alone-rerun's command, the proof receipt's rc-decides rule, counts and assembly, the exclusive lease, the SSID-by-beacon rule, and the release's flash step against a stand-in unit"
     exit $fail ;;
 esac
 

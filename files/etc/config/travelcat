@@ -7,9 +7,14 @@ config travelcat 'config'
 	option mac_policy 'stable-per-network'
 	# set to 1 by tc-api ?op=walkthrough.done; lives in uci (not tmpfs) so the
 	# walkthrough runs once per armed unit and survives reboots. A factory reset
-	# drops it with the rest of /etc/config; a PWA "reset to armed" must
-	# `uci delete travelcat.config.walkthrough_done` + commit (DESIGN §6).
+	# drops it with the rest of /etc/config (DESIGN §6).
 	option walkthrough_done '0'
+	# set to 1 by tc-api ?op=walkthrough.restart (hand-over: setup again at a new
+	# home). The flag stays 1 so the updater's "unfinished walkthrough" gate never
+	# skips the nightly pass on a cat waiting for its person; the engine publishes
+	# walkthrough_done=false while this is set, which is what the PWA and the
+	# first-run signpost (the portal probe pins) read. Cleared by walkthrough.done.
+	option walkthrough_show '0'
 # OTA (docs/OTA.md): ONE signed channel, checked nightly inside the quiet hour, settings kept.
 # ota_url is the channel's base; a signed manifest is the only thing that may move it.
 	option ota_auto '1'

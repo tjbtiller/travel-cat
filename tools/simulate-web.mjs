@@ -120,7 +120,7 @@ const dev = {
   mullvadPosts: 0, importPosts: 0, vpnConnectPosts: 0, vpnDisconnectPosts: 0, vpnForgetPosts: 0,
   mullvadError: '', importError: '', blocklistEngineError: '',
   mullvadDelayMs: 650, importDelayMs: 450,
-  adminGranted: false, adminRequests: 0, tierAdminError: 0, tierPosts: 0,
+  adminGranted: false, adminRequests: 0, tierAdminError: 0, tierPosts: 0, restartPosts: 0, restartDelayMs: 500,
   otaCheckPosts: 0, otaInstallPosts: 0, otaAutoPosts: 0, otaInstallError: 0, otaEngineDrops: false, opsPosted: [],
   ledPosts: 0, ledDelayMs: 0,
   wifiPasswordPosts: 0, wifiClearPosts: 0, wifiFailures: 0, wifiEngineDelayMs: 500,
@@ -157,7 +157,7 @@ function resetDev(over = {}) {
     mullvadPosts: 0, importPosts: 0, vpnConnectPosts: 0, vpnDisconnectPosts: 0, vpnForgetPosts: 0,
     mullvadError: '', importError: '', blocklistEngineError: '',
     mullvadDelayMs: 650, importDelayMs: 450,
-    adminGranted: false, adminRequests: 0, tierAdminError: 0, tierPosts: 0,
+    adminGranted: false, adminRequests: 0, tierAdminError: 0, tierPosts: 0, restartPosts: 0, restartDelayMs: 500,
     otaCheckPosts: 0, otaInstallPosts: 0, otaAutoPosts: 0, otaInstallError: 0, otaEngineDrops: false, opsPosted: [],
     ledPosts: 0, ledDelayMs: 0,
     wifiPasswordPosts: 0, wifiClearPosts: 0, wifiFailures: 0, wifiEngineDelayMs: 500,
@@ -353,6 +353,25 @@ const server = http.createServer((req, res) => {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end('{"ok":true,"queued":true}');
         later(dev.doneDelayMs, () => { dev.state.walkthrough_done = true; });
+        return;
+      }
+      if (op === 'walkthrough.restart') {   // the tc-api gate stands in here too: no grant, refused
+        dev.restartPosts++;
+        if (!dev.adminGranted) {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end('{"error":"admin","hint":"flip the side switch (60s)"}');
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{"ok":true,"queued":true}');
+        if (dev.engineDrops) return;   // the engine drops an action it finds no grant for
+        later(dev.restartDelayMs, () => {
+          const s = dev.state;
+          s.walkthrough_done = false; s.uplink_ssid = null; s.state = 'OFFLINE'; s.joining = null;
+          s.saved_networks = [];
+          s.networks = (s.networks || []).map((n) => ({ ...n, current: false, saved: false, trusted: false }));
+          syncTrustState(s);
+        });
         return;
       }
       if (op === 'network.join') {
@@ -1185,6 +1204,53 @@ try {
   ck('transient poll loss + join retry → Connected when uplink really up', online && dev.state.uplink_ssid === 'CoffeeShop_Free', `state=${JSON.stringify({ state: dev.state.state, uplink: dev.state.uplink_ssid, joining: dev.state.joining })}`);
   ck('home shows the joined network', await chrome.ev(`document.querySelector('#row-net-value').textContent === 'CoffeeShop_Free'`));
 
+  /* B2. WPA3: a WPA3-only network joins through the same picker and the same sentence. The app
+   * promises no Wi-Fi version anywhere (the engine picks sae from the scan list — the tcstate
+   * wpa3 scenario proves the join's uci); the sheet's one sentence is what can happen. */
+  resetDev({
+    walkthrough_done: true, state: 'OFFLINE', uplink_ssid: null, joining: null,
+    networks: [
+      { ssid: 'WPA3 Only Home', bars: 4, locked: true, sae: true, psk: false },
+      { ssid: 'HomeMix', bars: 3, locked: true, sae: true, psk: true },
+      { ssid: 'OldTrusty', bars: 2, locked: true, sae: false, psk: true },
+    ],
+  });
+  dev.joinDelayMs = 0;
+  await chrome.goto('/travelcat/#networks');
+  await chrome.ev(`localStorage.clear(); sessionStorage.clear()`);
+  await chrome.goto('/travelcat/#networks');
+  ck('wpa3 picker lists all three kinds', await chrome.waitFor(`document.querySelectorAll('#net-list button').length === 3`, 3000));
+  await chrome.ev(`document.querySelectorAll('#net-list button')[0].click()`);
+  ck('a WPA3-only network opens the ordinary password sheet', await chrome.waitFor(`document.querySelector('#sheet-title').textContent === 'Join “WPA3 Only Home”'`, 2500), await chrome.ev(`document.querySelector('#sheet-title').textContent`));
+  const pskCopy = await chrome.ev(`document.querySelector('#sheet-body').innerText.replace(/\\s+/g, ' ')`);
+  ck('the password sheet says what can happen — no Wi-Fi version promised or blamed', pskCopy.includes('This network needs a password. Travel Cat keeps it on the router only — never online.') && !/WPA/.test(pskCopy), pskCopy);
+  await chrome.ev(`document.querySelector('#psk-input').value = 'new-home-psk-1'`);
+  await chrome.ev(`document.querySelector('#sheet-actions .btn-primary').click()`);
+  ck('a WPA3-only network joins, end to end', await chrome.waitFor(`document.querySelector('#status-title').textContent === 'Online'`, 6000) && dev.state.uplink_ssid === 'WPA3 Only Home', JSON.stringify({ state: dev.state.state, uplink: dev.state.uplink_ssid }));
+  const joinSsid = async (name) => {
+    await sleep(250);   // let the previous join's polls settle before re-rendering the picker
+    await chrome.goto('/travelcat/#networks');
+    let idx = -1;   // waitFor answers booleans: the row's index comes from ev, polled here
+    for (let i = 0; i < 20 && idx < 0; i++) {
+      idx = Number(await chrome.ev(`(Array.from(document.querySelectorAll('#net-list button')).findIndex((b) => b.querySelector('.net-name').textContent === ${JSON.stringify(name)}))`));
+      if (!(idx >= 0)) await sleep(150);
+    }
+    if (!(idx >= 0)) return `no row for ${name}`;
+    await chrome.ev(`document.querySelectorAll('#net-list button')[${idx}].click()`);
+    const sheet = await chrome.waitFor(`document.querySelector('#sheet-title').textContent === ${JSON.stringify(`Join “${name}”`)}`, 3000);
+    if (!sheet) return `no sheet for ${name}: ${await chrome.ev(`document.querySelector('#sheet-title').textContent`)}`;
+    await chrome.ev(`document.querySelector('#psk-input').value = 'a-typical-psk'`);
+    await chrome.ev(`document.querySelector('#sheet-actions .btn-primary').click()`);
+    const up = await chrome.waitFor(`document.querySelector('#status-title').textContent === 'Online'`, 6000);
+    if (!up) return `never Online for ${name}: state=${dev.state.state} joining=${dev.state.joining}`;
+    for (let i = 0; i < 30 && dev.state.uplink_ssid !== name; i++) await sleep(100);   // the Online pill may predate the uplink's own name
+    return dev.state.uplink_ssid === name ? true : `uplink=${dev.state.uplink_ssid}`;
+  };
+  const mixJoin = await joinSsid('HomeMix');
+  ck('a transition-mode (WPA2+WPA3) network joins as before', mixJoin === true, String(mixJoin));
+  const oldJoin = await joinSsid('OldTrusty');
+  ck('a WPA2 network joins as before', oldJoin === true, String(oldJoin));
+
   /* C. status poll reflects uplink truth within ~2 s (foreground poll 1.5 s) */
   resetDev({ walkthrough_done: true, state: 'OFFLINE', uplink_ssid: null, joining: null });
   await chrome.goto('/travelcat/#home');
@@ -1611,6 +1677,66 @@ try {
   dev.adminGranted = true;
   ck('…and the next flip switches for real', await chrome.waitFor(`document.querySelector('#sheet-backdrop').hidden && !document.querySelector('#settings-advanced').hidden`, 7000, 100) && dev.tierPosts === 2 && dev.state.tier === 'advanced', JSON.stringify({ posts: dev.tierPosts, tier: dev.state.tier }));
 
+  /* Hand-over: Set up again (Advanced, side-slider gated). The walkthrough opens again from the
+   * start, pre-filled; the saved uplink is forgotten; identity, extras, Live TV, Library, TLS pair
+   * and the update channel all stay — read before and after, field by field. */
+  const handoverState = () => resetDev({
+    walkthrough_done: true, state: 'ONLINE', uplink_ssid: 'HomeNet', tier: 'advanced',
+    family_name: 'The Millers', dns_profile: 'quad9', wifi_password_set: true, wifi_password_rev: 3,
+    networks: [{ ssid: 'HomeNet', bars: 4, locked: true }],
+    saved_networks: [{ ssid: 'HomeNet', trusted: true, current: true }],
+    admin: { unlocked: false, seconds_left: 0 },
+  });
+  const keptFields = (s) => JSON.stringify({
+    cat: s.cat, display_name: s.display_name, hostname: s.hostname, family_name: s.family_name,
+    dns_profile: s.dns_profile, wifi_password_set: s.wifi_password_set, wifi_password_rev: s.wifi_password_rev, tier: s.tier,
+    ota: { channel: s.ota.channel, current: s.ota.current, auto: s.ota.auto },
+    extroot: { configured: s.storage.extroot.configured, active: s.storage.extroot.active },
+    library: { mode: s.storage.library.mode, files: s.storage.library.files, password_set: s.storage.library.password_set },
+  });
+  handoverState();
+  const keptBefore = keptFields(dev.state);   // read before: what the recipient must inherit
+  await chrome.goto('/travelcat/#settings');
+  await chrome.ev(`localStorage.clear(); sessionStorage.clear()`);
+  await chrome.goto('/travelcat/#settings');
+  ck('Advanced shows the Set up again row', await chrome.waitFor(`!!document.querySelector('#row-setup-again')`, 2000));
+  await chrome.ev(`document.querySelector('#row-setup-again').click()`);
+  const sheetCopy = await chrome.waitFor(`!document.querySelector('#sheet-backdrop').hidden && document.querySelector('#sheet-title').textContent === 'Set up again'`, 2500);
+  const copy = await chrome.ev(`document.querySelector('#sheet-body').innerText.replace(/\\s+/g, ' ')`);
+  ck('the confirmation says in plain words what stays and what the recipient does',
+    /forgets the Wi-Fi network it joins/.test(copy) && /first-run guide opens again/.test(copy)
+    && /picks their own Wi-Fi/.test(copy) && /Everything else stays/.test(copy)
+    && /extras and Live TV/.test(copy) && /Library on its USB stick/.test(copy) && /automatic updates/.test(copy)
+    && /filled in/.test(copy), copy);
+  // refused: no grant — the sheet waits, nothing is posted, nothing changes
+  await sleep(900);
+  ck('without the grant nothing is posted and nothing changed', dev.restartPosts === 0 && dev.state.walkthrough_done === true && dev.state.uplink_ssid === 'HomeNet', JSON.stringify({ posts: dev.restartPosts }));
+  await chrome.ev(`document.querySelector('#sheet-actions .btn-ghost').click()`);   // Cancel
+  await chrome.waitFor(`document.querySelector('#sheet-backdrop').hidden`, 2000);
+  // the grant is live but the engine drops it: said in plain words, the sheet waits for the next flip
+  handoverState();
+  dev.engineDrops = true;
+  await chrome.goto('/travelcat/#settings');
+  await chrome.ev(`document.querySelector('#row-setup-again').click()`);
+  await chrome.waitFor(`document.querySelector('#sheet-title').textContent === 'Set up again'`, 2000);
+  dev.adminGranted = true;
+  dev.state.admin = { unlocked: true, seconds_left: 60 };
+  ck('queued is not done: the sheet holds at “Unlocked — setting up again…”', await chrome.waitFor(`document.querySelector('#admin-wait').textContent === 'Unlocked — setting up again…' && !document.querySelector('#sheet-backdrop').hidden`, 4000, 50) && dev.restartPosts === 1, JSON.stringify({ posts: dev.restartPosts, wait: await chrome.ev(`document.querySelector('#admin-wait').textContent`) }));
+  dev.adminGranted = false;   // the slider went back: nothing is granted by the time the engine looks
+  ck('…and when the engine never takes it, the sheet says so and waits for the next flip', await chrome.waitFor(`!document.querySelector('#sheet-error').hidden && document.querySelector('#sheet-error').textContent.includes('went back before Travel Cat could set it up') && document.querySelector('#admin-wait').textContent === 'Flip the side switch again to retry.'`, 12000, 100), await chrome.ev(`document.querySelector('#sheet-error').textContent`));
+  // the next flip: the sheet's retry loop is already waiting for the switch again (the error branch
+  // re-armed it — no button to press) — the engine takes it this time: uplink gone, everything
+  // kept, guide opens by itself, pre-filled
+  dev.engineDrops = false;
+  dev.adminGranted = true;
+  dev.state.admin = { unlocked: true, seconds_left: 60 };
+  const opened = await chrome.waitFor(`!document.querySelector('#walkthrough').hidden`, 12000, 100);
+  ck('after the grant: the first-run guide opens by itself, from the start', opened && await chrome.ev(`!document.querySelector('.wt-step[data-step="0"]').hidden`), JSON.stringify({ posts: dev.restartPosts }));
+  ck('the cat is offline with no uplink: the Wi-Fi step is the one that needs input', dev.state.state === 'OFFLINE' && dev.state.uplink_ssid === null && dev.state.joining === null && (dev.state.saved_networks || []).length === 0, JSON.stringify({ state: dev.state.state, uplink: dev.state.uplink_ssid, saved: dev.state.saved_networks }));
+  ck('the guide is pre-filled with what the family chose (name, internet helper)', await chrome.ev(`document.querySelector('#wt-family').value`) === 'The Millers' && await chrome.waitFor(`document.querySelector('#wt-dns-list input[value="quad9"]').checked === true`, 3000, 100), JSON.stringify({ name: await chrome.ev(`document.querySelector('#wt-family').value`), quad9: await chrome.ev(`document.querySelector('#wt-dns-list input[value="quad9"]').checked`) }));
+  const keptAfter = keptFields(dev.state);   // read after: the same fields, byte for byte
+  ck('every kept thing is still there (identity, AP security, extras/storage, Library, update channel)', keptAfter === keptBefore, `before=${keptBefore} after=${keptAfter}`);
+
   const noSwitch = (text) => !/switch|unlock/i.test(text);
 
   /* Software update is the firmware's own update — tc-ota through ota.check / ota.install / ota.auto — and no side
@@ -1788,6 +1914,9 @@ try {
   ck('storage formatting → reboot_required: Restart Travel Cat offered', await chrome.waitFor(`document.querySelector('#sheet-title').textContent === 'Restart to turn on extras' && document.querySelector('#sheet-body').innerText.includes('Travel Cat will restart to finish') && document.querySelector('#storage-restart').textContent === 'Restart Travel Cat'`, 5000), await chrome.ev(`document.querySelector('#sheet-title').textContent`));
   ck('storage reboot_required: settings row and home chip prompt restart', await chrome.ev(`document.querySelector('#storage-label').textContent === 'Restart to turn on extras' && !document.querySelector('#storage-banner').hidden && document.querySelector('#storage-banner-title').textContent === 'Restart to turn on extras'`), await chrome.ev(`document.querySelector('#storage-banner').innerText`));
   await chrome.ev(`document.querySelector('#storage-restart').click()`);
+  // the reboot POST is async and the box can be busy: wait on the post within a budget, never
+  // count it at one instant (a loaded box once turned this into a false red)
+  for (let i = 0; i < 40 && dev.rebootPosts < 1; i++) await sleep(100);
   ck('storage restart uses existing reboot op and returns home', await chrome.waitFor(`location.hash === '#home' && document.querySelector('#status-title').textContent === 'Back in a moment' && document.querySelector('#pill-text').textContent === 'Restarting…'`, 4000) && dev.rebootPosts === 1, JSON.stringify({ posts: dev.rebootPosts }));
 
   // The engine drops a queued format without a word when the switch goes back before it looks: the
@@ -1869,6 +1998,7 @@ try {
   await chrome.goto('/travelcat/#settings');
   ck('storage degraded: loud restart banner on every screen', await chrome.waitFor(`!document.querySelector('#degraded-banner').hidden && document.querySelector('#degraded-banner').getAttribute('role') === 'alert' && document.querySelector('#degraded-banner-title').textContent === 'Travel Cat needs a restart' && document.querySelector('#degraded-banner-sub').textContent.includes('USB storage was removed') && document.querySelector('#degraded-restart').textContent === 'Restart Travel Cat' && document.querySelector('#storage-label').textContent === 'Travel Cat needs a restart' && document.querySelector('#row-storage').dataset.tone === 'error'`, 3000), await chrome.ev(`document.querySelector('#degraded-banner').innerText`));
   await chrome.ev(`document.querySelector('#degraded-restart').click()`);
+  for (let i = 0; i < 40 && dev.rebootPosts < 1; i++) await sleep(100);   // wait on the post, as above
   ck('storage degraded: restart button posts reboot', await chrome.waitFor(`location.hash === '#home'`, 3000) && dev.rebootPosts === 1, JSON.stringify({ posts: dev.rebootPosts }));
   resetDev({ walkthrough_done: true, state: 'ONLINE', uplink_ssid: 'HomeNet', storage: activeStorage() });
   await chrome.goto('/travelcat/#settings');

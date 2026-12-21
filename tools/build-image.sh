@@ -252,14 +252,16 @@ cat "$OUT/SHA256SUMS"
 # comes through here: edit -> tools/dev/push.sh, land -> tools/dev/land.sh; only a release builds.
 if [ "${NO_PROOF:-0}" != 1 ]; then
   mkdir -p build/proof
-  proof=build/proof/$BUILD_ID.json
   body=build/proof/.$BUILD_ID.body.json
   echo "== full matrix on the built images (one proof: build/proof/$BUILD_ID.json)"
   t_proof=$SECONDS
   if [ -x tools/dev/verify.sh ]; then
     # the tiered verifier's full tier (perf/sim-fast's slot wrapper parallelizes inside); the
-    # artifact is the HEAD tree, so the receipt names it rather than "the last commit"
+    # artifact is the HEAD tree, so the receipt names it rather than "the last commit". It writes
+    # the check entries; the receipt around them is assembled below, as for the direct suites.
     tools/dev/verify.sh --full --base "$(git rev-parse HEAD)" --head "$(git rev-parse HEAD)" --receipt "$body"
+    jq -c '.checks[]' "$body" > "$body.checks"
+    rm -f "$body"
   else
     # the suites directly, behind one flock, until perf/sim-fast lands
     # per-suite lock, taken with --close: the suite and its guests NEVER inherit the lock's
@@ -286,13 +288,12 @@ if [ "${NO_PROOF:-0}" != 1 ]; then
         # lines name them; a suite without RESULT lines reruns whole), never the whole matrix —
         # the rerun decides, and the receipt records both attempts. The suite list continues:
         # every suite runs, every red is reported.
-        scens=$(printf '%s\n' "$out" | grep -E '^RESULT [^:]+: .*fail=[1-9]' | sed -E 's/^RESULT ([^:]+):.*/\1/' | tr '\n' ' ')
-        case $name in
-          tcstate|ota) rc_cmd="tools/simulate-$name.sh $scens" ;;
-          firstboot) rc_cmd="tools/simulate-firstboot.sh --stage $scens" ;;
-          *) rc_cmd=$cmd ;;
-        esac
-        echo "== $name red (rc $rc) — one rerun of: ${scens:-the whole suite}"
+        # WHICH stages failed, and WHICH a simulator takes, is tools/dev/proof-rerun.sh's one answer (its
+        # extraction is never fatal: a red suite that names no RESULT line once ended this step under set -e)
+        mapfile -t failed < <(tools/dev/proof-rerun.sh --failed <<<"$out")
+        rc_cmd=$(tools/dev/proof-rerun.sh "$name" "$cmd" ${failed[@]+"${failed[@]}"})
+        case $name in firstboot) what="the whole suite (stages: ${failed[*]:-none} — a firstboot stage cannot be rerun alone)" ;; *) what="${failed[*]:-the whole suite}" ;; esac
+        echo "== $name red (rc $rc) — one rerun of: $what"
         t_r=$SECONDS; rc=0
         out=$($rc_cmd 2>&1 </dev/null) || rc=$?
         printf '%s\n' "$out" > "build/proof-logs/$BUILD_ID/$name.2.log"; tail -3 "build/proof-logs/$BUILD_ID/$name.2.log"
@@ -303,20 +304,11 @@ if [ "${NO_PROOF:-0}" != 1 ]; then
       printf '%s\n' "$entry" >> "$body.checks"
       [ "$rc" -eq 0 ] || echo "FULL MATRIX RED on $name (rc $rc, rerun also red) — logs: build/proof-logs/$BUILD_ID/$name.{1,2}.log" >&2
     done
-    jq -n --argjson checks "$(jq -s . "$body.checks")" \
-      '{tier: "full", checks: $checks, ok: (all(.checks[]; .ok))}' > "$body"
-    jq -e '.ok == true' "$body" >/dev/null || { echo "FULL MATRIX RED — see build/proof-logs/$BUILD_ID/ ; no proof written" >&2; exit 1; }
-    rm -f "$body.checks"
   fi
-  imgs=$(jq -n '{}')
-  for t in $list; do
-    imgs=$(jq -cn --argjson o "$imgs" --arg k "$t" --arg v "$(sha256sum "$OUT/travelcat-$OPENWRT-unit-$t-sysupgrade.bin" | awk '{print $1}')" \
-      '$o + {($k): $v}')
-  done
-  jq -cn --argjson v "$body" --arg id "$BUILD_ID" --arg c "$(git rev-parse --short HEAD 2>/dev/null || echo unknown)" \
-    --argjson imgs "$imgs" --argjson secs "$((SECONDS - t_proof))" \
-    '$v + {build_id: $id, commit: $c, images: $imgs, proof_seconds: $secs}' > "$proof.tmp"
-  mv -f "$proof.tmp" "$proof"
-  rm -f "$body"
-  echo "== proof green: $proof ($((SECONDS - t_proof))s)"
+  # the receipt around those entries — tier, ok (every suite's exit code was 0, a red suite after
+  # its scenario rerun included), build id, commit, every built image's sha256 — is assembled in
+  # ONE place, on the entries as recorded; a red set writes none and stops the build there
+  read -r -a proof_targets <<< "$list"
+  tools/dev/proof-receipt.sh "$PWD" "$BUILD_ID" --proof-seconds "$((SECONDS - t_proof))" "${proof_targets[@]}"
+  echo "== proof green: build/proof/$BUILD_ID.json ($((SECONDS - t_proof))s)"
 fi

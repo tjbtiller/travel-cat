@@ -1,0 +1,16 @@
+#!/bin/sh
+# 65-travelcat-portal — the OS captive-portal probes on EVERY image, identity or not (DESIGN §6).
+# While first-run is pending and there is no uplink, tc-state pins the probe hostnames to the cat,
+# and these CGI paths answer each probe with the 302 that makes the OS show its sign-in prompt,
+# landing on http://travel.cat/ — the stubs live in /www. A unit with no identity is always
+# waiting for setup, exactly when a phone joining its Wi-Fi needs the prompt, so this must not
+# sit behind 60-travelcat-identity's identity gate. Stock uhttpd keeps cgi_prefix as ONE option
+# ('/cgi-bin'), and add_list cannot grow an option: the record comes out whole — either shape —
+# and is rebuilt as the list the probes need. That rebuild is also what makes this script
+# idempotent across keep-settings upgrades, and a unit with identity is rebuilt once here and
+# never by 60-travelcat-identity.
+uci -q delete uhttpd.main.cgi_prefix
+for p in /cgi-bin /generate_204 /gen_204 /hotspot-detect.html /connecttest.txt /ncsi.txt /success.txt /canonical.html; do
+	uci add_list "uhttpd.main.cgi_prefix=$p"
+done
+uci commit uhttpd

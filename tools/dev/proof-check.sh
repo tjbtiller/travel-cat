@@ -14,19 +14,37 @@
 name=${1:?name} rc=${2:?rc} secs=${3:-0}
 out=$(cat)
 pass='' fail='' n=''
-for n in $(printf '%s\n' "$out" | grep -o -E 'pass=[0-9]+' | grep -o -E '[0-9]+'); do pass=$(( ${pass:-0} + n )); done
-for n in $(printf '%s\n' "$out" | grep -o -E 'fail=[0-9]+' | grep -o -E '[0-9]+'); do fail=$(( ${fail:-0} + n )); done
-if [ -z "$fail" ]; then   # the web suite's JSON summary: {"total": N, "failed": M}
-  n=$(printf '%s\n' "$out" | grep -o -E '"failed": *[0-9]+' | grep -o -E '[0-9]+' | tail -1)
-  if [ -n "$n" ]; then
-    fail=$n
-    t=$(printf '%s\n' "$out" | grep -o -E '"total": *[0-9]+' | grep -o -E '[0-9]+' | tail -1)
-    [ -n "$t" ] && pass=$(( t - n ))
+# WHERE the counts come from, in this order — the suite's own words, never a sum over lines that
+# repeat or nest other results (a sum once counted the first-boot RESULT a suite prints in its
+# staging header, and every per-scenario line plus the suite's total, on top of the total):
+#  1. the simulation summary: "— 823 checks passed in 30 scenario(s)", with its failed count when
+#     there is one ("1 failed check(s), 0 bad scenario(s) — …"); none failed = 0
+#  2. the suite's own TOTAL line: "RESULT ota: pass=296 fail=0" (named for the suite itself)
+#  3. the web suite's JSON summary: {"total": 377, "failed": 0}
+#  4. the stage results a suite prints one per line ("  RESULT ownerlogin: pass=4 fail=0"): a sum —
+#     firstboot has no total line; this is its best-effort count
+#  5. nothing: null
+n=$(printf '%s\n' "$out" | grep -o -E '[0-9]+ checks? passed' | grep -o -E '[0-9]+' | tail -1)
+if [ -n "$n" ]; then
+  pass=$n fail=0
+  n=$(printf '%s\n' "$out" | grep -o -E '[0-9]+ failed checks?' | tail -1)
+  [ -n "$n" ] && fail=${n%% *}
+else
+  own=$(printf '%s\n' "$out" | grep -o -E "^RESULT ${name}: pass=[0-9]+ fail=[0-9]+" | tail -1)
+  if [ -n "$own" ]; then
+    pass=${own##*pass=}; pass=${pass%% *}
+    fail=${own##*fail=}
+  else
+    n=$(printf '%s\n' "$out" | grep -o -E '"failed": *[0-9]+' | grep -o -E '[0-9]+' | tail -1)
+    if [ -n "$n" ]; then
+      fail=$n
+      t=$(printf '%s\n' "$out" | grep -o -E '"total": *[0-9]+' | grep -o -E '[0-9]+' | tail -1)
+      [ -n "$t" ] && pass=$(( t - n ))
+    else
+      for n in $(printf '%s\n' "$out" | grep -E '^[[:space:]]*RESULT [^:]*: pass=[0-9]+ fail=[0-9]+' | grep -o -E 'pass=[0-9]+' | grep -o -E '[0-9]+'); do pass=$(( ${pass:-0} + n )); done
+      for n in $(printf '%s\n' "$out" | grep -E '^[[:space:]]*RESULT [^:]*: pass=[0-9]+ fail=[0-9]+' | grep -o -E 'fail=[0-9]+' | grep -o -E '[0-9]+'); do fail=$(( ${fail:-0} + n )); done
+    fi
   fi
-fi
-if [ -z "$pass" ]; then   # the tcstate summary: "— 824 checks passed in 30 scenario(s)"
-  n=$(printf '%s\n' "$out" | grep -o -E '[0-9]+ checks? passed' | grep -o -E '^[0-9]+' | tail -1)
-  [ -n "$n" ] && pass=$n
 fi
 ok=false; [ "$rc" -eq 0 ] && ok=true
 jq -cn --arg n "$name" --argjson rc "$rc" --argjson p "${pass:-null}" --argjson f "${fail:-null}" \

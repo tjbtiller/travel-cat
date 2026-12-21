@@ -9,21 +9,32 @@ every landing, the full matrix exactly once per shipped artifact.
 |---|---|---|
 | edit → router | `tools/dev/push.sh [--wait N] <paths…>` | copies `files/`+`web/` paths to **unit B** over SSH, restarts only the owning service, smokes `op=state` + the service, stamps drift on the router (seconds, not hours) |
 | land | `tools/dev/land.sh` | rebase onto `feat/open-wifi` → `tools/dev/verify.sh` (the tier for the diff) → merge gate → fast-forward `feat/open-wifi` + `main` → push to `lan` → QC evidence restamps itself → receipt. No director round trip. Never force. |
-| release | `tools/dev/release.sh [--dry-run] [--channel stable\|beta] [--notes "…"]` | build → full proof on the images (`build/proof/<build-id>.json`, once) → publish (consumes the receipt; no suites re-run) → GitHub snapshot (`~/tools/travelcat-gh-push.sh`) → flash B then A by API (`cat.sh`; each: build id, identity, a Live TV segment, the Library) → summary |
+| release | `tools/dev/release.sh [--dry-run] [--channel stable\|beta] [--notes "…"]` | build → full proof on the images (`build/proof/<build-id>.json`, once) → publish (consumes the receipt; no suites re-run) → GitHub snapshot (`~/tools/travelcat-gh-push.sh`) → flash B then A by API (`cat.sh`; `tools/dev/flash-unit.sh`: TV bundle current, restart, install, one retry, the channel list back, the full verification list) → summary |
 
 The release is two steps: `tools/dev/release.sh build-prove`, then `tools/dev/release.sh
 publish` (no argument runs both). The stop between them is where a lane waits on another
 lane's on-unit proof of the built image — nothing is published until `publish` runs. Per
-unit (B first, then A) the flash step confirms the TV bundle is current (the unit's own
-`extras.check` restores what a firmware update removed), restarts the unit through its API,
-installs by API, retries once after another restart if refused for memory, then verifies the
-list: build id, identity, TV bundle current + a Live TV segment, the Library.
+unit (B first, then A) the flash step is `tools/dev/flash-unit.sh`, and `--dry-run` prints
+its whole plan: the TV bundle brought to the store's current (the unit's own `extras.check`
+first; `extras.install` when the bundle is installed but behind — the check restores what a
+firmware update removed and does not upgrade), a restart through the unit's API, the install
+by API with one restart-and-retry after a memory refusal, the wait for the TV bundle and the
+channel list to come back (about seven minutes after boot), then the list: build id,
+identity and own Wi-Fi, the updater, the Library, the app on http and https, TV version,
+channels and guide rows, a Live TV segment, the pause request, name resolution, and the
+Channels tab in one screenshot. Every red names the unit and the check. The step waits for
+this PC to be attached to the unit again after every restart, asking NetworkManager for a
+scan each round (it auto-joins the other unit's network meanwhile). `land.sh --selftest`
+runs it against a stand-in unit.
 
 Router access always goes through `tools/dev/cat.sh <A|B> <op> [--data json]`: it takes the
 unit's lease (`tools/dev/unit-lease.sh`), switches this PC's Wi-Fi to that unit's SSID,
 asserts SSID + the cat's own name against `identities/unit-<unit>.json`, and fails closed on
-any mismatch. Hot-push to unit B is a standing order; **unit A is never hot-pushed** — it only
-sees released, proven images.
+any mismatch. A hot-push goes through `tools/dev/push.sh`, which holds unit B's lease for the
+whole push and asserts the active SSID and the cat's name before its first write and again
+before each later write (each service restart, the drift stamp), failing closed the same way.
+Hot-push to unit B is a standing order; **unit A is never hot-pushed** — it only sees released,
+proven images.
 
 ## Tiers — verify what changed, prove the artifact once
 
@@ -47,13 +58,19 @@ quiet PC.
 
 - Work in your own worktree; land with `tools/dev/land.sh`.
 - Take the unit lease (`unit-lease.sh acquire B`); queue on it instead of ending your turn.
-  The lease is for SHORT critical sections only — one `cat.sh` request, one `push.sh` run,
+  The lease is for SHORT critical sections only — one `cat.sh` request, one `push.sh` run
+  (push.sh takes it for the whole push, assertion included),
   one release step — and never outlives `TC_LEASE_TTL` (300s default). Never held across a
   measurement, a bench session or a simulator; long bench work takes explicit
-  acquire/release pairs around each section and says so in its report. A forgotten lease
-  frees itself; the sims never touch it (`tools/dev/check-sim-no-lease.sh` gates that).
+  acquire/release pairs around each section and says so in its report. The lease belongs to the
+  process that took it: once that process is gone the holder ends within a second or two and
+  `TC_LEASE_TTL` is only the hard stop — `cat.sh` releases on every exit path, and a bench
+  section's acquire/release pair is taken from one shell that stays alive for it; the sims
+  never touch the lease (`tools/dev/check-sim-no-lease.sh` gates that).
 - Restart a router service by API or through `push.sh` (it restarts only the owning service).
-- Hot-push to **unit B** with `push.sh`; smoke with `cat.sh B state`.
+- Hot-push to **unit B** with `push.sh`: it refuses unless this PC is on unit B's Wi-Fi and the
+  cat answers as unit B, before anything is written — if this PC is on unit A, `cat.sh B state`
+  attaches it to B first. Then smoke with `cat.sh B state`.
 - Re-import a playlist on unit B.
 - Flash both routers by API (`release.sh`, or `cat.sh <A|B> ota.install`) after a **green proof
   receipt**.
@@ -109,16 +126,19 @@ server's bookkeeping numbers (0x4000_0000-ish), not OS pids. Five-line repro:
 ```sh
 bash -c 'echo $$; awk "{print \$1}" /proc/self/stat; echo $PPID
          awk "/^PPid:/{print \$2}" /proc/self/status'
-#        $$ and $PPID print 0x4000_0000-range numbers; /proc prints the real pids.
+#        $$ and $PPID print 0x4000_0000-range numbers; /proc/self prints the SESSION's pid
+#        (omp's own), not the script's; /proc/<pid> is real.
 ```
 
 A script that records `$$` to a pid file, liveness-checks a holder with `kill -0 $$`-derived
 pids, or compares `$PPID` against a recorded pid will silently misjudge: the pids never
 exist, so "the holder died" and "the client died" can both read false while nothing runs —
 or a pid REUSE makes a stranger match. The rule: never trust `$$`, `$PPID`, or `kill -0` on
-them for liveness in a script that may run from a lane shell. Take real pids from `/proc`
-(`awk '{print $1}' /proc/self/stat`, `awk '/^PPid:/{print $2}' /proc/self/status`) or hold
-locks by open fd (`flock 9` — the kernel frees the lock at process death, no pid needed),
-and cap every hold with a TTL. `$!` of a background spawn IS a real pid. In `tools/dev/`
-this is handled in `unit-lease.sh` (`real_pid`/`real_ppid`); `land.sh` and `release.sh`
-hold their gates by fd, no pids at all.
+them for liveness in a script that may run from a lane shell. `/proc/self` is no better
+there. Read other processes from `/proc/<pid>` (a parent from `status`, a start time from
+`stat`, both real); a script that must know ITSELF finds its pid by a nonce in its own
+cmdline (`unit-lease.sh`, `self_pid`). Or hold locks by open fd (`flock 9` — the kernel
+frees the lock at process death, no pid needed), and cap every hold with a TTL. `$!` of a
+background spawn IS a real pid. In `tools/dev/` this is handled in `unit-lease.sh`
+(`self_pid`/`ppid_of`/`proc_state`); `land.sh` and `release.sh` hold their gates by fd, no
+pids at all.
