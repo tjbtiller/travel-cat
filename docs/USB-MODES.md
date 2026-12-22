@@ -58,7 +58,7 @@ Legend for the last three columns: **shipped** = include in the default image;
 | 4a | **Media stick → DLNA** | `kmod-usb-storage` (+ `kmod-usb-storage-uas`), `kmod-fs-vfat` / `kmod-fs-exfat` / `kmod-fs-ext4`, `block-mount`, `minidlna` — **and pin `libffmpeg-mini`** (0.85 MB; `libffmpeg-full` is 6.6 MB and would blow the flash) | USB-2 storage read on this class of SoC ~20–30 MB/s; the **network** side is the limit: 100 Mbit port = **~11.8 MB/s** ceiling, 5 GHz Wi-Fi 8–14 MB/s. Any 1080p stream (10–20 Mbit) fits. | no | yes | **v1.1** |
 | 4b | **Media stick → plain HTTP** | **none** — `uhttpd` is already in the image; drop files in `/www/media` | Same wire ceiling as 4a with zero packages, and works on *anything with a browser* (iPhone, TV, laptop). DLNA only works where a DLNA client exists. | no | yes | **v1.1** |
 | 4c | **NAS → SMB** | `ksmbd-server` + `kmod-fs-ksmbd` (pulled) — **230 KB total**; **do not use `samba4-server`** (`samba4-libs` = 8.3 MB compressed / 26.5 MB installed, more than the whole firmware partition) | ksmbd on a single 800 MHz core measured **~160 Mbit write / ~350 Mbit read** on SATA ([bench table](https://forum.openwrt.org/t/slow-samba4-write-performances/54431)); the 100 Mbit port caps you at **~11.8 MB/s** long before that. | no | yes | **v1.1** |
-| 5a | **Print server** | `p910nd` (+ `luci-app-p910nd` optional) — 12 KB | Drivers are on the client; the router only pipes. Printers that need host-side drivers (GDI/winprinters) will not work. | no | no | v2 |
+| 5a | **Print server** | `p910nd` — 12 KB | Drivers are on the client; the router only pipes. Printers that need host-side drivers (GDI/winprinters) will not work. | no | no | v2 |
 | 5b | **Webcam** | `kmod-video-uvc`, `kmod-video-core`, `ustreamer` (**`mjpg-streamer` does not exist in 25.12 repos** — removed upstream; `ustreamer` is the replacement) — ~300 KB | 640×480@15 MJPEG is the realistic target on 580 MHz; 1080p is out. *[INFERENCE]* | no | no | v2 |
 | 5c | **Serial console** | **none on the router.** 115200 8N1, 3.3 V pads; adapter-side (`kmod-usb-serial-ch341` etc.) lives on your laptop | n/a | — (bench tool, always available) | — | — |
 
@@ -99,8 +99,8 @@ the port dark when unused, that is one `uci-defaults` line writing `0` to
 
 ### Flow offload is the one setting that matters
 
-For any USB-WAN mode, enable software flow offload (LuCI → Firewall → General, or
-`option flow_offloading '1'` in `/etc/config/firewall`). On MT7628 it is the difference
+For any USB-WAN mode, software flow offload is on
+(`option flow_offloading '1'` in `/etc/config/firewall`; the sim's boot stage asserts it). On MT7628 it is the difference
 between the tether being the bottleneck (40–45 Mbit) and not (60 Mbit, phone-limited).
 It is mutually exclusive with SQM — irrelevant here, nobody is shaping hotel Wi-Fi.
 

@@ -21,7 +21,11 @@
 #  2. The unit restarts through its API before the install, and afterwards THIS PC must be attached
 #     to it again: while the cat was down NetworkManager auto-joined the other unit's saved network,
 #     and it did not see the cat come back until a scan was asked for (five minutes, once). So the
-#     wait asks for a scan every round; the attach itself stays cat.sh's.
+#     wait asks for a scan every round; the attach itself stays cat.sh's. And for the whole of unit
+#     B's leg the step turns auto-join OFF on unit A's saved networks (it happened again the same
+#     day: nine minutes on A while B flashed) and turns it back on when the leg ends, green or red;
+#     a profile that was off by hand is not touched. The held ones are listed in
+#     build/flash/autoconnect-held-A, so a run that dies leaves the way back, which the next leg takes.
 #  3. After the update the unit's own extras pass puts the TV bundle back about five minutes after
 #     boot and the channel list refills about seven minutes after boot. The verification waits for
 #     both: run before them it reads an empty list and calls a healthy cat red.
@@ -39,7 +43,8 @@
 # Never prints a router name, SSID or key. Nothing here writes to the store or to a branch.
 #
 # Knobs a selftest turns (TC_FLASH_*): CAT (the cat.sh path — a stand-in answers), NMCLI, DIG, SHOT
-# (the screenshot tool), POLL (seconds between polls), the round caps and DRY.
+# (the screenshot tool), POLL (seconds between polls), the round caps, DRY, IDENTITIES (where the
+# units' identities are read) and STATE_DIR (where the held profiles are listed).
 
 TV_EXTRA=${TV_EXTRA:-tv}     # the Live TV bundle's name on the extras channel
 LAN=${LAN:-192.168.77.1}
@@ -57,6 +62,9 @@ ROUNDS_TV=${TC_FLASH_ROUNDS_TV:-150}        # x POLL: bundle back and channel li
 ROUNDS_INSTALL=${TC_FLASH_ROUNDS_INSTALL:-90}
 PROBE_TEAM=${TC_FLASH_PROBE_TEAM:-zz probe} # test residue from the playlist lane
 PAUSE_SENTENCE=${TC_FLASH_PAUSE_SENTENCE:-paused while Travel Cat updates}
+YOUNG_BOOT=${TC_FLASH_YOUNG_BOOT:-1800}   # s after a boot until which the engine on builds up to 202612212208 refuses a reboot in silence (job_busy reads a missing flag as "written at boot")
+IDENTITIES=${TC_FLASH_IDENTITIES:-identities}   # unit-A.json / unit-B.json: the other unit's beacon SSID is read from here, never printed
+STATE_DIR=${TC_FLASH_STATE_DIR:-build/flash}    # autoconnect-held-<unit>: the profiles this leg turned off, one uuid per line
 FLASH_REDS=0; RED_LIST=""                    # every red check, as "<unit>:<check>"
 
 pass() { local u=$1 c=$2; shift 2; echo "   ok — $c: $*"; }
@@ -182,14 +190,20 @@ wait_back() {   # <unit>: the cat answers again AND this PC is on it (cat.sh att
   done
   return 1
 }
-wait_up() {   # <unit> <library-was-active 0|1> <wanted-outcome|"">: settled after a boot — updater status written, the Library back, no extras pass running
+dns_ready() {   # <unit>: the cat's own resolver answers a name on the internet. For a minute or two after a boot it
+  local a       # does not: dnsmasq restarts as the DNS-over-HTTPS proxy and the blocklist come up, and an
+  a=$("$DIG" +short +time=3 +tries=1 "@$LAN" release-assets.githubusercontent.com A 2>/dev/null | head -1)   # update asked then ends "unreachable"
+  [ -n "$a" ]
+}
+wait_up() {   # <unit> <library-was-active 0|1> [<wanted-outcome>]: settled after a boot — updater status written, the Library back, no extras pass running, the cat's resolver answering; the outcome is wanted only when given (release.sh runs this file under set -u: a bare $3 there ended a release's flash after unit B's restart)
   local s
   for _ in $(seq 1 "$ROUNDS_BACK"); do
     if s=$(unit_state "$1" 2>/dev/null) && [ "$(jq -r '.ota | type' <<<"$s" 2>/dev/null)" = object ] \
        && [ "$(jq -r '.ota.outcome // ""' <<<"$s")" != "" ] \
        && [ -z "$(jq -r '.extras_channel.busy // ""' <<<"$s")" ] \
        && { [ "$2" != 1 ] || [ "$(jq -r '.storage.library.mounted // false' <<<"$s")" = true ]; } \
-       && { [ -z "$3" ] || [ "$(jq -r '.ota.outcome // ""' <<<"$s")" = "$3" ] || [ "$(jq -r '.ota.outcome // ""' <<<"$s")" = failed ] || [ "$(jq -r '.ota.outcome // ""' <<<"$s")" = rolled-back ]; }; then
+       && { [ -z "${3:-}" ] || [ "$(jq -r '.ota.outcome // ""' <<<"$s")" = "${3:-}" ] || [ "$(jq -r '.ota.outcome // ""' <<<"$s")" = failed ] || [ "$(jq -r '.ota.outcome // ""' <<<"$s")" = rolled-back ]; } \
+       && dns_ready "$1"; then
       printf '%s' "$s"; return 0
     fi
     flash_pause
@@ -197,17 +211,26 @@ wait_up() {   # <unit> <library-was-active 0|1> <wanted-outcome|"">: settled aft
   return 1
 }
 restart_unit() {   # <unit> <library-was-active>: through its own API, seen going down, back, attached and settled
-  local t0=$SECONDS
+  local t0=$SECONDS up
+  if up=$(unit_state "$1" 2>/dev/null | jq -r '.uptime // 0' 2>/dev/null) && [ -n "$up" ] && [ "$up" -lt "$YOUNG_BOOT" ]; then
+    echo "   unit $1: up for ${up}s — this build's engine refuses a reboot until ${YOUNG_BOOT}s after a boot; waiting"
+    for _ in $(seq 1 $((YOUNG_BOOT / 5 + 2))); do
+      flash_pause
+      up=$(unit_state "$1" 2>/dev/null | jq -r '.uptime // 0' 2>/dev/null) || continue
+      [ -n "$up" ] && [ "$up" -ge "$YOUNG_BOOT" ] && break
+    done
+  fi
   unit_op "$1" reboot || { red "$1" "restart" "the restart op was refused"; return 1; }
   wait_away "$1" || { red "$1" "restart" "the unit did not restart (its API never went away)"; return 1; }
   wait_back "$1" >/dev/null || { red "$1" "restart" "the unit did not come back, or this PC could not attach to it again"; return 1; }
-  wait_up "$1" "$2" >/dev/null || { red "$1" "restart" "the unit came back but did not settle"; return 1; }
-  echo "   unit $1: restart — $((SECONDS - t0))s from the op to back, attached and settled"
+  wait_up "$1" "$2" >/dev/null || { red "$1" "restart" "the unit came back but did not settle (updater status not written, the Library not back, no extras pass ended, or its resolver not answering)"; return 1; }
+  echo "   unit $1: restart — $((SECONDS - t0))s from the op to back, attached, settled and with its resolver answering"
 }
 PROBLEM=""
-install_once() {   # <unit>: ota.install by API; 0 = the cat went away to flash, 1 = refused (PROBLEM says why)
-  local s b started=0 last=""
+install_once() {   # <unit>: ota.install by API; 0 = the cat went away to flash, 1 = refused (PROBLEM says why),
+  local s b started=0 last="" s0 c0="" o0=""   # 2 = this attempt's check could not reach the channel (nothing was flashed)
   PROBLEM=""
+  s0=$(unit_state "$1" 2>/dev/null) && { c0=$(jq -r '.ota.last_check // ""' <<<"$s0"); o0=$(jq -r '.ota.outcome // ""' <<<"$s0"); }
   unit_op "$1" ota.install || { PROBLEM="the install op was refused"; return 1; }
   for _ in $(seq 1 "$ROUNDS_INSTALL"); do
     if s=$(unit_state "$1" 2>/dev/null); then
@@ -218,6 +241,12 @@ install_once() {   # <unit>: ota.install by API; 0 = the cat went away to flash,
       if [ -z "$b" ] && [ "$started" = 1 ] && [ "$(jq -r '.ota.outcome // ""' <<<"$s")" = failed ]; then
         PROBLEM=$(jq -r '.ota.problem // "refused"' <<<"$s"); return 1
       fi
+      # "unreachable" is this attempt's only when the check that wrote it is new: last night's check leaves
+      # the same outcome on the cat until the next one ends
+      if [ -z "$b" ] && [ "$(jq -r '.ota.outcome // ""' <<<"$s")" = unreachable ] \
+         && { [ "$o0" != unreachable ] || [ "$(jq -r '.ota.last_check // ""' <<<"$s")" != "$c0" ]; }; then
+        PROBLEM=$(jq -r '.ota.problem // "the channel is unreachable"' <<<"$s"); return 2
+      fi
       flash_pause
     else
       [ "$started" = 1 ] && return 0   # the cat went away mid-install: it is flashing
@@ -225,6 +254,18 @@ install_once() {   # <unit>: ota.install by API; 0 = the cat went away to flash,
     fi
   done
   PROBLEM="the install did not start"; return 1
+}
+
+install_ask() {   # <unit>: ota.install, asked again while this attempt's check ends "unreachable" — right after a boot the
+  local u=$1 n=0 rc   # cat's resolver restarts for a minute or two and the updater's fetch resolves nothing. 0 = flashing; 1 = refused (PROBLEM says why)
+  while :; do
+    install_once "$u"; rc=$?
+    [ $rc != 2 ] && return $rc
+    n=$((n + 1))
+    [ $n -lt 3 ] || { PROBLEM="the update check could not reach the channel three times: $PROBLEM"; return 1; }
+    echo "   unit $u: this attempt's check could not reach the channel ($PROBLEM) — nothing was flashed; asking again once the cat's resolver answers"
+    for _ in $(seq 1 "$ROUNDS_IDLE"); do dns_ready "$u" && break; flash_pause; done
+  done
 }
 
 # ---- the verification list ---------------------------------------------------------------------------------
@@ -379,6 +420,7 @@ flash_plan() {   # <unit>: what flash_unit does, printed by a dry run
      TV bundle = the store's current: extras.check first; extras.install when it is installed but behind
      followed teams read; the test team "$PROBE_TEAM" unfollowed if it is there
      restart by API -> away -> back, AND this PC attached again (a NetworkManager scan each round) -> settled
+       (unit B's leg: auto-join of unit A's saved networks off from here until the leg ends, green or red)
      ota.install by API -> checking, downloading, verifying, installing -> away -> back -> settled
        (refused for memory: ONE more restart and ONE more install; refused again: red)
      wait for the TV bundle back and the channel list refilled (about 7 min after boot)
@@ -389,11 +431,43 @@ flash_plan() {   # <unit>: what flash_unit does, printed by a dry run
        the Channels tab (tools/dev/tv-shot.sh: rows counted, one screenshot to read)
 PLAN
 }
-flash_unit() {   # <unit> <build-id>
+nm_hold() {   # <other unit>: for unit B's leg, NetworkManager's auto-join of the OTHER unit's saved networks is turned
+  local other=$1 f="$STATE_DIR/autoconnect-held-$1" ssid u ac n=0   # off. Touches no unit: a PC's own connection profiles
+  nm_release "$other"   # a leg that died may have left its hold on: back as they were before taking this one
+  ssid=$(jq -r '.ssid // empty' "$IDENTITIES/unit-$other.json" 2>/dev/null) || ssid=""
+  [ -n "$ssid" ] || return 0
+  mkdir -p "$STATE_DIR"
+  while read -r u; do
+    [ -n "$u" ] || continue
+    [ "$("$NMCLI" -g 802-11-wireless.ssid connection show "$u" 2>/dev/null)" = "$ssid" ] || continue
+    ac=$("$NMCLI" -g connection.autoconnect connection show "$u" 2>/dev/null)
+    [ "$ac" = yes ] || continue   # one that is off by hand is not ours to turn back on
+    "$NMCLI" connection modify "$u" connection.autoconnect no >/dev/null 2>&1 && { printf '%s\n' "$u" >> "$f"; n=$((n + 1)); }
+  done < <("$NMCLI" -g UUID connection show 2>/dev/null)
+  [ "$n" -gt 0 ] && echo "   unit B's leg: NetworkManager's auto-join of unit $other's saved network(s) is off until the leg ends ($n profile(s)); the attach itself stays cat.sh's"
+  return 0
+}
+nm_release() {   # <other unit>: the held profiles back as they were
+  local other=$1 f="$STATE_DIR/autoconnect-held-$1" u n=0
+  if [ -s "$f" ]; then
+    while read -r u; do [ -n "$u" ] && "$NMCLI" connection modify "$u" connection.autoconnect yes >/dev/null 2>&1 && n=$((n + 1)); done < "$f"
+    echo "   unit B's leg ended: auto-join of unit $other's saved network(s) is back on ($n profile(s))"
+  fi
+  rm -f "$f"; return 0
+}
+flash_unit() {   # <unit> <build-id>: one unit's leg; unit B's leg holds unit A's networks off auto-join, green or red
+  local rc=0
+  if [ "$1" = B ] && [ "$DRY" != 1 ]; then nm_hold A; fi
+  flash_unit_leg "$@" || rc=$?
+  if [ "$1" = B ] && [ "$DRY" != 1 ]; then nm_release A; fi
+  return $rc
+}
+flash_unit_leg() {   # <unit> <build-id>
   local u=$1 want=$2 s tvw lib before="" st t0=$SECONDS
   FLASH_REDS=0; RED_LIST=""
   echo "== flashing unit $u"
   if [ "$DRY" = 1 ]; then echo "   DRY RUN — nothing is asked of the unit"; flash_plan "$u"; return 0; fi
+  nm_scan   # the hop: NetworkManager does not find a cat it is not scanning for (one hop cost five minutes, once)
   s=$(unit_state "$u") || { red "$u" "gate" "the unit does not answer through cat.sh"; return 1; }
   tvw=$(tv_installed "$u" "$s"); lib=0; [ "$(jq -r '.storage.library.mode // "none"' <<<"$s")" = active ] && lib=1
   echo "   unit $u: before — build $(jq -r '.ota.current.build_id // "?"' <<<"$s") @ $(jq -r '.ota.current.commit // "?"' <<<"$s") · Library $(jq -r '.storage.library.mode // "none"' <<<"$s") · $([ "$tvw" = true ] && { tv_bundle "$u" || true; } || echo "no Live TV")"
@@ -404,18 +478,18 @@ flash_unit() {   # <unit> <build-id>
     tv_teams "$u" "${st:-{\}}"
   fi
   restart_unit "$u" "$lib" || { echo "   unit $u: RED —$RED_LIST"; return 1; }
-  if ! install_once "$u"; then
+  if ! install_ask "$u"; then
     case $PROBLEM in
       "Not enough free memory"*)
         echo "   unit $u: refused for memory — one more restart, one retry"
         restart_unit "$u" "$lib" || { echo "   unit $u: RED —$RED_LIST"; return 1; }
-        install_once "$u" || { red "$u" "install" "refused again: $PROBLEM"; echo "   unit $u: RED —$RED_LIST"; return 1; } ;;
+        install_ask "$u" || { red "$u" "install" "refused again: $PROBLEM"; echo "   unit $u: RED —$RED_LIST"; return 1; } ;;
       *) red "$u" "install" "$PROBLEM"; echo "   unit $u: RED —$RED_LIST"; return 1 ;;
     esac
   fi
   wait_back "$u" >/dev/null || { red "$u" "install" "the unit did not come back after the flash, or this PC could not attach to it again"; echo "   unit $u: RED —$RED_LIST"; return 1; }
-  wait_up "$u" "$lib" updated >/dev/null || { red "$u" "install" "the unit came back but did not settle (updater outcome not written, or the Library not back)"; echo "   unit $u: RED —$RED_LIST"; return 1; }
-  echo "   unit $u: install — $((SECONDS - t0))s from the restart to back and settled"
+  wait_up "$u" "$lib" updated >/dev/null || { red "$u" "install" "the unit came back but did not settle (updater outcome not written, the Library not back, or its resolver not answering)"; echo "   unit $u: RED —$RED_LIST"; return 1; }
+  echo "   unit $u: install — $((SECONDS - t0))s from the restart to back, settled and with its resolver answering"
   if [ "$tvw" = true ]; then tv_wait_refill "$u" || true; fi
   verify_unit "$u" "$want" "$tvw" "$before" || true
   [ ! -s "build/dev-drift-unit-$u.json" ] || echo "   unit $u: drift cleared (had $(jq -r '.files | length' "build/dev-drift-unit-$u.json") pushed files)"
@@ -462,12 +536,20 @@ if [ $raw = 0 ]; then
     [ -e "$U/wrong" ] && { echo fail > "$U/last"; echo "cat.sh: REFUSED — the cat at 192.168.77.1 is not unit $unit (fail closed)" >&2; exit 1; }
     t=$(pop state)
     case $t in fail) echo fail > "$U/last"; exit 1 ;; @*) printf '%s\n' "${t#@}" > "$U/state.cur" ;; esac
-    echo ok > "$U/last"; exec cat "$(curfile state)"
+    echo ok > "$U/last"
+    if [ -f "$U/uptime.tick" ]; then   # a young boot: the uptime the unit reports rises by one with every read
+      n=$(( $(cat "$U/uptime.tick") + 1 )); echo "$n" > "$U/uptime.tick"; printf 'upt\t%s\n' "$n" >> "$S/calls"
+      exec jq --argjson n "$n" '.uptime = $n' "$(curfile state)"
+    fi
+    exec cat "$(curfile state)"
   fi
   [ "$(cat "$U/last" 2>/dev/null)" = ok ] || { echo "LEAK: op $op on unit $unit without a gate that just passed" >> "$S/leak"; echo "cat.sh: REFUSED (stand-in: no gate before $op)" >&2; exit 1; }
   case $op in
-    reboot) printf 'fail\nfail\nfail\n@after-restart\n' >> "$U/state.q"; [ -e "$U/wrong-after-reboot" ] && touch "$U/wrong" ;;
-    ota.install) p=$(head -1 "$U/install.plan" 2>/dev/null); sed -i '1d' "$U/install.plan"; printf '%s\n' $p >> "$U/state.q" ;;
+    reboot) printf 'fail\nfail\nfail\n@after-restart\n' >> "$U/state.q"; [ -e "$U/wrong-after-reboot" ] && touch "$U/wrong"
+            printf 'A-autoconnect-at-reboot\t%s\n' "$(awk '$1 == "uuid-A1" {print $3}' "$S/nmprofs" 2>/dev/null)" >> "$S/calls" ;;   # was the other unit's network off auto-join when the cat went down?
+    ota.install) if [ -e "$S/dns.settling" ] && [ -e "$U/unreachable-while-settling" ] && [ "$(date +%s%N)" -lt "$(cat "$S/dns.settling")" ]; then p='@check-unreachable'   # asked while the resolver still restarts: the check's fetch resolves nothing
+                   else p=$(head -1 "$U/install.plan" 2>/dev/null); sed -i '1d' "$U/install.plan"; fi
+                 printf '%s\n' $p >> "$U/state.q" ;;
     extras.check) echo after-check > "$U/state.cur" ;;      # the check restores what is missing and refreshes the offer; it does not upgrade
     extras.install) echo after-install > "$U/state.cur" ;;  # the store's install brings a bundle that is behind current
     tv.play) echo play > "$U/status.cur" ;; tv.play.stop) echo base > "$U/status.cur" ;;
@@ -495,14 +577,39 @@ for c in "${codes[@]}"; do printf '%s\n' "$c"; done
 last=${codes[-1]}; if [ "$last" = 200 ] && [ -n "$out" ] && [ "$out" != /dev/null ]; then case $url in *seg-1.ts) printf 'segment-bytes' > "$out" ;; *) head -c 64 /dev/zero > "$out" ;; esac; fi
 [ "$last" -lt 400 ] && exit 0 || exit 22
 STUB
-  printf '#!/usr/bin/env bash\necho scan >> "$STUB/nmcli"; [ "${1:-}" = -g ] && { echo "${STUB_DNS:-192.168.77.1}"; exit 0; }; exit 0\n' > "$T/bin/nmcli"
-  printf '#!/usr/bin/env bash\necho "${STUB_DIG:-192.168.77.1}"\n' > "$T/bin/dig"
+  cat > "$T/bin/nmcli" <<'STUB'
+#!/usr/bin/env bash
+P=$STUB/nmprofs   # the PC's connection profiles: <uuid> <ssid> <autoconnect>, one per line
+if [ "${1:-}" = dev ]; then echo scan >> "$STUB/nmcli"; exit 0; fi
+if [ "$*" = "-g IP4.DNS device show wlan0" ]; then echo "${STUB_DNS:-192.168.77.1}"; exit 0; fi
+if [ "$*" = "-g UUID connection show" ]; then awk '{print $1}' "$P"; exit 0; fi
+if [ "${1:-}" = -g ] && [ "${3:-}" = connection ]; then   # -g <field> connection show <uuid>
+  case $2 in 802-11-wireless.ssid) awk -v u="$5" '$1 == u {print $2}' "$P" ;; connection.autoconnect) awk -v u="$5" '$1 == u {print $3}' "$P" ;; esac
+  exit 0
+fi
+if [ "${1:-}" = connection ] && [ "${2:-}" = modify ]; then   # connection modify <uuid> connection.autoconnect <yes|no>
+  printf 'autoconnect\t%s\t%s\n' "$3" "$5" >> "$STUB/calls"
+  awk -v p="$P" -v u="$3" -v a="$5" 'BEGIN { while ((getline l < p) > 0) { split(l, f, " "); if (f[1] == u) f[3] = a; print f[1], f[2], f[3] } }' > "$P.new" && mv -f "$P.new" "$P"   # rc = awk's: a stand-in that cannot record a change must say so
+  exit $?
+fi
+exit 0
+STUB
+  cat > "$T/bin/dig" <<'STUB'
+#!/usr/bin/env bash
+case " $* " in   # the step's readiness probe of the cat's resolver: it answers once the stand-in's has settled
+  *" release-assets.githubusercontent.com "*)
+    printf 'dig\trelease-assets\n' >> "$STUB/calls"
+    if [ -e "$STUB/dns.settling" ] && [ "$(date +%s%N)" -lt "$(cat "$STUB/dns.settling" 2>/dev/null || echo 0)" ]; then sleep 0.25; exit 1; fi   # still restarting (the file holds the moment it answers)
+    echo 185.199.108.133; exit 0 ;;
+esac
+echo "${STUB_DIG:-192.168.77.1}"
+STUB
   printf '#!/usr/bin/env bash\necho "shot $*" >> "$STUB/calls"; echo "12 rows  build/flash/shot.png"; [ -z "${STUB_SHOT_FAIL:-}" ]\n' > "$T/bin/shot.sh"
   chmod +x "$T/bin/"*
   # the stand-in units' answers
   local B A
   B=$T/stub/B; A=$T/stub/A; mkdir -p "$B" "$A"
-  jq -n --arg tv "$TV_EXTRA" '{cat: "stand-in", walkthrough_done: true, uptime: 100,
+  jq -n --arg tv "$TV_EXTRA" '{cat: "stand-in", walkthrough_done: true, uptime: 14103,
     ota: {current: {build_id: 1, commit: "old"}, outcome: "up-to-date", busy: null, problem: null},
     storage: {library: {mode: "active", mounted: true, device: "sda", size: 62026416128}},
     extras_channel: {busy: null, installed: [{name: $tv, version: "0.1.16", missing: false}],
@@ -514,6 +621,9 @@ STUB
   jq '.ota.busy = "checking"' "$B/state.after-install.json" > "$B/state.busy-checking.json"
   jq '.ota.busy = "installing"' "$B/state.after-install.json" > "$B/state.busy-installing.json"
   jq '.ota.outcome = "failed" | .ota.problem = "Not enough free memory to update right now, even after pausing the Library and your extras. Nothing was changed."' "$B/state.after-install.json" > "$B/state.refused-memory.json"
+  jq '.ota.busy = null | .ota.outcome = "unreachable" | .ota.last_check = 200 | .ota.problem = null' "$B/state.after-install.json" > "$B/state.check-unreachable.json"   # this attempt's check could not resolve the channel
+  for n in 201 202; do jq --argjson n "$n" '.ota.busy = null | .ota.outcome = "unreachable" | .ota.last_check = $n | .ota.problem = null' "$B/state.after-install.json" > "$B/state.check-unreachable$n.json"; done
+  jq '.ota.outcome = "unreachable"' "$B/state.before.json" > "$B/state.stale-unreachable.json"   # last night's check: same outcome, not a newer one
   jq -n '{channels: 56, epg: {channels: 39}, providers: [{id: "free-us", health: "ok"}], teams: ["News", "zz probe"], relay: {running: true}, memory: {avail_kib: 33000}, problem: null, play: {url: null, token: null}}' > "$B/status.base.json"
   jq '.teams = ["News"]' "$B/status.base.json" > "$B/status.noteam.json"
   jq '.channels = 0 | .epg = {}' "$B/status.base.json" > "$B/status.empty.json"
@@ -530,7 +640,9 @@ STUB
     # what the stand-in serves: the app on http and by name, DLNA, the trusted origin over https (a case may override it)
     printf '%s\n' '/travelcat/=200' 'http://travel.cat/travelcat/=200' 'https://example.test/travelcat/=200' '/rootDesc.xml=200' '/dav/=207' '/cgi-bin/x/seg-1.ts=200' > "$U/codes"
   done
-  local common="TC_FLASH_CAT=$T/bin/cat.sh TC_FLASH_NMCLI=$T/bin/nmcli TC_FLASH_DIG=$T/bin/dig TC_FLASH_SHOT=$T/bin/shot.sh TC_FLASH_POLL=0 TC_FLASH_ROUNDS_AWAY=10 TC_FLASH_ROUNDS_BACK=14 TC_FLASH_ROUNDS_IDLE=3 TC_FLASH_ROUNDS_TV=8 TC_FLASH_ROUNDS_INSTALL=10 STUB=$T/stub PATH=$T/bin:$PATH"
+  # every case runs the step under release.sh's own options (set -euo pipefail): a step that only stands up in a
+  # plain shell once ended a release's flash after the first unit's restart
+  local common="TC_FLASH_CAT=$T/bin/cat.sh TC_FLASH_NMCLI=$T/bin/nmcli TC_FLASH_DIG=$T/bin/dig TC_FLASH_SHOT=$T/bin/shot.sh TC_FLASH_POLL=0 TC_FLASH_ROUNDS_AWAY=10 TC_FLASH_ROUNDS_BACK=14 TC_FLASH_ROUNDS_IDLE=3 TC_FLASH_ROUNDS_TV=8 TC_FLASH_ROUNDS_INSTALL=10 STUB=$T/stub TC_FLASH_IDENTITIES=$T/identities TC_FLASH_STATE_DIR=$T/state PATH=$T/bin:$PATH"
   check() {   # <ok 0|1> <what>: one selftest line; with TC_FLASH_DEBUG=1 a red case also shows what the step printed
     if [ "$1" = 0 ]; then echo "flash-unit --selftest: PASS $2"
     else echo "flash-unit --selftest: RED — $2" >&2; fail=1
@@ -542,18 +654,22 @@ STUB
     local a b; a=$(grep -n -E -m1 "$1" "$T/stub/calls" | cut -d: -f1); b=$(grep -n -E "$2" "$T/stub/calls" | tail -1 | cut -d: -f1)
     [ -n "$a" ] && [ -n "$b" ] && [ "$a" -lt "$b" ]
   }
-  reset() { rm -f "$T/stub/calls" "$T/stub/leak"; : > "$T/stub/nmcli"; rm -rf "$B" "$A"; mkdir -p "$B" "$A"; cp -a "$T/fix/B/." "$B/"; cp -a "$T/fix/B/." "$A/"; }
+  reset() {   # a fresh stand-in for a case: units, call log, and the PC's connection profiles (two of unit A's — one off by hand — and one other)
+    rm -f "$T/stub/calls" "$T/stub/leak" "$T/stub/dns.settling"; : > "$T/stub/nmcli"; rm -rf "$B" "$A" "$T/state"; mkdir -p "$B" "$A" "$T/state"; cp -a "$T/fix/B/." "$B/"; cp -a "$T/fix/B/." "$A/"
+    printf '%s\n' 'uuid-A1 stand-in-A yes' 'uuid-A2 stand-in-A no' 'uuid-X other-net yes' > "$T/stub/nmprofs"
+  }
   mkdir -p "$T/fix"; cp -a "$B" "$T/fix/B"; reset
   export TLS_DOMAIN=example.test
+  mkdir -p "$T/identities"; echo '{"ssid": "stand-in-A"}' > "$T/identities/unit-A.json"; echo '{"ssid": "stand-in-B"}' > "$T/identities/unit-B.json"
 
   # 1. a dry run prints the plan and touches nothing
   : > "$T/stub/calls"
-  out=$(env $common TC_FLASH_DRY=1 bash -c '. tools/dev/flash-unit.sh; flash_unit B 202612211747' 2>&1); rc=$?
+  out=$(env $common TC_FLASH_DRY=1 bash -c 'set -euo pipefail; . tools/dev/flash-unit.sh; flash_unit B 202612211747' 2>&1); rc=$?
   [ $rc = 0 ] && grep -q 'DRY RUN' <<<"$out" && grep -q 'ONE more restart and ONE more install' <<<"$out" && grep -q 'name resolution' <<<"$out" && [ ! -s "$T/stub/calls" ] && [ "$(grep -c . "$T/stub/nmcli" 2>/dev/null || true)" = 0 ]
   check $? "a dry run prints the whole plan and touches nothing (no call, no scan)"
 
   # 2. a bundle installed but behind the store goes through extras.install; the rest of the step is green
-  reset; out=$(env $common bash -c '. tools/dev/flash-unit.sh; flash_unit B 202612211747' 2>&1); rc=$?
+  reset; out=$(env $common bash -c 'set -euo pipefail; . tools/dev/flash-unit.sh; flash_unit B 202612211747' 2>&1); rc=$?
   [ $rc = 0 ] && ! grep -q 'RED —' <<<"$out" && [ ! -e "$T/stub/leak" ] \
     && [ "$(count "^B[[:blank:]]op extras\.check")" = 1 ] && [ "$(count "^B[[:blank:]]op extras\.install[[:blank:]].*\"confirm\":true")" = 1 ] \
     && order 'op extras\.check' 'op extras\.install' && order 'op extras\.install' 'op reboot' && order 'op reboot' 'op ota\.install' \
@@ -570,48 +686,120 @@ STUB
 
   # 4. a memory refusal: exactly one more restart and one more install
   reset; printf '%s\n' '@busy-checking @refused-memory' '@busy-installing fail fail @after-flash-early @after-flash' > "$B/install.plan"
-  out=$(env $common bash -c '. tools/dev/flash-unit.sh; flash_unit B 202612211747' 2>&1); rc=$?
+  out=$(env $common bash -c 'set -euo pipefail; . tools/dev/flash-unit.sh; flash_unit B 202612211747' 2>&1); rc=$?
   [ $rc = 0 ] && ! grep -q 'RED —' <<<"$out" && [ "$(count '^B[[:blank:]]op reboot')" = 2 ] && [ "$(count '^B[[:blank:]]op ota\.install')" = 2 ] && [ ! -e "$T/stub/leak" ] \
     && grep -q 'ok — build: 202612211747' <<<"$out"
   check $? "refused for memory once: one more restart and one more install, then green"
 
   # 5. refused twice: red, and nothing beyond the second refusal
   reset; printf '%s\n' '@busy-checking @refused-memory' '@busy-checking @refused-memory' > "$B/install.plan"
-  out=$(env $common bash -c '. tools/dev/flash-unit.sh; flash_unit B 202612211747' 2>&1); rc=$?
+  out=$(env $common bash -c 'set -euo pipefail; . tools/dev/flash-unit.sh; flash_unit B 202612211747' 2>&1); rc=$?
   [ $rc != 0 ] && grep -q 'RED — unit B: install: refused again: Not enough free memory' <<<"$out" && [ "$(count '^B[[:blank:]]op reboot')" = 2 ] && [ "$(count '^B[[:blank:]]op ota\.install')" = 2 ] && [ "$(count '^B[[:blank:]]op tv\.play')" = 0 ] && [ ! -e "$T/stub/leak" ]
   check $? "refused for memory twice: red by unit and check after exactly two restarts and two installs, no verification on the old build"
 
   # 6. the PC drifts to the other unit mid-sequence: the gate refuses, and nothing else is asked
   reset; touch "$B/wrong-after-reboot"
-  out=$(env $common bash -c '. tools/dev/flash-unit.sh; flash_unit B 202612211747' 2>&1); rc=$?
-  n_after=$(sed -n '/^B[[:blank:]]op reboot/,$p' "$T/stub/calls" | grep -c -v -E '^B[[:blank:]]op reboot|^B[[:blank:]]op state' || true)
+  out=$(env $common bash -c 'set -euo pipefail; . tools/dev/flash-unit.sh; flash_unit B 202612211747' 2>&1); rc=$?
+  n_after=$(sed -n '/^B[[:blank:]]op reboot/,$p' "$T/stub/calls" | grep -c -v -E '^B[[:blank:]]op reboot|^B[[:blank:]]op state|^(autoconnect|A-autoconnect-at-reboot)' || true)   # the PC's own profiles are no request to a unit
   [ $rc != 0 ] && grep -q 'RED — unit B: restart: the unit did not come back, or this PC could not attach' <<<"$out" && [ "$n_after" = 0 ] && [ ! -e "$T/stub/leak" ] \
     && [ "$(count '^B[[:blank:]]op ota\.install')" = 0 ]
   check $? "a PC that ends up on another unit mid-sequence: the gate fails closed — no install, no op, only state attempts and scans"
 
   # 7. a cat with no TLS key: red by unit and by check, the other checks still run
   reset; sed -i 's|^https://example.test/travelcat/=200$|https://example.test/travelcat/=000|' "$B/codes"
-  out=$(env $common bash -c '. tools/dev/flash-unit.sh; flash_unit B 202612211747' 2>&1); rc=$?
+  out=$(env $common bash -c 'set -euo pipefail; . tools/dev/flash-unit.sh; flash_unit B 202612211747' 2>&1); rc=$?
   [ $rc != 0 ] && grep -q 'RED — unit B: app-https: HTTP 000 over https — no TLS key on this cat' <<<"$out" \
     && grep -q 'unit B: RED — 1 check(s): B:app-https' <<<"$out" && grep -q 'ok — segment: HTTP 200' <<<"$out" && [ ! -e "$T/stub/leak" ]
   check $? "no TLS key on the cat: RED — unit B: app-https, named; every other check still runs"
 
   # 8. the name is not the cat's own: red by unit and by check
-  reset; out=$(env $common STUB_DIG=10.0.0.1 STUB_DNS=10.0.0.2 bash -c '. tools/dev/flash-unit.sh; flash_unit B 202612211747' 2>&1); rc=$?
+  reset; out=$(env $common STUB_DIG=10.0.0.1 STUB_DNS=10.0.0.2 bash -c 'set -euo pipefail; . tools/dev/flash-unit.sh; flash_unit B 202612211747' 2>&1); rc=$?
   [ $rc != 0 ] && grep -q "RED — unit B: dns-direct: travel.cat answered '10.0.0.1'" <<<"$out" && grep -q "RED — unit B: dns-dhcp: the link's DNS server is '10.0.0.2'" <<<"$out" \
     && grep -q 'unit B: RED — 2 check(s): B:dns-direct B:dns-dhcp' <<<"$out"
   check $? "a DNS answer that is not the cat's own address: RED — unit B: dns-direct and dns-dhcp, named"
 
   # 9. the page drew no row: red by unit and by check
-  reset; out=$(env $common STUB_SHOT_FAIL=1 bash -c '. tools/dev/flash-unit.sh; flash_unit B 202612211747' 2>&1); rc=$?
+  reset; out=$(env $common STUB_SHOT_FAIL=1 bash -c 'set -euo pipefail; . tools/dev/flash-unit.sh; flash_unit B 202612211747' 2>&1); rc=$?
   [ $rc != 0 ] && grep -q 'RED — unit B: channels-tab: the page drew no channel row' <<<"$out" && grep -q 'unit B: RED — 1 check(s): B:channels-tab' <<<"$out"
   check $? "a Channels tab that drew no row: RED — unit B: channels-tab"
 
   # 10. both units, then the PC back on unit B
-  reset; out=$(env $common bash -c '. tools/dev/flash-unit.sh; flash_unit B 202612211747 && flash_unit A 202612211747; pc_home_B' 2>&1); rc=$?
+  reset; out=$(env $common bash -c 'set -euo pipefail; . tools/dev/flash-unit.sh; flash_unit B 202612211747 && flash_unit A 202612211747; pc_home_B' 2>&1); rc=$?
   [ $rc = 0 ] && grep -q "this PC's Wi-Fi is back on unit B (asserted by cat.sh" <<<"$out" && [ "$(tail -1 "$T/stub/calls" | cut -f1,2 | tr '\t' ' ')" = "B op state" ] && [ ! -e "$T/stub/leak" ]
   check $? "unit B then unit A, and at the end this PC's Wi-Fi is back on unit B, asserted"
-  [ $fail = 0 ] && echo "flash-unit --selftest: green — dry run, extras.install for a bundle behind the store, scan while away, one retry after a memory refusal, fail-closed on the wrong unit, red by name for no TLS key, DNS and the Channels tab"
+  ready_probes() { grep -c -E '^dig[[:blank:]]release-assets$' "$T/stub/calls" 2>/dev/null || true; }
+
+  # 11. right after the restart the cat's resolver is still restarting (for 1.5 s here): the step waits for it to answer, then asks once
+  reset; touch "$B/unreachable-while-settling"; echo $(( $(date +%s%N) + 1500000000 )) > "$T/stub/dns.settling"; : > "$T/stub/calls"
+  out=$(env $common bash -c 'set -euo pipefail; . tools/dev/flash-unit.sh; flash_unit B 202612211747' 2>&1); rc=$?
+  [ $rc = 0 ] && ! grep -q 'RED —' <<<"$out" && [ "$(count '^B[[:blank:]]op ota\.install')" = 1 ] && [ "$(count '^B[[:blank:]]op reboot')" = 1 ] \
+    && grep -q 'ok — build: 202612211747' <<<"$out" && [ "$(ready_probes)" -ge 2 ] && order '^dig[[:blank:]]release-assets' 'op ota\.install' \
+    && grep -q 'restart — .*settled and with its resolver answering' <<<"$out" && [ ! -e "$T/stub/leak" ]
+  check $? "the cat's resolver still restarting after the boot: the step waits until it answers, then asks for the install once"
+
+  # 12. the check ends "unreachable" all the same: asked again, no second restart, then green
+  reset; printf '%s\n' '@busy-checking @check-unreachable' '@busy-installing fail fail @after-flash-early @after-flash' > "$B/install.plan"
+  out=$(env $common bash -c 'set -euo pipefail; . tools/dev/flash-unit.sh; flash_unit B 202612211747' 2>&1); rc=$?
+  [ $rc = 0 ] && ! grep -q 'RED —' <<<"$out" && [ "$(count '^B[[:blank:]]op ota\.install')" = 2 ] && [ "$(count '^B[[:blank:]]op reboot')" = 1 ] \
+    && grep -q "could not reach the channel (the channel is unreachable) — nothing was flashed; asking again" <<<"$out" && grep -q 'ok — build: 202612211747' <<<"$out" \
+    && [ ! -e "$T/stub/leak" ]
+  check $? "a check that ends unreachable once: the install is asked again, no second restart, then green"
+
+  # 13. unreachable three times: red at install, by name, and no verification of the old build
+  reset; printf '%s\n' '@busy-checking @check-unreachable' '@busy-checking @check-unreachable201' '@busy-checking @check-unreachable202' > "$B/install.plan"   # each check newer than the last, as on a cat
+  out=$(env $common bash -c 'set -euo pipefail; . tools/dev/flash-unit.sh; flash_unit B 202612211747' 2>&1); rc=$?
+  [ $rc != 0 ] && grep -q 'RED — unit B: install: the update check could not reach the channel three times: the channel is unreachable' <<<"$out" \
+    && [ "$(count '^B[[:blank:]]op ota\.install')" = 3 ] && [ "$(count '^B[[:blank:]]op reboot')" = 1 ] && [ "$(count '^B[[:blank:]]op tv\.play')" = 0 ] && [ ! -e "$T/stub/leak" ]
+  check $? "unreachable three times: RED — unit B: install, named; three asks, one restart, no verification on the old build"
+
+  # 14. last night's check left "unreachable" on the cat: not this attempt's result — the step waits for the new check
+  reset; cp "$B/state.stale-unreachable.json" "$B/state.after-restart.json"; printf '%s\n' '@stale-unreachable @busy-installing fail fail @after-flash-early @after-flash' > "$B/install.plan"
+  out=$(env $common bash -c 'set -euo pipefail; . tools/dev/flash-unit.sh; flash_unit B 202612211747' 2>&1); rc=$?
+  [ $rc = 0 ] && ! grep -q 'RED —' <<<"$out" && [ "$(count '^B[[:blank:]]op ota\.install')" = 1 ] && [ "$(count '^B[[:blank:]]op reboot')" = 1 ] && grep -q 'ok — build: 202612211747' <<<"$out" \
+    && [ ! -e "$T/stub/leak" ]
+  check $? "an unreachable left over from last night's check is not this attempt's: no second ask, then green"
+
+  # 15. a cat still inside its first half hour after a boot: this build's engine would drop the reboot; the step waits that out
+  reset; echo 1790 > "$B/uptime.tick"; : > "$T/stub/calls"
+  out=$(env $common bash -c 'set -euo pipefail; . tools/dev/flash-unit.sh; flash_unit B 202612211747' 2>&1); rc=$?
+  [ $rc = 0 ] && ! grep -q 'RED —' <<<"$out" && [ "$(count '^B[[:blank:]]op reboot')" = 1 ] \
+    && grep -q "up for [0-9]*s — this build's engine refuses a reboot until 1800s after a boot; waiting" <<<"$out" \
+    && [ "$(awk -F'\t' '$1 == "upt" {u = $2} $1 == "B" && $2 == "op reboot" {print u; exit}' "$T/stub/calls")" -ge 1800 ] \
+    && grep -q 'ok — build: 202612211747' <<<"$out" && [ ! -e "$T/stub/leak" ]
+  check $? "a cat inside its first half hour after a boot: the step waits until its uptime passes the engine's rule, then asks for the restart once"
+
+  # 16. unit B's leg holds unit A's saved networks off auto-join and puts them back when it ends; one off by hand is not touched
+  reset; : > "$T/stub/calls"
+  out=$(env $common bash -c 'set -euo pipefail; . tools/dev/flash-unit.sh; flash_unit B 202612211747' 2>&1); rc=$?
+  [ $rc = 0 ] && grep -q "unit B's leg: NetworkManager's auto-join of unit A's saved network(s) is off until the leg ends (1 profile(s))" <<<"$out" \
+    && grep -q "unit B's leg ended: auto-join of unit A's saved network(s) is back on (1 profile(s))" <<<"$out" \
+    && [ "$(count '^autoconnect[[:blank:]]uuid-A1[[:blank:]]no$')" = 1 ] && [ "$(count '^autoconnect[[:blank:]]uuid-A1[[:blank:]]yes$')" = 1 ] \
+    && [ "$(count 'uuid-A2')" = 0 ] && [ "$(count 'uuid-X')" = 0 ] \
+    && order '^autoconnect[[:blank:]]uuid-A1[[:blank:]]no' 'op reboot' && order 'shot ' '^autoconnect[[:blank:]]uuid-A1[[:blank:]]yes' \
+    && [ "$(count '^A-autoconnect-at-reboot[[:blank:]]no$')" = 1 ] \
+    && [ "$(awk '$1 == "uuid-A1" {print $3}' "$T/stub/nmprofs")" = yes ] && [ "$(awk '$1 == "uuid-A2" {print $3}' "$T/stub/nmprofs")" = no ] \
+    && [ ! -e "$T/state/autoconnect-held-A" ] && [ ! -e "$T/stub/leak" ]
+  check $? "unit B's leg: auto-join of unit A's saved networks off before the first request and back on after the last; a profile off by hand is not touched"
+
+  # 17. a red leg puts them back too
+  reset; out=$(env $common STUB_SHOT_FAIL=1 bash -c 'set -euo pipefail; . tools/dev/flash-unit.sh; flash_unit B 202612211747' 2>&1); rc=$?
+  [ $rc != 0 ] && grep -q 'RED — unit B: channels-tab' <<<"$out" && grep -q "unit B's leg ended: auto-join of unit A's saved network(s) is back on (1 profile(s))" <<<"$out" \
+    && [ "$(awk '$1 == "uuid-A1" {print $3}' "$T/stub/nmprofs")" = yes ] && [ ! -e "$T/state/autoconnect-held-A" ]
+  check $? "a red unit B leg puts unit A's networks back on auto-join too"
+
+  # 18. a hold a dead leg left behind is put back before the new one is taken
+  reset; printf '%s\n' 'uuid-A1 stand-in-A no' 'uuid-A2 stand-in-A no' 'uuid-X other-net yes' > "$T/stub/nmprofs"; printf 'uuid-A1\n' > "$T/state/autoconnect-held-A"; : > "$T/stub/calls"
+  out=$(env $common bash -c 'set -euo pipefail; . tools/dev/flash-unit.sh; flash_unit B 202612211747' 2>&1); rc=$?
+  [ $rc = 0 ] && [ "$(count '^autoconnect[[:blank:]]uuid-A1[[:blank:]]yes$')" = 2 ] && [ "$(count '^autoconnect[[:blank:]]uuid-A1[[:blank:]]no$')" = 1 ] \
+    && order '^autoconnect[[:blank:]]uuid-A1[[:blank:]]yes' '^autoconnect[[:blank:]]uuid-A1[[:blank:]]no' \
+    && [ "$(awk '$1 == "uuid-A1" {print $3}' "$T/stub/nmprofs")" = yes ] && [ ! -e "$T/state/autoconnect-held-A" ]
+  check $? "a hold a dead leg left behind is put back before the new one is taken"
+
+  # 19. unit A's leg holds nothing
+  reset; out=$(env $common bash -c 'set -euo pipefail; . tools/dev/flash-unit.sh; flash_unit A 202612211747' 2>&1); rc=$?
+  [ $rc = 0 ] && [ "$(count '^autoconnect')" = 0 ] && [ "$(grep -c . "$T/stub/nmprofs")" = 3 ]
+  check $? "unit A's leg holds nothing: the PC's profiles are touched in unit B's leg only"
+  [ $fail = 0 ] && echo "flash-unit --selftest: green — dry run, extras.install for a bundle behind the store, scan while away, one retry after a memory refusal, fail-closed on the wrong unit, red by name for no TLS key, DNS and the Channels tab; a young boot's reboot rule and its restarting resolver waited out; an unreachable check asked again; unit A's networks held off auto-join for unit B's leg"
   return $fail
 }
 

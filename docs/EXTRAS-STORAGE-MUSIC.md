@@ -185,7 +185,7 @@ What each service actually does (verified from package files):
    `img-src … http://travel.cat:8081; media-src 'self' http://travel.cat:8081; connect-src 'self'
    http://travel.cat:8081` plus lighttpd CORS response headers (and OPTIONS handling) for PWA
    uploads. Simpler long-term alternative (Phase 2): serve the whole PWA + `tc-api` CGI + media
-   from lighttpd on port 80, retiring uhttpd for the app (uhttpd stays for LuCI if desired). MVP
+   from lighttpd on port 80, retiring uhttpd for the app (uhttpd keeps the captive-portal endpoints). MVP
    can avoid CORS for writes by keeping PWA file mutations as small JSON actions through `tc-api`/
    `tc-state` and only doing cross-origin GETs (img/audio/video need no CORS) — see §4.6.
 3. **minidlna defaults are RAM traps** for this box: `db_dir=/var/run/minidlna` (tmpfs/RAM) and
@@ -771,7 +771,7 @@ Layout A/B **erases it**. Record numbers in this doc or a bench note.
   closure; optional vfat/exfat read-only "use as-is"; full `lighttpd-mod-webdav` if iPhone
   WebDAV needs LOCK/props; HTTPS for WebDAV (self-signed) if required.
 - Maybe move PWA + tc-api CGI to lighttpd on :80 (removes CORS/CSP cross-origin), keep uhttpd
-  for LuCI.
+  for the captive-portal endpoints.
 - Optional trash folder, thumbnails-on-phone cache (`IndexedDB`), photo month grouping, exif
   dates, better TV compatibility checks.
 

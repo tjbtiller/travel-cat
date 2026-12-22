@@ -1,16 +1,29 @@
 #!/bin/sh
-# 65-travelcat-portal — the OS captive-portal probes on EVERY image, identity or not (DESIGN §6).
-# While first-run is pending and there is no uplink, tc-state pins the probe hostnames to the cat,
-# and these CGI paths answer each probe with the 302 that makes the OS show its sign-in prompt,
-# landing on http://travel.cat/ — the stubs live in /www. A unit with no identity is always
-# waiting for setup, exactly when a phone joining its Wi-Fi needs the prompt, so this must not
-# sit behind 60-travelcat-identity's identity gate. Stock uhttpd keeps cgi_prefix as ONE option
-# ('/cgi-bin'), and add_list cannot grow an option: the record comes out whole — either shape —
-# and is rebuilt as the list the probes need. That rebuild is also what makes this script
-# idempotent across keep-settings upgrades, and a unit with identity is rebuilt once here and
-# never by 60-travelcat-identity.
+# 65-travelcat-portal — uhttpd executes CGI under ONE prefix, /cgi-bin, on EVERY image (stock, identity, generic)
+# and on every kept config: tc-api and LuCI live in /www/cgi-bin, and uhttpd takes a single cgi_prefix — its init
+# script reads the option with config_get and hands procd `uhttpd -x <value>`.
+# Release 202612212208 rebuilt the record here as a LIST of eight paths (the OS captive-portal probes), so the value
+# was "/cgi-bin /generate_204 …" in ONE argument: no URL began with it, and nothing under /cgi-bin executed on the
+# router — not tc-api, not LuCI, not the probes. sysupgrade keeps /etc/config, so that list rode the rollback and
+# would ride every later image; any image carrying this script turns it back into the option on its first boot.
+#   already the one option /cgi-bin     nothing is written
+#   a list — of one entry, or of eight   replaced by the option /cgi-bin. (Both shapes at once in one file, an
+#                                        `option` line above `list` lines, are a list to uci: it folds the option
+#                                        into the list on read.)
+#   another value, or none at all        set to the option /cgi-bin: nothing this firmware serves is a CGI under
+#                                        any other prefix, and /cgi-bin is uhttpd's own default
+# `uci export` is what tells the shapes apart (`option cgi_prefix '…'` against `list cgi_prefix '…'`): `uci get`
+# hands back a one-entry list and an option as the same string. No identity gate: a unit without identity is a unit
+# waiting for setup, with the same two CGI programs to serve.
+# The sign-in probes need nothing of uci or of uhttpd's command line. While first-run is pending and there is no
+# uplink, tc-state pins their hostnames to the cat and puts one page at their paths in the docroot — /www/<probe>
+# is a symlink in the image to /var/run/travelcat/portal, a tmpfs directory that exists exactly that long — so the
+# phone's "sign in to network" prompt opens http://travel.cat/. Online, or once setup is done, the pins and the
+# page are gone and the probes pass through.
+# shellcheck disable=SC2046  # one word per exported line is the point: three words, the first `option`, is the one right shape
+set -- $(uci -q export uhttpd 2>/dev/null | grep -E '^[[:space:]]*(option|list)[[:space:]]+cgi_prefix[[:space:]]')
+[ "$#" = 3 ] && [ "$1" = option ] && [ "$2" = cgi_prefix ] && [ "$3" = "'/cgi-bin'" ] && exit 0
 uci -q delete uhttpd.main.cgi_prefix
-for p in /cgi-bin /generate_204 /gen_204 /hotspot-detect.html /connecttest.txt /ncsi.txt /success.txt /canonical.html; do
-	uci add_list "uhttpd.main.cgi_prefix=$p"
-done
+uci set uhttpd.main.cgi_prefix='/cgi-bin'
 uci commit uhttpd
+exit 0

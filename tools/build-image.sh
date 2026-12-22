@@ -268,6 +268,9 @@ if [ "${NO_PROOF:-0}" != 1 ]; then
     # file description, so an orphaned guest cannot hold the proof lock after the run.
     # Every suite runs once (+ one red-scenario rerun) even if an earlier suite is red: the
     # receipt reports every red, so one flake never leaves the other suites unobserved.
+    # Both attempts are kept with stderr (2>&1): a sim's guest says on stderr why a server is
+    # not there — uhttpd's `bind(): Address in use` — and the first attempt's log was stdout only
+    # (build 202612212208: eleven 000s, and nothing in that log naming their cause).
     : > "$body.checks"
     mkdir -p "build/proof-logs/$BUILD_ID"
     for check in "firstboot:tools/simulate-firstboot.sh all" \
@@ -278,7 +281,7 @@ if [ "${NO_PROOF:-0}" != 1 ]; then
       name=${check%%:*}; cmd=${check#*:}
       echo "== proof check: $name"
       t_c=$SECONDS; rc=0
-      out=$(flock --close -w 3600 "$PWD/build/.tc-fullproof.lock" sh -c "$cmd </dev/null") || rc=$?   # the suite's exit code is the truth; one that cannot run is red
+      out=$(flock --close -w 3600 "$PWD/build/.tc-fullproof.lock" sh -c "$cmd </dev/null 2>&1") || rc=$?   # the suite's exit code is the truth; one that cannot run is red
       printf '%s\n' "$out" > "build/proof-logs/$BUILD_ID/$name.1.log"; tail -3 "build/proof-logs/$BUILD_ID/$name.1.log"
       # the receipt entry: rc, best-effort counts (null when absent), ok = rc == 0 — parsing
       # can never be fatal (tools/dev/proof-check.sh; a count-less summary once killed this step)

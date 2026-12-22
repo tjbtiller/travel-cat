@@ -536,6 +536,7 @@ slider() {   # slider <pressed|released> [SEEN] — the command procd runs for a
 MOCK=$B/mock; LOG=$MOCK/log; LEDS=$B/leds; WHITE="$LEDS/white:status"
 STATE=$B/tmp/run/travelcat/state.json; SPOOL=$B/tmp/run/travelcat/cmd; RUNH=$B/tmp/run/travelcat
 ENGINE_PID=; PASS=0; FAIL=0; OUT=; RC=
+UPTIME_OFFSET=0   # seconds off the sandbox's uptime (TC_SIM_UPTIME_OFFSET): what a boot-fresh unit is staged with
 
 ck() {   # ck <label> <got> <want>
   if [[ $2 == "$3" ]]; then PASS=$((PASS + 1)); echo "  PASS $1"
@@ -565,6 +566,7 @@ log_count() { grep -c -- "$1" "$LOG" || true; }
 spool_count() { find "$SPOOL" -maxdepth 1 -name '*.json' 2>/dev/null | wc -l; }
 rc_links() { find "$B/root/etc/rc.d" -maxdepth 1 -name "*$1*" | wc -l | tr -d ' '; }   # boot/shutdown links of a service
 count_reaches() { [[ $(log_count "$1") -ge $2 ]]; }   # for has: re-read every poll
+log_count_after() { [[ $(log_count "$1") -gt $2 ]]; }   # for has: a line written AFTER the trigger — $2 is the count taken just before it
 spool_empties() { [[ $(spool_count) -eq 0 ]]; }
 uptime_passes() { [[ $(sval .uptime) -gt $1 ]]; }
 
@@ -704,6 +706,7 @@ boot_box() {   # a device on the bench: the image's own userland, sealed, with a
     --bind "${LEDS_MOUNT:-$LEDS}" /sys/class/leds --bind "$MOCK" /tc-sim/mock \
     --setenv PATH /tc-sim/shims:/usr/sbin:/usr/bin:/sbin:/bin --setenv LC_ALL C \
     ${CONSOLE_ONLY:+--setenv TC_SIM_CONSOLE_ONLY 1} \
+    --setenv TC_SIM_UPTIME_OFFSET "$UPTIME_OFFSET" \
     --setenv TC_TICK "$TICK" --setenv TC_PROBE_EVERY "$PROBE_EVERY" --setenv TC_DOH_EVERY "$DOH_EVERY" --setenv TC_SCAN_CACHE "$SCAN_CACHE" --setenv TC_JOIN_TIMEOUT "$JOIN_TIMEOUT" --setenv TC_VPN_TIMEOUT "$VPN_TIMEOUT" --setenv TC_TAILSCALE_TIMEOUT "$TAILSCALE_TIMEOUT" --setenv TC_OVERLAY_REBOOT_AFTER "$OVERLAY_WAIT" \
     --setenv TC_SIM_SYSFS /tc-sim/sys --setenv TC_SIM_MOUNTS /tc-sim/mounts --setenv TC_SIM_MTD /tc-sim/mtd \
     --chdir / \
@@ -734,7 +737,7 @@ online() {   # a normal online device, as fast as the engine gets there
 run() {   # run <scenario>: a fresh device for each
   local name=$1 p=$PASS f=$FAIL
   echo "== $name"
-  stop_engine; reset_world
+  stop_engine; reset_world; UPTIME_OFFSET=0
   PROBE_EVERY=3 DOH_EVERY=3
   if "scenario_$name"; then :; else echo "  (scenario aborted)"; fi
   stop_engine
@@ -1090,8 +1093,13 @@ scenario_ota() {   # the firmware update as the PWA asks for it: ota.check, ota.
   has "reboot refused during the flash" 4 grep -q 'action refused: reboot during a firmware update' "$LOG"
   console u3 'rm -f /var/run/travelcat/update.running'
   has "…and once the flash is over, the LED is the state's again" 4 bash -c "test \"\$(cat '$B/tmp/run/travelcat/led.mode')\" != UPDATE"
+  # the engine as a unit has it shortly after a boot: 100 s up, no job of any kind (its start drops the
+  # flag). Counted from THIS trigger: an earlier reboot's line never satisfies it
+  stop_engine; UPTIME_OFFSET=$(( $(cut -d. -f1 /proc/uptime) - 100 )); boot_engine
+  at_state "engine back, 100 s after a boot" 8 '.uptime >= 100 and .uptime < 1700'
+  local n; n=$(log_count '^reboot$')
   drop_action reboot '{}'
-  has "a reboot goes through again" 4 grep -q '^reboot$' "$LOG"
+  has "a reboot goes through again" 6 log_count_after '^reboot$' "$n"
   cgi u4 ota.auto '{"auto":false}'
   ck "the automatic-update control is queued" "$OUT" '{"ok":true,"queued":true}'
   has "…and switched off where it lives" 4 bash -c "grep -q \"option ota_auto '0'\" '$B/root/etc/config/travelcat'"
@@ -1219,76 +1227,89 @@ scenario_drain() {   # tc-state drain: the spool consumed once, no engine, no ne
 }
 
 scenario_connect() {   # onboarding/uplink reliability: direct join readiness, idempotency, retries, timeout, durable done
+  # Every wait here is 8 s, and it is a measured one, not a round number. Timed in this sandbox, step by step,
+  # on build 202612220400's engine and on the engine of the last line that passed whole (6a96814), three runs
+  # each, identical to the noise: walkthrough.done visible 1.3–1.4 s after boot + op; the join visible 2.7–2.8 s
+  # after its op; associated 1.8 s; leased 1.9 s; online 2.1 s. The budgets were 2–5 s — 1.2 s above the
+  # engine's own latency under qemu-user — and on a box with kswapd and other work they were crossed at random,
+  # at a different check each time (three full proofs, 2026-12-21: 1 red of 903, then 1 of 903, rerun red too).
+  # The join window is this scenario's own: the product gives a user-requested join 40 s over a 2 s tick; the
+  # sandbox's compressed 3 s is one real tick under qemu-user (1.3–2.8 s), and two steps of this scenario need
+  # two ticks inside it — the changed credential retried while the join is under way, the association that
+  # must still find the join in progress. Past the window the engine is right to start afresh, so the check
+  # reads a missing line. 16 s holds four to six ticks here and under load; the checks that wait for the
+  # timeout itself wait for the window and two ticks more (28 s). Restored when the scenario returns.
+  local JOIN_TIMEOUT=16
   boot_engine
   # walkthrough.done is durable within the 2 s wake window and survives an engine restart
   drop_action walkthrough.done '{}'
-  at_state "walkthrough.done lands in state.json promptly" 3 '.walkthrough_done == true'
-  has "walkthrough.done is committed to uci" 2 grep -q "walkthrough_done '1'" "$B/root/etc/config/travelcat"
+  at_state "walkthrough.done lands in state.json promptly" 8 '.walkthrough_done == true'
+  has "walkthrough.done is committed to uci" 8 grep -q "walkthrough_done '1'" "$B/root/etc/config/travelcat"
   stop_engine; boot_engine
-  at_state "walkthrough_done survives an engine restart" 5 '.walkthrough_done == true'
+  at_state "walkthrough_done survives an engine restart" 8 '.walkthrough_done == true'
 
   drop_action network.scan '{}'
-  has "picker list ready" 5 test -s "$B/tmp/run/travelcat/networks.json"
+  has "picker list ready" 8 test -s "$B/tmp/run/travelcat/networks.json"
 
   # join: associated w/o lease keeps joining; lease + first probe miss is ASSOCIATED (never OFFLINE);
   # the one-miss probe retries next pass (not 60 s later) and reaches ONLINE
   captive fail
   drop_action network.join '{"ssid":"Hilton Honors","psk":"hotel-psk-123"}'
-  at_state "join visible immediately" 4 '.joining == "Hilton Honors" and .state == "OFFLINE"'
+  at_state "join visible immediately" 8 '.joining == "Hilton Honors" and .state == "OFFLINE"'
   wifi assoc; ifstatus down
-  at_state "associated, no lease: ASSOCIATED while joining continues" 4 '.state == "ASSOCIATED" and .joining == "Hilton Honors"'
+  at_state "associated, no lease: ASSOCIATED while joining continues" 8 '.state == "ASSOCIATED" and .joining == "Hilton Honors"'
   ifstatus up
-  at_state "lease + probe miss: ASSOCIATED (never OFFLINE), joining cleared" 4 '.state == "ASSOCIATED" and .joining == null and .uplink_ssid == "Hilton Honors"'
-  has "travelmate handed back once leased" 4 grep -q '^travelmate start$' "$LOG"
+  at_state "lease + probe miss: ASSOCIATED (never OFFLINE), joining cleared" 8 '.state == "ASSOCIATED" and .joining == null and .uplink_ssid == "Hilton Honors"'
+  has "travelmate handed back once leased" 8 grep -q '^travelmate start$' "$LOG"
   captive ok
-  at_state "one-probe miss retried quickly → ONLINE" 4 '.state == "ONLINE"'
+  at_state "one-probe miss retried quickly → ONLINE" 8 '.state == "ONLINE"'
 
   # duplicate tap while joining: no second reload/stop/station, no lost position
   wifi none; ifstatus down
-  at_state "offline between joins" 5 '.state == "OFFLINE" and .joining == null'
+  at_state "offline between joins" 8 '.state == "OFFLINE" and .joining == null'
   local w0 s0
   w0=$(log_count '^wifi reload$'); s0=$(log_count '^travelmate stop$')
   drop_action network.join '{"ssid":"Cafe Free"}'
   at_state "Cafe Free joining" 10 '.joining == "Cafe Free"'
   has "first join reloads wifi" 8 bash -c "test \$(grep -c '^wifi reload$' '$LOG') -gt $w0"
   drop_action network.join '{"ssid":"Cafe Free"}'
-  has "duplicate join logged as already in progress" 3 grep -q "network.join: 'Cafe Free' already in progress" "$LOG"
+  has "duplicate join logged as already in progress" 8 grep -q "network.join: 'Cafe Free' already in progress" "$LOG"
   ck "duplicate join makes no second reload/stop/pause/station" "$(( $(log_count '^wifi reload$') - w0 )) $(($(log_count '^travelmate stop$') - s0)) $(log_count '^travelmate disable$') $(grep -c "option ssid 'Cafe Free'" "$B/root/etc/config/wireless")" "1 1 2 1"
   # changed credential on the same SSID updates the one station and retries
   drop_action network.join '{"ssid":"Cafe Free","psk":"now-locked-1"}'
-  has "changed credential retries the same station" 4 grep -q "network.join: retrying 'Cafe Free' with new credentials on radio1" "$LOG"
+  has "changed credential retries the same station" 8 grep -q "network.join: retrying 'Cafe Free' with new credentials on radio1" "$LOG"
   console cc 'for s in $(uci show wireless | sed -n "s/^wireless\.\([^.]*\)=wifi-iface$/\1/p"); do [ "$(uci -q get wireless.$s.ssid)" = "Cafe Free" ] && echo "$s $(uci -q get wireless.$s.encryption) $(uci -q get wireless.$s.disabled)"; done'
   ck "still exactly one station for the SSID, now psk2" "$OUT" "trm_uplink2 psk2 0"
   wifi assoc "Cafe Free"; ifstatus up; captive ok
-  at_state "Cafe Free associations + lease → ONLINE" 5 '.state == "ONLINE" and .joining == null and .uplink_ssid == "Cafe Free"'
+  at_state "Cafe Free associations + lease → ONLINE" 8 '.state == "ONLINE" and .joining == null and .uplink_ssid == "Cafe Free"'
   # join while already online on the same SSID: pure no-op
   local w1 s1
   w1=$(log_count '^wifi reload$'); s1=$(log_count '^travelmate stop$')
   drop_action network.join '{"ssid":"Cafe Free"}'
-  has "join while online is a no-op" 3 grep -q "network.join: already connected to 'Cafe Free'" "$LOG"
+  has "join while online is a no-op" 8 grep -q "network.join: already connected to 'Cafe Free'" "$LOG"
   ck "online duplicate does not reload or stop travelmate" "$(( $(log_count '^wifi reload$') - w1 )) $(($(log_count '^travelmate stop$') - s1))" "0 0"
 
   # timeout: no association → joining clears, travelmate gets the wheel back
   wifi none; ifstatus down
-  at_state "offline before timeout test" 5 '.state == "OFFLINE" and .joining == null'
+  at_state "offline before timeout test" 8 '.state == "OFFLINE" and .joining == null'
   local t0
   t0=$(log_count '^travelmate start$')
   drop_action network.join '{"ssid":"Wall-E","psk":"wall-e-pass"}'
-  at_state "Wall-E joining" 4 '.joining == "Wall-E"'
-  at_state "join timeout clears joining and stays OFFLINE" 7 '.joining == null and .state == "OFFLINE"'
-  has "timeout logged" 2 grep -q "join timed out: 'Wall-E'" "$LOG"
-  has "travelmate takes over after timeout" 3 bash -c "test \$(grep -c '^travelmate start$' '$LOG') -gt $t0"
+  at_state "Wall-E joining" 8 '.joining == "Wall-E"'
+  at_state "join timeout clears joining and stays OFFLINE" 28 '.joining == null and .state == "OFFLINE"'
+  has "timeout logged" 28 grep -q "join timed out: 'Wall-E'" "$LOG"
+  has "travelmate takes over after timeout" 28 bash -c "test \$(grep -c '^travelmate start$' '$LOG') -gt $t0"
   # forgetting the network in use applies the station removal (no orphan live STA left behind)
   wifi assoc "Cafe Free"; ifstatus up; captive ok
-  at_state "back online on Cafe Free before forget" 5 '.state == "ONLINE" and .uplink_ssid == "Cafe Free"'
+  at_state "back online on Cafe Free before forget" 8 '.state == "ONLINE" and .uplink_ssid == "Cafe Free"'
   local wf tf
   wf=$(log_count '^wifi reload$'); tf=$(log_count '^travelmate restart$')
   drop_action network.forget '{"ssid":"Cafe Free"}'
-  has "active uplink forgotten" 4 grep -q "uplink forgotten: 'Cafe Free'" "$LOG"
-  has "active forget reloads wifi to drop the live station" 4 bash -c "test \$(grep -c '^wifi reload$' '$LOG') -gt $wf"
-  has "active forget restarts travelmate" 4 bash -c "test \$(grep -c '^travelmate restart$' '$LOG') -gt $tf"
+  has "active uplink forgotten" 8 grep -q "uplink forgotten: 'Cafe Free'" "$LOG"
+  has "active forget reloads wifi to drop the live station" 8 bash -c "test \$(grep -c '^wifi reload$' '$LOG') -gt $wf"
+  has "active forget restarts travelmate" 8 bash -c "test \$(grep -c '^travelmate restart$' '$LOG') -gt $tf"
   wifi none; ifstatus down
-  at_state "offline after forgetting the active uplink" 5 '.state == "OFFLINE" and .uplink_ssid == null'
+  at_state "offline after forgetting the active uplink" 8 '.state == "OFFLINE" and .uplink_ssid == null'
 }
 
 scenario_wpa3() {   # joining the new home is the one thing a recipient must do right (DESIGN §6):
@@ -1338,6 +1359,39 @@ scenario_wpa3() {   # joining the new home is the one thing a recipient must do 
   has "the timeout is the ordinary one" 3 grep -q "join timed out: 'Office Suite'" "$LOG"
   console w6 'for s in $(uci show wireless | sed -n "s/^wireless\.\([^.]*\)=wifi-iface$/\1/p"); do [ "$(uci -q get wireless.$s.ssid)" = "Office Suite" ] && uci -q get wireless.$s.encryption; done'
   ck "…attempted as psk2 (never sae): the refusal is honest, not a mis-typed WPA3 join" "$OUT" psk2
+}
+
+teeth_one() {   # <a scenario's own `at_state …` or `has …` line, by eval> — in a subshell: the check must go RED, inside its budget
+  local kind=$1 label=$2 secs=$3 t0=$SECONDS rc
+  if [ "$kind" = at_state ]; then at_state "$label" "$secs" "$4" >/dev/null 2>&1; else has "$label" "$secs" "${@:4}" >/dev/null 2>&1; fi
+  rc=$?
+  if [ $rc = 0 ]; then printf 'NOTEETH\t%s\t%s\t%s\n' "$label" "$secs" "$((SECONDS - t0))"
+  else printf 'ok\t%s\t%s\t%s\n' "$label" "$secs" "$((SECONDS - t0))"; fi
+}
+scenario_teeth() {   # the waits scenario_connect widened, and the one in scenario_extras, still have teeth
+  # Those waits are 8 s and 12 s because the engine's own latency sits 1.2–2.2 s under the old budgets (the
+  # measurements are at scenario_connect). A wider wait is right only if it still ends in RED when nothing
+  # happens: here no engine runs, the state is frozen on an empty object and the log is empty, and every one of
+  # those checks — taken from the scenarios' own lines, never copied — must fail, and fail inside its budget.
+  # The intentional reds are not counted; a check that passes here, or runs past its budget, is this scenario's
+  # one real red.
+  local me=$0 line r label secs el n=0 bad=0 resf   # not `f`: run() counts this scenario's reds in its own local f
+  local STATE=$B/teeth-state.json LOG=$B/teeth-log w0=0 t0=0 wf=0 tf=0   # the log checks compare against these counters
+  stop_engine; reset_world
+  echo '{}' > "$STATE"; : > "$LOG"; mkdir -p "$B/teeth"
+  while IFS= read -r line; do
+    line=${line%%   # *}; n=$((n + 1)); eval "teeth_one $line > '$B/teeth/$n.res' &"   # (a line's own trailing comment goes first: after it, a redirect would be comment too) all at once: thirty waits of 8 s take 8 s
+  done < <(awk '/^scenario_connect\(\) \{/ { on = 1 } /^scenario_extras\(\) \{/ { on = 2 } /^}$/ { on = 0 }   # a scenario ends at its own brace: a line that merely starts with one is its text
+            on == 1 && /^  (at_state|has) "[^"]+" (8|28) / { print } on == 2 && /extroot[.]busy=install" 12 / { print }' "$me")
+  wait
+  for resf in "$B/teeth/"*.res; do
+    IFS=$'\t' read -r r label secs el < "$resf"
+    if [ "$r" = ok ] && [ "$el" -le $((secs + 1)) ]; then PASS=$((PASS + 1)); echo "  PASS teeth: '$label' goes red ${el}s in, inside its ${secs}s, when nothing happens"
+    else bad=$((bad + 1)); echo "  FAIL teeth: '$label' $r after ${el}s of its ${secs}s — it does not go red inside its budget when nothing happens"; fi
+  done
+  ck "every widened wait was put to the test" "$(ls "$B/teeth/"*.res 2>/dev/null | wc -l)" "$n"
+  FAIL=$((FAIL + bad))
+  rm -rf "$B/teeth"
 }
 
 scenario_trust() {   # saved-network trust toggle + blocklist gating (DESIGN §4)
@@ -1529,13 +1583,16 @@ AllowedIPs = 0.0.0.0/0
   ck "no late timeout error after manual disconnect" "$(sval '"\(.vpn.state) \(.vpn.error) \(.vpn.failed_id)"')" "off null null"
 }
 
+configured_cat() {   # ONE console line: the guest console reads one line per tag, and a multiline command runs only
+  # its first line — the setup must land whole for a restart to have an uplink to forget
+  console h0 'uci -q set travelcat.config.walkthrough_done=1; uci -q set travelcat.config.family_name="Miller"; uci -q set travelcat.config.dns_profile="quad9"; uci -q set travelcat.config.ota_auto=1; uci -q set travelmate.home=uplink; uci -q set travelmate.home.ssid="HomeNet"; uci -q set travelmate.home.encryption="psk2"; uci -q set travelmate.home.key="home-key-1"; uci -q set travelmate.home.priority="1"; uci -q set wireless.trm_home=wifi-iface; uci -q set wireless.trm_home.mode="sta"; uci -q set wireless.trm_home.ssid="HomeNet"; uci -q set wireless.trm_home.network="trm_wwan"; uci -q set wireless.trm_home.encryption="psk2"; uci -q set wireless.trm_home.key="home-key-1"; uci -q set wireless.trm_home.device="radio1"; uci -q set wireless.trm_home.disabled="1"; uci -q set travelcat.home=saved; uci -q set travelcat.home.ssid="HomeNet"; uci -q set travelcat.home.trusted="1"; uci commit travelmate; uci commit wireless; uci commit travelcat; echo "sections=$(uci -q show travelmate | grep -c "=uplink$")"'
+}
+
 scenario_handover() {   # handing the cat to someone else (DESIGN §6): walkthrough.restart shows setup
   boot_engine           # again, pre-filled, and forgets the uplink — nothing else, ever; the first-run
   # signpost (the portal probe pins, tc-state's worker) goes up while there is no uplink and setup is
   # pending, and comes down the moment the cat is online or setup is done — no walled garden after.
-  # ONE console line: the guest console reads one line per tag, and a multiline command runs only
-  # its first line — the setup below must land whole for the restart to have an uplink to forget.
-  console h0 'uci -q set travelcat.config.walkthrough_done=1; uci -q set travelcat.config.family_name="Miller"; uci -q set travelcat.config.dns_profile="quad9"; uci -q set travelcat.config.ota_auto=1; uci -q set travelmate.home=uplink; uci -q set travelmate.home.ssid="HomeNet"; uci -q set travelmate.home.encryption="psk2"; uci -q set travelmate.home.key="home-key-1"; uci -q set travelmate.home.priority="1"; uci -q set wireless.trm_home=wifi-iface; uci -q set wireless.trm_home.mode="sta"; uci -q set wireless.trm_home.ssid="HomeNet"; uci -q set wireless.trm_home.network="trm_wwan"; uci -q set wireless.trm_home.encryption="psk2"; uci -q set wireless.trm_home.key="home-key-1"; uci -q set wireless.trm_home.device="radio1"; uci -q set wireless.trm_home.disabled="1"; uci -q set travelcat.home=saved; uci -q set travelcat.home.ssid="HomeNet"; uci -q set travelcat.home.trusted="1"; uci commit travelmate; uci commit wireless; uci commit travelcat; echo "sections=$(uci -q show travelmate | grep -c "=uplink$")"'
+  configured_cat
   ck "the configured cat exists: one uplink, one station, one saved record" "$(echo "$OUT" | tail -n 1)" "sections=1"
   wifi assoc; ifstatus up; captive ok
   at_state "a configured, online cat" 12 '.state == "ONLINE" and .walkthrough_done == true and .family_name == "Miller"'
@@ -1556,6 +1613,8 @@ scenario_handover() {   # handing the cat to someone else (DESIGN §6): walkthro
   console h5 'uci -q get dhcp.@dnsmasq[0].address | tr " " "\n" | grep -c "/192.168.77.1"'
   ck "…the nine probe hosts are pinned and the cat's own two names stay" "$OUT" 11
   ck "…one log line for the flip" "$(log_count 'portal signpost on')" 1
+  has "…and the answers with them: the signpost's page is where every probe path in the docroot leads" 5 test -s "$RUNH/portal/index.html"
+  ck "…a page that opens the app — its refresh, and a link to tap" "$(grep -c 'http://travel.cat/' "$RUNH/portal/index.html" 2>/dev/null)" 2
   console h6 'uci -q get travelcat.config.walkthrough_done; uci -q get travelcat.config.walkthrough_show'
   ck "walkthrough_done stays 1 in uci — the updater's nightly gate keeps reading it (the ota suite proves the pass)" "$(echo "$OUT" | head -n 1)" 1
   ck "…and the signpost flag is what says show setup again" "$(echo "$OUT" | sed -n 2p)" 1
@@ -1574,10 +1633,18 @@ scenario_handover() {   # handing the cat to someone else (DESIGN §6): walkthro
   # The flag holds the uptime the pass started at (tc-ota writes int(/proc/uptime)); write it the
   # way tc-ota does — a bare touch or a small constant reads as a stale flag and is removed.
   console h8 'awk "{print int(\$1) - 1}" /proc/uptime > /var/run/travelcat/update.running; echo ok'
+  local r; r=$(log_count 'action refused: walkthrough.restart during a firmware update')
   drop_action walkthrough.restart '{}'
-  has "refused while a firmware update is in flight" 8 grep -q 'action refused: walkthrough.restart during a firmware update' "$LOG"
+  has "refused while a firmware update is in flight — the job and the seconds to wait, in the log" 8 log_count_after 'action refused: walkthrough.restart during a firmware update [(]about [0-9]*s left[)]' "$r"
   console h9 'rm -f /var/run/travelcat/update.running; uci -q get travelcat.config.walkthrough_show'
   ck "…and the refusal changed nothing" "$OUT" 1
+
+  # a reboot of a cat mid-hand-over (after the steps that need the admin token, which is tmpfs too): the page is
+  # gone with the boot, the pins are not. The worker reads them back from uci, finds no answer in the docroot, and
+  # puts the page back — no second flip of the signpost
+  stop_engine; rm -rf "$B/tmp"; mkdir -p "$B/tmp"; boot_engine
+  has "after a reboot the page is back in the docroot, under the pins that never went down" 12 test -s "$RUNH/portal/index.html"
+  ck "…and that is no second flip of the signpost: still one log line" "$(log_count 'portal signpost on')" 1
 
   # the recipient picks their own Wi-Fi while setup is still pending: the signpost comes down at once
   wifi assoc; ifstatus up; captive ok
@@ -1585,9 +1652,11 @@ scenario_handover() {   # handing the cat to someone else (DESIGN §6): walkthro
   has "the signpost came down once there was an uplink" 10 count_reaches 'portal signpost off' 1
   console h10 'uci -q get dhcp.@dnsmasq[0].address | grep -c connectivitycheck'
   ck "…no pins left while the cat is online: the probes pass through" "$OUT" 0
+  has "…and the answers left the docroot with them: no probe path exists while the cat is online" 5 test ! -e "$RUNH/portal"
   stop_engine; reset_world; boot_engine   # the pins must also be re-asserted by a fresh engine on the same flash
   at_state "engine back up, still mid-setup, offline" 12 '.state == "OFFLINE" and .walkthrough_done == false'
   has "…the fresh engine puts the signpost up again" 10 bash -c "grep -q connectivitycheck.gstatic.com '$B/root/etc/config/dhcp'"
+  has "…and its answers again" 5 test -s "$RUNH/portal/index.html"
   # done again: the walkthrough flag lands, the signpost flag clears, the pins stay down
   drop_action walkthrough.done '{}'
   at_state "the recipient finishes setup" 8 '.walkthrough_done == true'
@@ -1596,6 +1665,7 @@ scenario_handover() {   # handing the cat to someone else (DESIGN §6): walkthro
   wifi none; ifstatus down
   at_state "offline again after setup" 8 '.state == "OFFLINE"'
   has "…and a done cat keeps no probe pins even offline (the worker lifts them)" 10 bash -c "test \$(grep -c connectivitycheck '$B/root/etc/config/dhcp') -eq 0"
+  has "…nor any answer: the page leaves the docroot with the pins" 5 test ! -e "$RUNH/portal"
   # the fresh engine's log is what remains (reset_world truncates at the re-boot above): one flip
   # each way since it took over, on from the re-assert, off when the recipient finished setup —
   # the worker's flip trails the published state by a tick, so this is a wait, not an instant read
@@ -1973,7 +2043,7 @@ scenario_extras() {   # Tailscale install/connect/login-URL/reconnect, whitelist
   echo 3 > "$MOCK/slow-apk"
   cgi e2 extras.install '{"name":"tailscale"}'
   ck "extras.install tailscale queued (no admin needed)" "$OUT" '{"ok":true,"queued":true}'
-  at_state "install in progress publishes extroot.busy=install" 8 '.storage.extroot.busy == "install" and .storage.extroot.state == "active"'
+  at_state "install in progress publishes extroot.busy=install" 12 '.storage.extroot.busy == "install" and .storage.extroot.state == "active"'   # 8 s was crossed once in build 202612220230's proof, under the same load as scenario connect's budgets
   at_state "tailscale installed (state installed, busy cleared)" 15 '.storage.extras.tailscale.installed == true and .storage.extras.tailscale.state == "installed" and .storage.extroot.busy == null'
   has "apk update + apk add tailscale" 5 bash -c "grep -q '^apk update' '$LOG' && grep -q '^apk add .*tailscale' '$LOG'"
   console x1 'uci -q get network.tailscale.proto; uci -q get network.tailscale.device; uci -q get firewall.zone_tailscale.name; uci -q get firewall.zone_tailscale.masq; uci -q get firewall.zone_tailscale.mtu_fix; uci -q get firewall.ts_lan.src; uci -q get firewall.ts_lan.dest; uci -q get firewall.lan_ts.src; uci -q get firewall.lan_ts.dest; uci -q get travelcat.config.tailscale; ls /etc/rc.d/S??tailscale 2>/dev/null | wc -l'
@@ -2675,8 +2745,73 @@ EOF
   ck "…and the bundle that left while the engine ran is no longer loaded" "$(grep -c 'extras: 2 engine action(s) loaded' "$LOG")" 1
   ck "…and only what is installed: the one that left while the engine ran is not asked for" "$(grep -c "action refused: unknown op 'late.ping'" "$LOG")" 2
 }
+# The job gate with NO job: tc-state's job_busy once read a missing update.running as "a job started at
+# uptime 0", so for the first 1800 s after every boot the reboot op and walkthrough.restart (the hand-
+# over action) were refused. The sandbox's uptime is the host's, so a boot-fresh unit is staged by the
+# engine's and tc-api's own sim hook (TC_SIM_UPTIME_OFFSET); every count here starts at its own trigger.
+scenario_jobbusy() {
+  UPTIME_OFFSET=$(( $(cut -d. -f1 /proc/uptime) - 528 ))   # unit B, 16:21: 528 s after a boot
+  boot_engine
+  at_state "a boot-fresh unit: 528 s up, inside the window" 8 '.uptime >= 528 and .uptime < 1800'
+  ck "no job of any kind has written a flag" "$([ -e "$RUNH/update.running" ] && echo flag || echo none)" none
+  local n r
+  # a. the reboot op reaches the reboot path: through tc-api's answer, then through the engine
+  n=$(log_count '^reboot$')
+  cgi a1 reboot '{}'
+  ck "tc-api queues a reboot on a boot-fresh unit" "$OUT" '{"ok":true,"queued":true}'
+  has "…and the reboot op reaches the reboot path" 8 log_count_after '^reboot$' "$n"
+  ck "…no refusal in the log" "$(log_count 'action refused: reboot')" 0
+  # b. walkthrough.restart runs its whole branch
+  configured_cat
+  wifi assoc; ifstatus up; captive ok
+  at_state "a configured, online cat" 12 '.state == "ONLINE" and .walkthrough_done == true'
+  console b0 "$(slider pressed); echo ok"
+  n=$(log_count 'setup shows again, uplink forgotten')
+  cgi b1 walkthrough.restart '{}'
+  ck "tc-api queues walkthrough.restart on a boot-fresh unit" "$OUT" '{"ok":true,"queued":true}'
+  at_state "…and setup is pending again" 8 '.walkthrough_done == false and .family_name == "Miller"'
+  has "…its full branch ran: the trace line, written after the trigger" 8 log_count_after 'walkthrough restart: setup shows again, uplink forgotten' "$n"
+  console b2 'uci -q show travelmate | grep -c "=uplink$"; uci -q show wireless | grep -c "mode=sta"'
+  ck "…the uplink is gone from uci too" "$OUT" "0
+0"
+  # c. a job flag written seconds ago, inside the window
+  # what tc-ota writes at the flash, in this unit's own uptime (the sim hook's offset taken off)
+  console c0 'awk -v o="$TC_SIM_UPTIME_OFFSET" "{print int(\$1) - o - 3}" /proc/uptime > /var/run/travelcat/update.running; cat /var/run/travelcat/update.running'
+  n=$(log_count '^reboot$'); r=$(log_count 'action refused: reboot during a firmware update')
+  drop_action reboot '{}'
+  has "reboot refused while the update runs: the job and the seconds left, in the log" 8 log_count_after 'action refused: reboot during a firmware update [(]about [0-9]*s left[)]' "$r"
+  has "…the refusal is the engine's own words, 1797 s give or take a pass" 4 bash -c "grep -q -E 'reboot during a firmware update \(about 179[0-9]s left\)' '$LOG'"
+  ck "…and nothing reached the reboot path" "$(log_count '^reboot$')" "$n"
+  r=$(log_count 'action refused: walkthrough.restart during a firmware update')
+  local d; d=$(log_count 'walkthrough restart:')
+  console c1 "$(slider pressed); echo ok"
+  drop_action walkthrough.restart '{}'
+  has "walkthrough.restart refused the same way" 8 log_count_after 'action refused: walkthrough.restart during a firmware update [(]about [0-9]*s left[)]' "$r"
+  has "…the spool file is consumed" 6 spool_empties
+  ck "…and the branch never ran" "$(log_count 'walkthrough restart:')" "$d"
+  # …and tc-api's answer says it too, instead of queueing what the engine would drop with a log line
+  console c2 "$(slider pressed); echo ok"
+  local q; q=$(spool_count)
+  cgi c3 reboot '{}'
+  ck "tc-api answers the reboot with the job and the seconds left (1797 s give or take a pass)" "$(echo "$OUT" | jq -r '.error + " " + .hint' | grep -c -E '^busy A firmware update is running - give it about 179[0-9]s more, then try again\.$')" 1
+  ck "…as JSON, the shape of its other refusals" "$(echo "$OUT" | jq -r 'keys | sort | join(",")')" "error,hint"
+  cgi c4 walkthrough.restart '{}'
+  ck "…and walkthrough.restart" "$(echo "$OUT" | jq -r '.error + " " + .hint' | grep -c -E '^busy A firmware update is running - give it about 179[0-9]s more, then try again\.$')" 1
+  ck "…nothing queued for either" "$(( $(spool_count) - q ))" 0
+  # d. a flag older than the window: not busy (the host's own uptime stands in for a long-up unit)
+  stop_engine; reset_world; UPTIME_OFFSET=0; boot_engine
+  at_state "engine up" 8 '.uptime > 1900'
+  console d0 "echo $(( $(cut -d. -f1 /proc/uptime) - 1900 )) > /var/run/travelcat/update.running; echo ok"   # the host's uptime is this unit's: no offset
+  n=$(log_count '^reboot$')
+  drop_action reboot '{}'
+  has "a job flag older than the window is not busy: the reboot path" 8 log_count_after '^reboot$' "$n"
+  ck "…the stale flag is gone" "$([ -e "$RUNH/update.running" ] && echo flag || echo none)" none
+  ck "…and no refusal" "$(log_count 'action refused: reboot during')" 0
+  cgi d1 reboot '{}'
+  ck "…tc-api queues again" "$OUT" '{"ok":true,"queued":true}'
+}
 # ---- main -------------------------------------------------------------------------------------------------
-SCENARIOS=(walk wired adopt dns portal_dance degraded actions led ota init api generic restart drain connect trust vpn vpn_timeout wifi_password admin handover wpa3 storage storage_resume storage_safety storage_yank extras extras_channel extras_hooks library storage_race storage_lock)
+SCENARIOS=(walk wired adopt dns portal_dance degraded actions led ota init api generic restart drain connect teeth trust vpn vpn_timeout wifi_password admin handover jobbusy wpa3 storage storage_resume storage_safety storage_yank extras extras_channel extras_hooks library storage_race storage_lock)
 if [[ ${1:-} == list ]]; then printf '%s\n' "${SCENARIOS[@]}"; exit 0; fi
 if [[ ${1:-} == bench ]]; then   # bench '<command>' — one command on a fresh device (engine off), for writing scenarios
   [[ $# -eq 2 ]] || { echo "usage: $0 bench '<command>'" >&2; exit 2; }

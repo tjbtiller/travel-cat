@@ -147,27 +147,54 @@ RESULT identity (rom): pass=93 fail=0
     printf 'fixture image\n' > "$RT/images/travelcat-25.12.6-unit-generic-sysupgrade.bin"
     pr() { tools/dev/proof-receipt.sh "$RT" "$RTID" "$@"; }
     pr_entries() { printf '%s\n' "$@" > "$RT/build/proof/.$RTID.body.json.checks"; }
-    pr_entries '{"name":"firstboot","rc":0,"pass":659,"fail":0,"seconds":152,"ok":true,"decided":"first"}' \
-      '{"name":"tcstate","rc":0,"pass":823,"fail":0,"seconds":809,"ok":true,"first":{"rc":1,"pass":823,"fail":1},"rerun":{"rc":0,"pass":29,"fail":0,"seconds":48},"decided":"rerun"}'
+    # the five suites of the full matrix, as build-image.sh records them
+    E_FIRSTBOOT='{"name":"firstboot","rc":0,"pass":659,"fail":0,"seconds":152,"ok":true,"decided":"first"}'
+    E_TCSTATE='{"name":"tcstate","rc":0,"pass":823,"fail":0,"seconds":809,"ok":true,"first":{"rc":1,"pass":823,"fail":1},"rerun":{"rc":0,"pass":29,"fail":0,"seconds":48},"decided":"rerun"}'
+    E_OTA='{"name":"ota","rc":0,"pass":296,"fail":0,"seconds":695,"ok":true}'
+    E_WEB='{"name":"web","rc":0,"pass":377,"fail":0,"seconds":245,"ok":true}'
+    E_E2E='{"name":"e2e","rc":0,"pass":58,"fail":0,"seconds":171,"ok":true}'
+    pr_refused() {   # pr_refused <the tool's whole refusal line> <entries…>: no receipt, and the reason named
+      pr_entries "${@:2}"
+      local out; out=$(pr generic 2>&1); rm -f "$RT/build/proof/.$RTID.body.json.checks"
+      [ "$out" = "proof-receipt: $1" ] && [ ! -e "$RT/build/proof/$RTID.json" ] && [ "$(pr generic --completed x >/dev/null 2>&1; echo $?)" != 0 ]
+    }
+    pr_entries "$E_FIRSTBOOT" "$E_TCSTATE" "$E_OTA" "$E_WEB" "$E_E2E"
     if pr generic --proof-seconds 2110 >/dev/null; then
       got=$(jq -c '{tier, ok, n: (.checks | length), decided: .checks[1].decided, commit, build_id, sha: .images.generic, proof_seconds}' "$RT/build/proof/$RTID.json" 2>/dev/null)
-      [ "$got" = "{\"tier\":\"full\",\"ok\":true,\"n\":2,\"decided\":\"rerun\",\"commit\":\"$(git rev-parse --short HEAD)\",\"build_id\":\"$RTID\",\"sha\":\"$(sha256sum "$RT/images/travelcat-25.12.6-unit-generic-sysupgrade.bin" | awk '{print $1}')\",\"proof_seconds\":2110}" ] \
-        || { echo "land.sh --selftest: RED — the receipt: tier, checks, ok, commit and the image sha256 (got: ${got:-not valid JSON})" >&2; fail=1; }
+      [ "$got" = "{\"tier\":\"full\",\"ok\":true,\"n\":5,\"decided\":\"rerun\",\"commit\":\"$(git rev-parse --short HEAD)\",\"build_id\":\"$RTID\",\"sha\":\"$(sha256sum "$RT/images/travelcat-25.12.6-unit-generic-sysupgrade.bin" | awk '{print $1}')\",\"proof_seconds\":2110}" ] \
+        || { echo "land.sh --selftest: RED — the receipt: tier full, the five checks, ok, commit and the image sha256 (got: ${got:-not valid JSON})" >&2; fail=1; }
       [ ! -e "$RT/build/proof/.$RTID.body.json.checks" ] \
         || { echo "land.sh --selftest: RED — the entries a receipt was written from are consumed, not left to be assembled twice" >&2; fail=1; }
     else
-      echo "land.sh --selftest: RED — a green set with a rerun-decided entry writes a green receipt" >&2; fail=1
+      echo "land.sh --selftest: RED — the five suites, a green set with a rerun-decided entry, write a green receipt" >&2; fail=1
     fi
     rm -f "$RT/build/proof/$RTID.json"
-    pr_entries '{"name":"ota","rc":0,"pass":296,"fail":0,"seconds":695,"ok":true}' '{"name":"e2e","rc":1,"pass":57,"fail":1,"seconds":171,"ok":false}'
+    # the receipt is THE full matrix or nothing: a partial entries file (a matrix that died mid-run leaves
+    # one), a suite counted twice, a suite that is not one of the five, each refused with the reason named
+    pr_refused 'not the full matrix — refused: missing e2e' "$E_FIRSTBOOT" "$E_TCSTATE" "$E_OTA" "$E_WEB" \
+      || { echo "land.sh --selftest: RED — a partial entries file (four suites) must be refused, naming what is missing" >&2; fail=1; }
+    pr_refused 'not the full matrix — refused: duplicated e2e' "$E_FIRSTBOOT" "$E_TCSTATE" "$E_OTA" "$E_WEB" "$E_E2E" "$E_E2E" \
+      || { echo "land.sh --selftest: RED — a suite that appears twice must be refused, naming it" >&2; fail=1; }
+    pr_refused 'not the full matrix — refused: not a suite of the matrix sim' "$E_FIRSTBOOT" "$E_TCSTATE" "$E_OTA" "$E_WEB" "$E_E2E" '{"name":"sim","rc":0,"pass":1,"fail":0,"seconds":0,"ok":true}' \
+      || { echo "land.sh --selftest: RED — a suite that is not one of the five must be refused, naming it" >&2; fail=1; }
+    pr_refused 'not the full matrix — refused: missing firstboot tcstate ota web' "$E_E2E" \
+      || { echo "land.sh --selftest: RED — one suite alone is no receipt, however green" >&2; fail=1; }
+    rm -f "$RT/build/proof/$RTID.json"
+    pr_entries "$E_FIRSTBOOT" "$E_TCSTATE" "$E_OTA" "$E_WEB" '{"name":"e2e","rc":1,"pass":57,"fail":1,"seconds":171,"ok":false}'
     if pr generic >/dev/null 2>&1 || [ -e "$RT/build/proof/$RTID.json" ]; then
-      echo "land.sh --selftest: RED — one not-ok entry: red, and no receipt written" >&2; fail=1; fi
+      echo "land.sh --selftest: RED — one not-ok entry among the five: red, and no receipt written" >&2; fail=1; fi
     pr_entries 'not a check entry'
     if pr generic >/dev/null 2>&1 || [ -e "$RT/build/proof/$RTID.json" ]; then
       echo "land.sh --selftest: RED — a line that is not a check entry refuses the receipt" >&2; fail=1; fi
-    pr_entries '{"name":"ota","rc":0,"pass":296,"fail":0,"seconds":695,"ok":true}'
+    pr_entries "$E_FIRSTBOOT" "$E_TCSTATE" "$E_OTA" "$E_WEB" "$E_E2E"
     [ "$(pr generic --completed 'assembled by hand' --proof-seconds 0 >/dev/null && jq -r '.ok, .completed, (.images | keys | join(","))' "$RT/build/proof/$RTID.json" | tr '\n' ' ')" = "true assembled by hand generic " ] \
       || { echo "land.sh --selftest: RED — --completed is recorded; only the targets asked for are named" >&2; fail=1; }
+    # the publisher judges a receipt by the same rule, where the release leaves: the gate is in publish-ota.sh itself
+    grep -q 'is not the full matrix — refused' tools/publish-ota.sh || { echo "land.sh --selftest: RED — publish-ota.sh must refuse a receipt that is not the full matrix" >&2; fail=1; }
+    # release.sh keeps its release lock, and no child inherits the fd: the simulators' guests once held it after a matrix
+    lockline=$(grep -n '^flock -n 8 || die' tools/dev/release.sh | cut -d: -f1)
+    if [ -z "$lockline" ] || [ "$(sed -n "$((lockline + 1))p" tools/dev/release.sh | cut -c1)" != "(" ] || [ "$(grep -v -E '^[[:space:]]*$' tools/dev/release.sh | tail -1)" != ") 8>&-" ]; then
+      echo "land.sh --selftest: RED — release.sh must run everything after its lock in a subshell that closes the lock's fd" >&2; fail=1; fi
     rm -rf "$RT"
     if ! tools/dev/unit-lease.sh --selftest >/dev/null 2>&1; then
       echo "land.sh --selftest: RED — unit-lease --selftest" >&2; fail=1; fi

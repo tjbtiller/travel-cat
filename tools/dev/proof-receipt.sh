@@ -18,7 +18,8 @@
 #          passes its own wall time, else the sum of the recorded suite seconds, a rerun's
 #          included. `completed` is set only by --completed: one sentence saying how a receipt
 #          that the proof step did not write itself was completed.
-# Green only when EVERY entry is ok: a red set writes nothing and exits 1. Written whole (a
+# Green only when the entries are the whole matrix and EVERY one is ok: anything else writes nothing and
+# exits 1, naming what is missing, duplicated or extra. Written whole (a
 # temporary file, then renamed), never a half receipt. Every target's image must be on disk: the
 # receipt names what was proven by hash.
 # Never prints a router name, SSID or key.
@@ -51,6 +52,21 @@ checks=$(jq -cs 'map(if (type == "object" and (.name | type == "string") and (.r
                            and (.ok | type == "boolean")) then . else error("not a check entry: \(.)") end)' "$entries") \
   || die "$entries holds a line that is not a check entry — refused"
 [ "$(jq length <<<"$checks")" -gt 0 ] || die "$entries holds no check entry — refused"
+# THE full matrix, and nothing less: exactly these five suites, each once. build-image.sh appends one
+# entry per suite as it finishes, so a matrix that dies mid-run leaves a partial entries file beside the
+# image — completed by hand from that file, it must not become the green receipt a publish accepts.
+PROOF_SUITES='firstboot tcstate ota web e2e'
+missing="" duplicated="" stranger=""
+for suite in $PROOF_SUITES; do
+  case "$(jq --arg s "$suite" 'map(select(.name == $s)) | length' <<<"$checks")" in
+    0) missing="$missing $suite" ;; 1) ;; *) duplicated="$duplicated $suite" ;;
+  esac
+done
+for name in $(jq -r '.[].name' <<<"$checks"); do
+  case " $PROOF_SUITES " in *" $name "*) ;; *) stranger="$stranger $name" ;; esac
+done
+[ -z "$missing$duplicated$stranger" ] \
+  || die "not the full matrix — refused:${missing:+ missing$missing}${duplicated:+ duplicated$duplicated}${stranger:+ not a suite of the matrix$stranger}"
 
 # the images this proof names: every target's, by hash of the file on disk
 pin=$(sed -n 's/^OPENWRT=//p' "$root/tools/build-image.sh" | head -1)

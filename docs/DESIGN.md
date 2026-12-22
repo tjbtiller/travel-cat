@@ -577,8 +577,8 @@ for every tier so a non-technical user can set their own router password.
   override, hotel-network tips card, speed chip.
 
 **Advanced** (+):
-- LuCI link (`http://travel.cat/luci/` — `/www/luci` symlink shipped in the image, warned: "the workshop — easy to
-  break things here")
+- No LuCI link: the image ships LuCI's files but no interpreter that runs them, so the PWA offers no
+  way in and `/luci/` is absent (`tools/simulate-firstboot.sh http` asserts both)
 - **Needs the physical side switch** (`admin.request`): flip the side mode slider, the
   `/etc/rc.button/BTN_0` handler writes the 60 s admin token, `state.admin.unlocked` shows
   the countdown, and `tier.set` to `advanced` is accepted only while the grant is live.
@@ -586,8 +586,8 @@ for every tier so a non-technical user can set their own router password.
   identity re-arm / reset from the PWA (the PWA reset scaffold was removed in the UX
   pass rather than posted to an absent action), travelmate log download.
 
-Everything else (vlan, packages, DDNS, etc.) is simply absent from the PWA but remains
-available under LuCI for advanced users.
+Everything else (vlan, packages, DDNS, etc.) is simply absent from the PWA. There is no LuCI to
+fall back to: the image carries its files without the uhttpd interpreter that runs them.
 
 ---
 

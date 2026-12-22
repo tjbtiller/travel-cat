@@ -8,10 +8,10 @@
 #
 # 1. dropbear offers no password auth: PasswordAuth off (-s), RootPasswordAuth off (-g).
 # 2. A blank root password becomes a lock token. Blank is the one dangerous state — with password
-#    auth on, dropbear logs in an empty password, and LuCI and the console ask for none. The token
+#    auth on, dropbear logs in an empty password, and the console asks for none. The token
 #    starts with `*`, the stock form for a system user that cannot log in: BusyBox login lets an
 #    EMPTY field (or exactly `!`) in without a password, and no crypt() output ever equals the
-#    token. A root password the owner set by hand is left alone: it opens LuCI and the console,
+#    token. A root password the owner set by hand is left alone: it opens the console,
 #    never SSH.
 # 3. /etc/dropbear/authorized_keys becomes exactly /etc/travelcat/owner-ssh.pubkey — the image's
 #    owner keys (ROM, never kept, so the next image rotates them). Not a merge: a kept or

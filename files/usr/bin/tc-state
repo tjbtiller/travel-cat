@@ -35,11 +35,16 @@ SCAN_CACHE=${TC_SCAN_CACHE:-60}     # picker scans run ONLY on request (network.
 
 CAPTIVE_URL='http://captive.apple.com/hotspot-detect.html'   # the endpoint iOS itself uses
 # The first-run signpost: while the cat has no uplink and the walkthrough is not done, these probe
-# hostnames resolve to the cat and the /www CGI stubs answer them with a 302 to http://travel.cat/
-# — the OS shows its "sign in to network" prompt, and tapping it opens the app. No pins, no
-# interception once the cat is online or setup is done: the probes pass through.
+# hostnames resolve to the cat, and their URL paths are answered with one page that opens
+# http://travel.cat/ — the OS shows its "sign in to network" prompt, and tapping it opens the app.
+# The answers are static files, not CGI: uhttpd runs CGI under ONE prefix (/cgi-bin: tc-api, LuCI;
+# a second one on its command line is what release 202612212208 broke), so each probe path in the
+# docroot is a symlink the image ships to PORTAL_ANSWERS, and the path exists exactly as long as that
+# directory does. No pins, no answers once the cat is online or setup is done: the probes pass through.
 PORTAL_PIN_HOSTS='connectivitycheck.gstatic.com connectivitycheck.android.com www.google.com captive.apple.com www.msftconnecttest.com www.msftncsi.com dns.msftconnecttest.com dns.msftncsa.com detectportal.firefox.com'
 PORTAL_PIN_IP='192.168.77.1'
+PORTAL_ANSWERS=$RUN/portal                    # what /www/<probe> leads to: tmpfs, empty at every boot
+PORTAL_PAGE=/usr/lib/travelcat/portal.html    # the one answer, served at every probe path (as index.html)
 DOH_PORT=5353
 DOH_QUERY='AAABAAABAAAAAAAAB2V4YW1wbGUDY29tAAABAAE'           # example.com A, RFC 8484 GET
 DNSMASQ='dhcp.@dnsmasq[0]'
@@ -89,12 +94,14 @@ media_sync_sig=""
 . /usr/lib/travelcat/storage.sh
 # shellcheck source=/dev/null
 . /usr/lib/travelcat/media.sh
+# shellcheck source=/dev/null
+. /usr/lib/travelcat/job.sh   # tc_job_busy: the job flag tc-api reads the same way
 # installed extras bundles: their engine.sh and ops (extras-hook.sh, docs/OTA.md §5.1)
 # shellcheck source=/dev/null
 [ -r /usr/lib/travelcat/extras-hook.sh ] && . /usr/lib/travelcat/extras-hook.sh
 
 log() { logger -t tc-state "$*"; }
-now() { read -r UP _ < /proc/uptime; UP=${UP%%.*}; }
+now() { tc_uptime; UP=$up; }
 # Same UI-idle law as tc-ota (its UI_IDLE): the app touches $UI on each state read, so a user
 # with the PWA open is never rebooted out from under them; the banner tells them to restart.
 ui_quiet() {
@@ -233,12 +240,19 @@ portal_pins_present() {   # what dnsmasq serves right now: one marker entry is t
 	return 1
 }
 
+portal_answers_on() { rm -rf "$PORTAL_ANSWERS"; mkdir -p "$PORTAL_ANSWERS" && cp "$PORTAL_PAGE" "$PORTAL_ANSWERS/index.html"; }
+portal_answers_off() { rm -rf "$PORTAL_ANSWERS"; }
+
 portal_pins_assert() {   # the first-run signpost, owned like every other dnsmasq record (worker only).
 	local on=0 h u          # Flips are rare: no uplink + setup not done. A flip is one uci commit and
 	[ "$state" = OFFLINE ] && [ "$(jsonfilter -i "$STATE" -e '@.walkthrough_done' 2>/dev/null)" != true ] && on=1
+	# The pins live in uci and outlive a boot; the answers are tmpfs and do not: with the pins up and no
+	# answer in the docroot (every boot of a cat mid-hand-over), the answers go back before anything else
+	[ "$portal_pins_on" != 1 ] || [ -e "$PORTAL_ANSWERS" ] || portal_answers_on
 	[ "$on" = "$portal_pins_on" ] && return 0
 	portal_pins_on=$on
 	if [ "$on" = 1 ]; then
+		portal_answers_on   # first: a phone that has a probe hostname resolving to the cat must find its answer
 		for h in $PORTAL_PIN_HOSTS; do
 			u="$DNSMASQ.address=/$h/$PORTAL_PIN_IP"
 			uci -q del_list "$u"
@@ -251,6 +265,7 @@ portal_pins_assert() {   # the first-run signpost, owned like every other dnsmas
 	fi
 	uci commit dhcp
 	/etc/init.d/dnsmasq restart >/dev/null 2>&1
+	[ "$on" = 1 ] || portal_answers_off   # last: the hostnames stop resolving here before their answers leave
 }
 
 dns_assert() {   # the portal-vs-privacy dance (DESIGN §3.1) and the degraded fallback (§3.2),
@@ -642,10 +657,15 @@ cfg_commit() {   # uci writes committed files 0600; tc-api reads this one unpriv
 	uci commit travelcat && chmod 0644 /etc/config/travelcat
 }
 
-job_busy() {   # $1 = flag holding the pass a job started in, $2 = seconds after which a crashed job's flag is stale
-	local t=0
-	[ -f "$1" ] && read -r t _ < "$1"
-	[ $((UP - ${t:-0})) -lt "$2" ] && return 0
+job_busy() {   # $1 = flag holding the pass a job started in, $2 = seconds after which a crashed job's flag is stale,
+	local op=$3 what=$4   # $3 the refused op, $4 the job (for the log line: what, and how long to wait)
+	# A MISSING flag is not busy: no job ever wrote one (adopt drops it at every engine start). Reading
+	# a missing flag as "started at uptime 0" refused every reboot and walkthrough.restart for the
+	# first half hour after each boot.
+	if tc_job_busy "$1" "$2"; then
+		log "action refused: $op during $what (about ${JOB_LEFT}s left)"
+		return 0
+	fi
 	rm -f "$1"
 	return 1
 }
@@ -875,7 +895,7 @@ soft_reboot() {   # reboot without depending on the (possibly dead) USB overlay
 }
 
 act_reboot() {   # nothing of ours runs long enough to be worth protecting — except a firmware update mid-flash
-	if job_busy "$RUN/update.running" 1800; then log "action refused: reboot during a firmware update"; return; fi
+	job_busy "$RUN/update.running" 1800 reboot "a firmware update" && return
 	if tc_lock_live "$RUN/storage.lock" || tc_lock_live "$RUN/extras.lock"; then
 		log "action refused: reboot while USB storage/extras is busy"
 		return
@@ -1255,10 +1275,7 @@ act_walkthrough_done() {   # DESIGN §6: once per armed unit; a factory reset dr
 
 act_walkthrough_restart() {   # handing the cat to someone else (DESIGN §6): the walkthrough shows again,
 	local s found=0                # pre-filled, and the one step the recipient makes is their own Wi-Fi.
-	if job_busy "$RUN/update.running" 1800; then
-		log "action refused: walkthrough.restart during a firmware update"
-		return
-	fi
+	job_busy "$RUN/update.running" 1800 walkthrough.restart "a firmware update" && return
 	if ! admin_granted; then   # the grant may have expired between the queue and this pass (tier.set's own rule)
 		log "action refused: walkthrough.restart without an admin grant"
 		return

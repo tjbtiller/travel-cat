@@ -363,7 +363,7 @@ set it only says the cat is updating. Opening the sheet asks the channel itself
 never took is said out loud after 20 s, never left silent. Never a modal: an update available is
 a row, not an interruption. The package-list ops `update.check` / `update.install` and the
 `update` object are gone with it: the firmware's release is the one update, and the cron line
-`apk update` only keeps the index fresh for LuCI.
+`apk update` only keeps the package index fresh; nothing in the PWA installs packages.
 
 ### 5.1 Installed extras bundles
 

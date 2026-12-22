@@ -64,7 +64,7 @@ const DNS_PROFILES = [
 const TIERS = [
   ['simple',   'Simple',   'The everyday essentials'],
   ['basic',    'Basic',    'Adds the status light'],
-  ['advanced', 'Advanced', 'LuCI workshop — needs the side switch'],
+  ['advanced', 'Advanced', 'Hand Travel Cat on — needs the side switch'],
 ];
 
 const VPN_COUNTRIES = [
@@ -2063,6 +2063,7 @@ function openAdminTierSheet(tier, initialError) {
  * and their data, Live TV, the Library on its USB stick, the TLS pair and the update channel all
  * stay. Same admin gate as the other admin operations: the side slider. */
 function setupAgainErrorText(err) {
+  if (err && err.code === 'busy') return String((err.data && err.data.hint) || 'A firmware update is running — try again once it has finished.');
   if (err && err.code === 'admin') return 'The unlock expired before the switch took effect — flip the side switch again and try again.';
   if (err && (err.offline || err.code === 'offline')) return 'Can’t reach Travel Cat right now — flip the switch again in a moment.';
   return 'Couldn’t set that up — try again.';
@@ -2486,7 +2487,7 @@ async function startReboot() {
   } catch (err) {
     U.rebooting = false;
     render();
-    toast('Couldn’t restart Travel Cat — try again.');
+    toast(err && err.code === 'busy' && err.data && err.data.hint ? String(err.data.hint) : 'Couldn’t restart Travel Cat — try again.', 4000);
   }
 }
 

@@ -9,11 +9,20 @@
 # What this cannot prove (real radios, netifd, LEDs, buttons) is listed in
 # docs/IMAGE-MANIFEST.md. No hardware, no root; secrets are compared, never printed.
 #
+# uhttpd is started the way the image starts it (the `http` stage; uhttpd_record below): the image's own
+# /etc/init.d/uhttpd builds the command from the root's own /etc/config/uhttpd and hands it to procd, and
+# the stage runs exactly that. ONE rewrite, printed and asserted on every serve: the operands of -p and -s,
+# the cat's :80 and :443, become picked loopback ports (no unprivileged host can bind them). Nothing else
+# differs, and no command line for uhttpd is built by hand anywhere. A hand-built line (-x /cgi-bin) stood
+# in for the init script while release 202612212208's config made the init script build one that executed
+# no CGI at all on the router.
+#
 # Usage:
 #   tools/simulate-firstboot.sh boot <image.bin> [identity.tar.gz]   first boot of that image
 #   tools/simulate-firstboot.sh validate <image.bin>...              official 25.12.6 sysupgrade validator
-#   tools/simulate-firstboot.sh http <image.bin>                     boot, then serve it with its own uhttpd
+#   tools/simulate-firstboot.sh http <image.bin>                     boot, then its own uhttpd, started by its own init script
 #   tools/simulate-firstboot.sh ownerlogin [image.bin...]            its own dropbear, logged into per owner key type
+#   tools/simulate-firstboot.sh selftest                            the rules for the sims' own server ports, no simulator
 #   tools/simulate-firstboot.sh public-identity                      stage-only normal vs public-identity overlays + boot both
 #   tools/simulate-firstboot.sh identity-tool                        gen-identity.sh's own rules for a support contact
 #   tools/simulate-firstboot.sh all                                  everything, on images/ as built
@@ -25,7 +34,7 @@
 # sandbox) puts a pair on it. Images built from a throwaway pair (TLS_DIR elsewhere, TLS_ISSUER_RE
 # set) are trusted through TRAVELCAT_SIM_CA=<ca.pem>; otherwise curl's system store decides, which
 # on a real build IS public trust. The staging steps need what tools/build-image.sh needs: the pair.
-# Needs: bwrap qemu-mipsel-static unsquashfs curl jq unshare; openssl for the throwaway pairs.
+# Needs: bwrap qemu-mipsel-static unsquashfs curl jq unshare ss; openssl for the throwaway pairs.
 #
 # tools/simulate-tcstate.sh sources this file for the same namespace, sandbox and first-boot
 # code: nothing here runs unless this file is the script being run (see the bottom).
@@ -45,7 +54,7 @@ QEMU=$(command -v qemu-mipsel-static) || { echo "need qemu-mipsel-static (qemu-u
 
 sim_prologue() {  # the namespace and the qemu registration everything below needs
   local t
-  for t in bwrap unsquashfs curl jq unshare; do command -v "$t" >/dev/null || { echo "need $t" >&2; exit 1; }; done
+  for t in bwrap unsquashfs curl jq unshare ss; do command -v "$t" >/dev/null || { echo "need $t (iproute2: what the sims' own servers listen on)" >&2; exit 1; }; done
   if [ -z "${TRAVELCAT_SIM_BINFMT:-}" ]; then
     exec unshare --user --map-root-user --mount --propagation private env TRAVELCAT_SIM_BINFMT=1 "$0" "$@"
   fi
@@ -227,17 +236,28 @@ else
   ck "generic: dropbear unbound" "$(uci -q get dropbear.@dropbear[0].Interface)" ""
 fi
 ck "trusted https name pinned in both modes" "$(uci -q get dhcp.@dnsmasq[0].address | grep -c travelcat.tyler-browning.com)" 1
-# the first-run signpost (tc-state owns the probe-hostname pins at runtime): the probe PATHS are the
-# image's job — each one a cgi_prefix over an executable stub that shares the single 302 answer.
-# A ROM from before the signpost carries none of it: named as such here, asserted whenever the
-# files are present (a newer image, or this tree's overlay staged by tools/simulate-tcstate.sh).
-if [ -f /www/tc-portal-common ]; then
-  # uci -q get flattens a list to one space-separated line: match words, not lines
-  ck "the OS probes are answered: every probe path is a cgi_prefix" "$(for p in generate_204 gen_204 hotspot-detect.html connecttest.txt ncsi.txt success.txt canonical.html; do case " $(uci -q get uhttpd.main.cgi_prefix) " in *" /$p "*) printf 1 ;; *) printf 0 ;; esac; done)" "1111111"
-  ck "…and each probe path is an executable stub over one shared answer" "$(for p in generate_204 gen_204 hotspot-detect.html connecttest.txt ncsi.txt success.txt canonical.html; do [ -x /www/$p ] && printf 1 || printf 0; done)" "1111111"
-  ck "65-travelcat-portal consumed (the wiring ran on this image, identity or not)" "$([ -e /etc/uci-defaults/65-travelcat-portal ] && echo present || echo removed)" removed
+# uhttpd executes CGI under ONE prefix: its init script reads the option and hands procd `uhttpd -x <it>`. A list
+# there — release 202612212208 had /cgi-bin and the seven probe paths — is ONE argument "/cgi-bin /generate_204 …":
+# no URL begins with it, and tc-api's and LuCI's source is served instead of running. 65-travelcat-portal makes the
+# record the one option again on every image, whatever a kept config carried (it runs on the stock image too: no
+# identity gate). `uci export` is what tells the shapes apart: `uci get` hands back a one-entry list and an option
+# as the same string.
+ck "uhttpd's CGI prefix is the one option /cgi-bin — never a list, which is one bogus -x argument that executes nothing" \
+   "$(set -- $(uci -q export uhttpd | grep -E '^[[:space:]]*(option|list)[[:space:]]+cgi_prefix[[:space:]]'); echo "$#:[$1][$2][$3]")" "3:[option][cgi_prefix]['/cgi-bin']"
+ck "…no cgi_prefix list entry is left" "$(uci -q export uhttpd | grep -c -E '^[[:space:]]*list[[:space:]]+cgi_prefix[[:space:]]')" 0
+ck "65-travelcat-portal consumed (it ran on this image, identity or not)" "$([ -e /etc/uci-defaults/65-travelcat-portal ] && echo present || echo removed)" removed
+# the first-run signpost (tc-state owns the probe-hostname pins and the answers at runtime): each probe PATH in the
+# docroot is a link the image ships to /var/run/travelcat/portal, a tmpfs directory tc-state fills while the pins
+# are up — so the path exists exactly as long as the signpost does. A ROM from before it carries none of this:
+# named as such here, asserted whenever the links are present (a newer image, or this tree's overlay staged).
+if [ -L /www/generate_204 ]; then
+  ck "the OS probes' paths lead to the signpost's page: each is a link to /var/run/travelcat/portal" \
+     "$(for p in generate_204 gen_204 hotspot-detect.html connecttest.txt ncsi.txt success.txt canonical.html; do [ "$(readlink /www/$p)" = /var/run/travelcat/portal ] && printf 1 || printf 0; done)" "1111111"
+  ck "…and none exists now, with no engine up to fill that directory: nothing answers a probe until the signpost does" \
+     "$(for p in generate_204 gen_204 hotspot-detect.html connecttest.txt ncsi.txt success.txt canonical.html; do [ -e /www/$p ] && printf 1 || printf 0; done)" "0000000"
+  ck "…and the page sends the phone to the app: its refresh, and a link to tap" "$(grep -c 'http://travel.cat/' /usr/lib/travelcat/portal.html)" 2
 else
-  echo "  NOTE this ROM predates the first-run signpost's probe answers (no /www/tc-portal-common): asserted with this tree's files/ staged (tools/simulate-tcstate.sh)"
+  echo "  NOTE this ROM predates the signpost's answers in the docroot (no /www/generate_204 link): asserted with this tree's files/ staged (tools/simulate-tcstate.sh)"
 fi
 # The trusted https origin (DESIGN §install): the cert is in every image; the private key only in a
 # real-identity ROM. TLS_WANT is what the image's identity class promises, never what is found here.
@@ -302,7 +322,7 @@ ck "wan inbound ping rule removed" "$(uci -q show firewall | grep -c 'Allow-Ping
 ck "dnsmasq cache 4096" "$(uci -q get dhcp.@dnsmasq[0].cachesize)" 4096
 ck "wifi legacy 802.11b rates off" "$(uci -q get wireless.radio0.legacy_rates)/$(uci -q get wireless.radio1.legacy_rates)" "0/0"
 ck "AP DTIM period 3" "$(uci -q get wireless.default_radio0.dtim_period)/$(uci -q get wireless.default_radio1.dtim_period)" "3/3"
-ck "/luci/ target exists" "$([ -e /www/luci ] && echo yes || echo no)" yes
+ck "/www/luci is not on the image (a link to the dispatcher, which nothing on this image can run, would be served as its source)" "$([ -e /www/luci ] || [ -L /www/luci ] && echo present || echo absent)" absent
 ck "extroot tools baked (block, e2fsprogs, sfdisk)" "$([ -x /sbin/block ] && echo 1 || echo 0)$([ -x /usr/sbin/mke2fs ] && echo 1 || echo 0)$([ -x /usr/sbin/e2fsck ] && echo 1 || echo 0)$([ -x /usr/sbin/sfdisk ] && echo 1 || echo 0)" 1111
 ck "extroot kmods baked (usb-storage, uas, ext4, tun)" "$(ls /lib/modules/*/usb-storage.ko /lib/modules/*/uas.ko /lib/modules/*/ext4.ko /lib/modules/*/tun.ko 2>/dev/null | wc -l | tr -d ' ')" 4
 ck "preinit module lists cover usb-storage + ext4" "$([ -e /etc/modules-boot.d/usb-storage ] && [ -e /etc/modules-boot.d/30-fs-ext4 ] && echo yes || echo no)" yes
@@ -382,9 +402,9 @@ do_boot() {  # <label> <image> [identity tar, sandbox path]
   # what the image's own overlay carries, before any staging: an image is judged whole, and only its own
   grep -q mod_mbedtls "$WORK/$1/root/usr/bin/tc-media" 2>/dev/null && romtls=1
   grep -q 'schema)" -lt 3' "$WORK/$1/root/etc/uci-defaults/70-travelcat-migrate" 2>/dev/null && romclock=1
-  # this boot asserts the signpost's wiring whenever its root carries the stubs (a current-tree
+  # this boot asserts the signpost's wiring whenever its root carries the docroot links (a current-tree
   # image or staging does) — the whole-suite guard refuses a run where nothing proved it
-  if [ -e "$WORK/$1/root/www/tc-portal-common" ]; then PORTAL_EXERCISED=1; fi
+  if [ -L "$WORK/$1/root/www/generate_204" ]; then PORTAL_EXERCISED=1; fi
   guest_boot "${3:-}" "" "$romclock" "$romtls" > "$WORK/guest-boot.sh"
   run_guest "$WORK/$1/root" "$WORK/guest-boot.sh"
 }
@@ -504,7 +524,7 @@ do_identity_profiles() {  # normal vs --public-identity staged overlays (no imag
     cp -a "$WORK/identity/root" "$WORK/identity/$prof"
     rm -f "$WORK/identity/$prof/etc/travelcat/identity-override.conf"
     cp -a "$ovl/." "$WORK/identity/$prof/"
-    if [ -e "$WORK/identity/$prof/www/tc-portal-common" ]; then PORTAL_EXERCISED=1; fi   # the overlay carries this tree's signpost: this boot asserts its wiring
+    if [ -L "$WORK/identity/$prof/www/generate_204" ]; then PORTAL_EXERCISED=1; fi   # the overlay carries this tree's signpost: this boot asserts its wiring
     [ "$prof" != public ] || rm -f "$WORK/identity/$prof/etc/travelcat/tls/privkey.pem"   # that root came from the key-bearing unit-A image; the public build's own squashfs has no key
     guest_boot "" "" 1 "$romtls" > "$WORK/guest-boot-id-$prof.sh"   # this tree's overlay is on it: everything this tree ships is enforced
     out=$WORK/identity/boot-$prof.log
@@ -548,7 +568,7 @@ do_stock() {  # <generic image> with its identity files removed: the stock behav
   rm -f "$root/etc/travelcat/unit.conf" "$root/etc/travelcat/unit.json" "$root/etc/travelcat/identity-override.conf"
   # a stock unit is always waiting for setup — exactly when a phone needs the sign-in prompt —
   # so this boot proves the wiring like any other (release 202612212042 caught it not firing)
-  if [ -e "$root/www/tc-portal-common" ]; then PORTAL_EXERCISED=1; fi
+  if [ -L "$root/www/generate_204" ]; then PORTAL_EXERCISED=1; fi
   guest_boot "" keyless > "$WORK/guest-boot.sh"   # no identity-override.conf here by hand: still the generic, keyless image
   run_guest "$root" "$WORK/guest-boot.sh"
 }
@@ -609,87 +629,412 @@ SW
   run_guest "$root" "$T/on-the-cat.sh" < "$T/bundle.tgz" | sed 's/^/      /p'
 }
 
+# ---- the sims' own servers, on this host's loopback ------------------------------------------------------------------
+# A stand-alone server of a sim (the image's uhttpd, lighttpd or dropbear) listens on a port of the HOST's
+# loopback: the sandbox shares the network, or curl could not reach it. Two rules about that port come from
+# build 202612212208's red first boot — eleven FAILs of 000 on the generic image's http stage, a green rerun:
+#  1. "nothing answers on this port" is not "this port is free". Every connection this host makes holds its
+#     SOURCE port while it lives and for 60 s after (TIME_WAIT); it answers no connect the whole time and no
+#     server can bind it. A connect cannot tell that port from a free one — the old pick asked exactly that —
+#     and uhttpd binds nothing, says `bind(): Address in use`, and keeps running when a second listener did
+#     bind. The kernel never hands out a port below its source-port range, so the pick is made there.
+#  2. a server that is not answering is never read as answers of 000. It is waited for by its URL; silent, it
+#     is a failure that names what it said and who holds its port — on stdout, where the proof keeps it.
+sim_port() {  # -> a port for a sim's own server: outside the kernel's source-port range, nothing listening on it
+  local lo hi base span p
+  read -r lo hi < /proc/sys/net/ipv4/ip_local_port_range 2>/dev/null || { lo=32768; hi=60999; }
+  if [ "$lo" -ge 24000 ]; then base=20000; span=$((lo - 20000))          # below the range: 12768 ports on a stock kernel
+  elif [ $((65535 - hi)) -ge 4096 ]; then base=$((hi + 1)); span=$((65535 - hi))   # above it
+  else base=20000; span=40000; echo "   NOTE this host's source-port range is $lo-$hi: nothing outside it for the sims' servers, so a pick can land on a connection's own port (rule 1 does not hold on this host)"
+  fi
+  while :; do p=$(( base + RANDOM % span )); (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null || { echo "$p"; return; }; done
+}
+
+serve_wait() {  # serve_wait <log> <tries> <url> [curl args…] — 0 once the sim's server answers (a try is a request,
+                # then 0.2 s); 3 when the server could not bind its port — it says so in <log>: the port was taken
+                # between the pick and the bind, and the caller picks another; 1 when it stays silent for any
+                # other reason, said here on stdout. HTTPD_PID, where the caller set it, ends the wait once the
+                # server is gone.
+  local log=$1 tries=$2 url=$3; shift 3
+  local i rc=1 p said
+  for ((i = 0; i < tries; i++)); do
+    curl "$@" -o /dev/null "$url" && return 0
+    grep -q -E 'Address (already )?in use' "$log" 2>/dev/null && { rc=3; break; }
+    [ -z "${HTTPD_PID:-}" ] || kill -0 "$HTTPD_PID" 2>/dev/null || break
+    sleep 0.2
+  done
+  p=${url##*:}; p=${p%%[!0-9]*}
+  if [ "$rc" = 3 ]; then
+    echo "   NOTE the server could not bind 127.0.0.1:$p — taken between the pick and the bind; another port. It said: $(grep -m 1 -E 'Address (already )?in use' "$log")"
+    return 3
+  fi
+  said=$(grep -v '^$' "$log" 2>/dev/null | tail -n 4 | tr '\n' ';' | cut -c1-300) || true; [ -n "$said" ] || said='(nothing)'
+  echo "  FAIL the simulator's own server never answered $url in $((tries / 5)) s — the sim's server on the host, not the image's"
+  echo "       it said: $said"
+  echo "       127.0.0.1:$p now: $(ss -tanH "sport = :$p" 2>/dev/null | tr -s ' ' | tr '\n' ';' || true)"
+  return 1
+}
+
+sim_listening() {  # sim_listening <port>… -> what LISTENS on these loopback ports and as which process: "127.0.0.1:P[,127.0.0.1:S] pid N"
+  local re="" p out
+  for p in "$@"; do re+="${re:+|}$p"; done
+  out=$(ss -ltnpH 2>/dev/null | grep -E "127\.0\.0\.1:($re) ") || true
+  [ -n "$out" ] || { echo "nothing"; return; }
+  echo "$(awk '{print $4}' <<<"$out" | paste -sd, -) pid $(sed -n 's/.*pid=\([0-9]*\).*/\1/p' <<<"$out" | head -n 1)"
+}
+
+sim_stop() {  # sim_stop <port>… — end the sim's server (HTTPD_PID) and wait until it is really gone: its process
+              # has exited, and none of its ports answers. 1, said, when one still answers 5 s later.
+  local i p
+  [ -z "${HTTPD_PID:-}" ] || { kill "$HTTPD_PID" 2>/dev/null || true; wait "$HTTPD_PID" 2>/dev/null || true; }
+  trap - EXIT
+  for ((i = 0; i < 50; i++)); do
+    for p in "$@"; do (exec 3<>"/dev/tcp/127.0.0.1/$p") 2>/dev/null && { sleep 0.1; continue 2; }; done
+    return 0
+  done
+  echo "  FAIL the sim's server still answers on 127.0.0.1:$(tr ' ' '\n' <<<"$*" | paste -sd, -) after it was stopped — a leftover of this run, not the image's"
+  return 1
+}
+
+sim_selftest() {  # the two rules above, with no simulator — `all` runs it before its first stand-alone server
+  local lo hi n p out rc pass=0 fail=0
+  read -r lo hi < /proc/sys/net/ipv4/ip_local_port_range 2>/dev/null || { lo=32768; hi=60999; }
+  echo "== ports for the sims' own servers (selftest): outside the kernel's source-port range, and a silent server is never read as answers"
+  cks() { if [ "$2" = "$3" ]; then pass=$((pass+1)); echo "  PASS $1"; else fail=$((fail+1)); echo "  FAIL $1: got '$2' want '$3'"; fi; }
+  cks "300 ports picked: every one outside the kernel's source-port range ($lo-$hi) — a connection's own port is never taken for a free one" \
+      "$(for ((n = 0; n < 300; n++)); do p=$(sim_port); case "$p" in ''|*[!0-9]*) printf 'x' ;; esac; [ "$p" -gt "$hi" ] || [ "$p" -lt "$lo" ] || printf 'x'; done | wc -c | tr -d ' ')" 0
+  rc=0; out=$(serve_wait /dev/null 3 "http://127.0.0.1:$(sim_port)/" </dev/null 2>&1) || rc=$?
+  cks "a server that never answers is a named failure — what it said, what its port holds — never a row of 000s" "$rc/$(grep -c -E 'never answered|it said:|now:' <<<"$out")" "1/3"
+  echo "RESULT ports: pass=$pass fail=$fail"
+  [ "$fail" -eq 0 ]
+}
+
+# ---- uhttpd, as the image starts it -------------------------------------------------------------------------------------
+# The http stage used to start uhttpd with a command line of its own (-f -h /www -r travel.cat -x /cgi-bin -p …). The
+# image starts it another way: /etc/init.d/uhttpd reads /etc/config/uhttpd — as the first boot's uci-defaults left it —
+# and hands procd one service record. Release 202612212208 made cgi_prefix a list of eight there, so the record carried
+# ONE argument, `-x "/cgi-bin /generate_204 …"`: on the router no URL began with it, nothing under /cgi-bin executed
+# (tc-api's and LuCI's SOURCE were served), and five suites stayed green on the hand-built line, which still said
+# -x /cgi-bin. So the stage runs what the router runs, and builds no command of its own:
+#  1. uhttpd_record: the image's own init script runs on the root's own config, the image's own rc.common and procd
+#     library compose the record, and a shim on /bin/ubus keeps the JSON where procd would receive it;
+#  2. the sandbox runs exactly the command the record names (guest-serve.sh reads it back, NUL-separated). ONE
+#     rewrite, said on every serve and read back argument by argument (uhttpd_for_host): the operands of -p and -s
+#     become the picked loopback ports. Anything else differing is a red line, and nothing is served;
+#  3. with what a booting box has first: ubusd on its socket — the record names -u /ubus, and uhttpd exits
+#     ("Unable to connect to ubus socket") without it. The hand-built line had no -u, so this never showed;
+#  4. and rpcd, the image's own, whose objects LuCI's pages ask. Procd's own `system` object is the one thing no
+#     sandbox has and LuCI's first page needs (`system board`, for the hostname in its title): it is seated by an
+#     rpcd ucode script of this simulator's, in the image's own way of registering an object. Without it LuCI
+#     executes and answers its own 500 page; with it, its login page.
+BUILT=() SERVED=() REWRITTEN=""
+uhttpd_record() {  # <root> -> BUILT=(…): the command the image's own init script hands procd for uhttpd
+  local got
+  mkdir -p "$WORK/http"
+  cat > "$WORK/http/rpcd-system" <<'EOF'
+// procd's `system` object, for a sandbox that has no procd: rpcd's ucode plugin registers what this returns, and
+// LuCI's first page asks `system board` for the hostname it shows. Everything else that is procd's stays absent.
+import { cursor } from 'uci';
+import { readfile } from 'fs';
+
+let board = {};
+try { board = json(readfile('/etc/board.json')); } catch (e) {}
+
+return {
+	system: {
+		board: {
+			call: function() {
+				return {
+					hostname: cursor().get('system', '@system[0]', 'hostname'),
+					model: board.system?.description,
+					board_name: board.system?.board_name,
+					release: { distribution: 'OpenWrt', version: '25.12.6', revision: 'r0', target: 'ramips/mt76x8', description: 'simulator' }
+				};
+			}
+		}
+	}
+};
+EOF
+  cat > "$WORK/http/ubus-procd" <<'EOF'
+#!/bin/sh
+# ubus, where procd's seat is: the one call a starting service makes is kept — the JSON handed to `service set` —
+# and nothing is run. Any other call is what it is on a box without ubusd: not answered.
+[ "$1 $2 $3" = "call service set" ] && [ -n "${4:-}" ] || { echo "ubus: no procd here — only a service record is kept; got: $*" >&2; exit 4; }
+printf '%s\n' "$4" > /tc-sim/procd.json
+EOF
+  cat > "$WORK/http/guest-init.sh" <<'EOF'
+umask 022; mkdir -p /var/run /var/lock /var/log /var/tmp /tmp/.uci; chmod 0700 /tmp/.uci
+/etc/init.d/uhttpd start; rc=$?
+[ "$rc" = 0 ] || { echo "the image's own /etc/init.d/uhttpd start failed (rc $rc)" >&2; exit 1; }
+[ -s /tc-sim/procd.json ] || { echo "the image's own /etc/init.d/uhttpd handed procd no service record" >&2; exit 1; }
+EOF
+  cat > "$WORK/http/guest-serve.sh" <<'EOF'
+# what a booting box has when procd starts uhttpd: ubusd on its socket, then rpcd (the objects LuCI's pages ask,
+# and procd's system, seated beside it) — then the command the record names, argument for argument
+umask 022; mkdir -p /var/run/ubus /var/lock /tmp/.uci
+/sbin/ubusd &
+i=0; while [ ! -S /var/run/ubus/ubus.sock ] && [ "$i" -lt 5000 ]; do i=$((i + 1)); done
+/sbin/rpcd &
+while IFS= read -r -d '' a; do set -- "$@" "$a"; done < /tc-sim/argv
+exec "$@"
+EOF
+  chmod 755 "$WORK/http/ubus-procd"
+  rm -f "$WORK/http/procd.json"; : > "$WORK/http/procd.json"
+  sandbox "$1" "$WORK/http/guest-init.sh" --unshare-all \
+    --ro-bind "$WORK/http/ubus-procd" /bin/ubus --bind "$WORK/http/procd.json" /tc-sim/procd.json
+  got=$(jq -r '.name + " " + ((.instances // {}) | length | tostring)' "$WORK/http/procd.json" 2>/dev/null) || got=""
+  [ "$got" = "uhttpd 1" ] || { echo "  FAIL the image's own init script handed procd \"$got\", not one uhttpd instance"; return 1; }
+  BUILT=(); mapfile -d '' -t BUILT < <(jq -j '.instances[].command[] | ., "\u0000"' "$WORK/http/procd.json")
+}
+uhttpd_for_host() {  # <http port> [<https port>] — BUILT -> SERVED, the -p and -s operands alone exchanged for loopback
+                     # ports. REWRITTEN names the flags exchanged, and any other difference read back from the two
+                     # arrays: the assertion serve() makes of every serve.
+  local i n=${#BUILT[@]}
+  SERVED=("${BUILT[@]}"); REWRITTEN=""
+  for ((i = 1; i < n; i++)); do
+    case "${BUILT[i-1]}" in
+      -p) SERVED[i]="127.0.0.1:$1"; REWRITTEN+=" -p" ;;
+      -s) SERVED[i]="127.0.0.1:$2"; REWRITTEN+=" -s" ;;
+    esac
+  done
+  for ((i = 1; i < n; i++)); do   # where they differ, the record's argument before it is -p or -s
+    [ "${SERVED[i]}" = "${BUILT[i]}" ] || case "${BUILT[i-1]}" in -p|-s) ;; *) REWRITTEN+=" (argument $i: ${BUILT[i]} -> ${SERVED[i]})" ;; esac
+  done
+  [ "${#SERVED[@]}" = "$n" ] && [ "${SERVED[0]}" = "${BUILT[0]}" ] || REWRITTEN+=" (not the record's own command)"
+}
+argv_line() { local a; for a in "$@"; do printf '%s ' "${a@Q}"; done; }
+
+uhttpd_https_of() {  # <root> -> what uhttpd.main holds there: listener|cert|key, or "||" with https off
+  { guest_lib; echo 'echo "$(uci -q get uhttpd.main.listen_https)|$(uci -q get uhttpd.main.cert)|$(uci -q get uhttpd.main.key)"'; } > "$WORK/guest-uhttpd.sh"
+  run_guest "$1" "$WORK/guest-uhttpd.sh" | tail -n 1
+}
+uhttpd_start() {  # <root> <asserter> — the image's uhttpd, started as the image starts it, on ports picked here (port and
+                  # sport, for the caller to read; https only where the root's own uci names it): the record is read
+                  # (BUILT), the host's command made (SERVED) and asserted through <asserter>, the sandbox started
+                  # (HTTPD_PID) and waited for. serve_wait's code comes back — 0 up, 3 a port it could not bind, 1
+                  # silent — and 1 for no record at all, or a rewrite beyond the listen flags: nothing is started then.
+  local root=$1 assert=$2 rc=0
+  https=$(uhttpd_https_of "$root"); IFS='|' read -r l _ <<<"$https"   # the listener; the cert and key the record names itself
+  uhttpd_record "$root" || return 1
+  port=$(sim_port); [ -z "$l" ] || sport=$(sim_port)
+  uhttpd_for_host "$port" "${sport:-}"
+  echo "   the image's init script built: $(argv_line "${BUILT[@]}")"
+  echo "   this host binds the listen ports of: $(argv_line "${SERVED[@]}")"
+  "$assert" "uhttpd runs the command the image's own init script built from the root's own config — only the -p and -s operands are rewritten, every other argument byte-identical (${#BUILT[@]} arguments)" \
+            "$REWRITTEN" " -p${l:+ -s}"
+  [ "$REWRITTEN" = " -p${l:+ -s}" ] || return 1
+  printf '%s\0' "${SERVED[@]}" > "$WORK/http/uhttpd.argv"
+  sandbox "$root" "$WORK/http/guest-serve.sh" --unshare-user --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try \
+    --ro-bind "$WORK/http/uhttpd.argv" /tc-sim/argv --ro-bind "$WORK/http/rpcd-system" /usr/share/rpcd/ucode/zz-procd-system \
+    ${RUNBIND:+--bind "$RUNBIND" /var/run/travelcat} > "$WORK/http.log" 2>&1 &
+  HTTPD_PID=$!; trap 'kill ${HTTPD_PID:-0} 2>/dev/null || true' EXIT   # a global: a trap outlives this function's locals
+  serve_wait "$WORK/http.log" 150 "http://travel.cat:$port/" --resolve "travel.cat:$port:127.0.0.1" -s || rc=$?
+  if [ "$rc" = 0 ] && [ -n "$l" ]; then
+    serve_wait "$WORK/http.log" 150 "https://$TLS_DOMAIN:$sport/travelcat/" --resolve "$TLS_DOMAIN:$sport:127.0.0.1" -sk || rc=$?
+  fi
+  return "$rc"
+}
+uhttpd_exec_checks() {  # <asserter> — does /cgi-bin execute on $port? Two answers decide, and a script's own source
+                        # fails both: tc-api's body is the state JSON, and /cgi-bin/luci is LuCI's own page. -> the failures
+  local assert=$1 res=(--resolve "travel.cat:$port:127.0.0.1" -s) bad=0 code kind luci detail got
+  code=$(curl "${res[@]}" -o "$WORK/body" -w '%{http_code} rc=%{exitcode} %{remote_ip}:%{remote_port}' "http://travel.cat:$port/cgi-bin/tc-api?op=state" 2>/dev/null) || true
+  detail=${code#* }; code=${code%% *}; kind=$(jq -r 'if type == "object" and has("walkthrough_done") then "the state JSON" else "not the state JSON" end' "$WORK/body" 2>/dev/null) || kind="not the state JSON"
+  echo "      $(jq -c '{walkthrough_done,cat}' "$WORK/body" 2>/dev/null || echo 'not JSON')"
+  got="$code $kind"; "$assert" "/cgi-bin/tc-api?op=state executes — 200, and the body is the state JSON, never the script's source [$detail]" "$got" "200 the state JSON"
+  [ "$got" = "200 the state JSON" ] || bad=$((bad + 1))
+  code=$(curl "${res[@]}" -o "$WORK/body" -w '%{http_code} %{content_type} rc=%{exitcode} %{remote_ip}:%{remote_port}' "http://travel.cat:$port/cgi-bin/luci" 2>/dev/null) || true
+  detail="rc=${code#*rc=}"; luci=${code% rc=*}; case "$(head -c 21 "$WORK/body" 2>/dev/null)" in '#!/usr/bin/env ucode') luci="$luci: the script's source" ;; esac
+  grep -q 'id="luci_password"' "$WORK/body" 2>/dev/null || luci="$luci: not LuCI's login form"   # no root password is in any image: the login form is LuCI's first page
+  "$assert" "/cgi-bin/luci is LuCI's own page — its login form, HTML (LuCI answers that page 403), never the script's source [$detail]" "$luci" "403 text/html; charset=UTF-8"
+  [ "$luci" = "403 text/html; charset=UTF-8" ] || bad=$((bad + 1))
+  return "$bad"
+}
+uhttpd_exec_proof() {  # <root> <asserter> — uhttpd on the command the image's own init script builds for <root>, asked
+                       # whether /cgi-bin executes there (uhttpd_exec_checks, and the lines are <asserter>'s). A uhttpd
+                       # that does not come up is one failed line of its own. The server is stopped again.
+  local port sport https l rc=0 bad=0 RUNBIND=""
+  uhttpd_start "$1" "$2" || rc=$?
+  if [ "$rc" != 0 ]; then "$2" "uhttpd came up on the command the image's own init script built for this root" "serve_wait said $rc" 0; bad=$((bad + 1)); return "$bad"; fi
+  uhttpd_exec_checks "$2" || bad=$?
+  sim_stop "$port" ${sport:+"$sport"} || :
+  return "$bad"
+}
+# The OS captive-portal probes' paths (the hostnames are tc-state's: PORTAL_PIN_HOSTS). While first-run is pending and
+# the cat is offline, each is answered by the signpost's page: uhttpd redirects a directory URL to its trailing-slash
+# form (302) and serves the page there (200). Any other time the path does not exist (404).
+PROBE_PATHS='generate_204 gen_204 hotspot-detect.html connecttest.txt ncsi.txt success.txt canonical.html'
+PROBE_PINNED='' PROBE_SILENT=''
+for p in $PROBE_PATHS; do PROBE_PINNED+="${PROBE_PINNED:+ }$p:302>200"; PROBE_SILENT+="${PROBE_SILENT:+ }$p:404"; done
+probe_answers() {  # <port> -> one word per probe path: "302>200" (to its directory, then the page), or the code alone
+  local p a b out=""
+  for p in $PROBE_PATHS; do
+    a=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$1/$p" 2>/dev/null) || a=000
+    b=""; [ "$a" != 302 ] || { b=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$1/$p/" 2>/dev/null) || b=000; b=">$b"; }
+    out+="${out:+ }$p:$a$b"
+  done
+  echo "$out"
+}
+
 do_http() {  # <image> — boot it, then serve it with its own uhttpd, with the listeners its uci names; curl from the host
-  local root="$WORK/http/root" port sport code bad=0 https l cert key
+  local root="$WORK/http/root" port sport code bad=0 https l detail body answer LISTENING kept r n
   echo "== http: $1 — served by its own uhttpd: on http as travel.cat, and on https as $TLS_DOMAIN where it holds the pair"
   extract_rootfs "$1" "$root"
   guest_boot "" > "$WORK/guest-boot.sh"
   run_guest "$root" "$WORK/guest-boot.sh" | tail -n 1
-  while :; do port=$(( 20000 + RANDOM % 40000 )); (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null || break; done
-  while :; do sport=$(( 20000 + RANDOM % 40000 )); (exec 3<>"/dev/tcp/127.0.0.1/$sport") 2>/dev/null || break; done
   ok() { if [ "$2" = "$3" ]; then echo "  PASS $1 -> $2"; else echo "  FAIL $1 -> $2 (want $3)"; bad=$((bad+1)); fi; }
-  https_of() {  # <root> -> what uhttpd.main holds there: listener|cert|key, or "||" with https off
-    { guest_lib; echo 'echo "$(uci -q get uhttpd.main.listen_https)|$(uci -q get uhttpd.main.cert)|$(uci -q get uhttpd.main.key)"'; } > "$WORK/guest-uhttpd.sh"
-    run_guest "$1" "$WORK/guest-uhttpd.sh" | tail -n 1
+  bsize() { [ -s "$WORK/body" ] && echo " ($(stat -c %s "$WORK/body") bytes)" || echo ' (no body was received)'; }
+  bcount() { local n; n=$(grep -c "$1" "$WORK/body" 2>/dev/null) || true; echo "${n:-0}"; }
+  give_up() { echo "RESULT http: uhttpd never came up on the command the image's own init script built — what it said is above (this host's ports, or the image's own config)"; return 1; }
+  serve() {   # the image's uhttpd, started as the image starts it (uhttpd_start, above): its own init script builds the
+              # command from the root's own /etc/config/uhttpd — guest_boot asserted its listeners: :80, and https only
+              # where tc-tls turned it on — and the sandbox runs exactly that, the listen operands alone exchanged for
+              # picked loopback ports (the cat's :443 maps 1:1). Every serve picks its own ports; one uhttpd could not
+              # bind is left for another (serve_wait), three times at most.
+    local try rc want
+    for try in 1 2 3; do
+      rc=0; uhttpd_start "$root" ok || rc=$?
+      [ "$rc" = 0 ] && break
+      stop || return 1; [ "$rc" = 3 ] || return 1   # 3: taken between the pick and the bind — others, again. 1 is said
+      [ "$try" = 3 ] || echo "   (uhttpd, try $try of 3: other ports)"
+    done
+    if [ "$rc" != 0 ]; then echo "  FAIL the simulator's uhttpd got no port it could bind in three tries — this host's ports, not the image's"; return 1; fi
+    want=("$port"); [ -z "$l" ] || want+=("$sport")
+    LISTENING=$(sim_listening "${want[@]}")
+    ok "uhttpd — this sim's own server, pid ${LISTENING##*pid } — listens on exactly the ports it was given" \
+       "$(tr ',' '\n' <<<"${LISTENING%% pid *}" | sort | paste -sd, -)" "$(printf '127.0.0.1:%s\n' "${want[@]}" | sort | paste -sd, -)"
+    echo "   curl reaches it as http://travel.cat:$port${l:+ and https://$TLS_DOMAIN:$sport}: the names are pinned to 127.0.0.1 by --resolve, and every line below says who answered"
   }
-  serve() {   # the image's uhttpd on loopback with the listeners its uci names (guest_boot asserted them):
-              # :80, and -s/-C/-K only where tc-tls turned https on; the cat's :443 maps 1:1
-    local args=(-f -h /www -r travel.cat -x /cgi-bin -p "127.0.0.1:$port") i
-    https=$(https_of "$root"); IFS='|' read -r l cert key <<<"$https"
-    [ -z "$l" ] || args+=(-s "127.0.0.1:$sport" -C "$cert" -K "$key")
-    echo "exec /usr/sbin/uhttpd ${args[*]}" > "$WORK/guest-http.sh"
-    sandbox "$root" "$WORK/guest-http.sh" --unshare-user --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try \
-      > "$WORK/http.log" 2>&1 &
-    HTTPD_PID=$!; trap 'kill ${HTTPD_PID:-0} 2>/dev/null || true' EXIT   # a global: a trap outlives this function's locals
-    local res=(--resolve "travel.cat:$port:127.0.0.1" -s)
-    for ((i = 0; i < 150; i++)); do curl "${res[@]}" -o /dev/null "http://travel.cat:$port/" && break; sleep 0.2; done
-  }
-  stop() { kill ${HTTPD_PID:-0} 2>/dev/null || true; wait ${HTTPD_PID:-0} 2>/dev/null || true; trap - EXIT; }
+  stop() { sim_stop "$port" ${sport:+"$sport"}; }
   http_checks() {
     local res=(--resolve "travel.cat:$port:127.0.0.1" -s) bid
-    get() { curl "${res[@]}" -o "$WORK/body" -w '%{http_code}' "http://travel.cat:$port$1" || true; }   # the code is the answer; a refused port is 000
-    code=$(get /);                              ok "/ (redirect)" "$code" 200;  echo "      points at /travelcat/: $(grep -c '/travelcat/' "$WORK/body")"
-    code=$(get /travelcat/);                    ok "/travelcat/ (PWA index)" "$code" 200; echo "      $(stat -c %s "$WORK/body") bytes, apple-mobile-web-app-title present: $(grep -c apple-mobile-web-app-title "$WORK/body")"
+    get() { rm -f "$WORK/body"; answer=$(curl "${res[@]}" -o "$WORK/body" -w '%{http_code} rc=%{exitcode} %{remote_ip}:%{remote_port}' "http://travel.cat:$port$1" || true)
+            code=${answer%% *}; detail=${answer#* }; body=$(bsize); }   # "200 rc=0 127.0.0.1:23456": the code is the answer; the rest says how it was reached
+    get /;                              ok "/ (redirect) [$detail]" "$code" 200;  echo "      points at /travelcat/: $(bcount '/travelcat/')$body"
+    get /travelcat/;                    ok "/travelcat/ (PWA index) [$detail]" "$code" 200; echo "      $body, apple-mobile-web-app-title present: $(bcount apple-mobile-web-app-title)"
+    # The image ships LuCI's files with no interpreter to run them (no ucode_prefix or lua_prefix that
+    # resolves, no uhttpd-mod-ucode/-lua), so the app offers no LuCI row and no URL leads there. A /luci/
+    # that merely answered 200 was once read as "reaches LuCI": it was the dispatcher's source, as a file.
+    ok "/travelcat/ index has no LuCI row (no '/luci/' link, no 'Open LuCI')" "$(bcount '/luci/')/$(bcount 'Open LuCI')" 0/0
     bid=$(jq -r .build_id "$root/etc/travelcat/version.json" 2>/dev/null || true)
-    ok "/travelcat/ shell assets are build-stamped (cache-bust)" "$(grep -o 'app\.css?v=[0-9]*' "$WORK/body" | head -1)/$(grep -o 'app\.js?v=[0-9]*' "$WORK/body" | head -1)" "app.css?v=$bid/app.js?v=$bid"
-    code=$(get /travelcat/js/app.js);           ok "/travelcat/js/app.js" "$code" 200
-    code=$(get /travelcat/icons/icon-192.png);  ok "/travelcat/icons/icon-192.png" "$code" 200
-    code=$(get '/cgi-bin/tc-api?op=state');     ok "/cgi-bin/tc-api?op=state" "$code" 200; echo "      $(jq -c '{walkthrough_done,cat}' "$WORK/body" 2>/dev/null || echo 'not JSON')"
-    code=$(get /luci/);                         ok "/luci/ reaches LuCI (not 404)" "$([ "$code" = 404 ] && echo 404 || echo served)" served; echo "      status $code"
+    ok "/travelcat/ shell assets are build-stamped (cache-bust)" "$(grep -o 'app\.css?v=[0-9]*' "$WORK/body" 2>/dev/null | head -1)/$(grep -o 'app\.js?v=[0-9]*' "$WORK/body" 2>/dev/null | head -1)" "app.css?v=$bid/app.js?v=$bid"
+    get /travelcat/js/app.js;           ok "/travelcat/js/app.js [$detail]" "$code" 200
+    get /travelcat/icons/icon-192.png;  ok "/travelcat/icons/icon-192.png [$detail]" "$code" 200
+    uhttpd_exec_checks ok || :   # under /cgi-bin: tc-api executes, LuCI is LuCI's own page (their lines are theirs)
+    get /luci/; loc=$(curl "${res[@]}" -o /dev/null -w '%{redirect_url}' "http://travel.cat:$port/luci/" || true)
+    case "$code" in
+      404) luci=absent ;;
+      301|302|303|307|308) [ "$loc" = "http://travel.cat:$port/travelcat/" ] && luci=redirects-to-app || luci="redirects to '$loc'" ;;
+      *) luci="is served" ;;
+    esac
+    ok "/luci/ is absent or redirects to the app [$detail]$body" \
+       "$(case $luci in absent|redirects-to-app) echo ok ;; *) echo "$luci" ;; esac)" ok
+  }
+  signpost() {  # signpost <OFFLINE|ONLINE> <true|false: walkthrough done> -> "pins=N answers=… page=…": one pass of the
+                # DNS worker's own work, with the image's portal code lifted verbatim from tc-state (as uci_apply_defaults
+                # is from /etc/init.d/boot) and fed the state the engine publishes. What it writes goes to $RUNBIND —
+                # bound as /var/run/travelcat into this sandbox and into uhttpd's, the one tmpfs the two share.
+    { echo "STATE_JSON='{\"state\":\"$1\",\"walkthrough_done\":$2}'"; cat "$WORK/http/guest-signpost.sh"; } > "$WORK/http/guest-signpost-run.sh"
+    sandbox "$root" "$WORK/http/guest-signpost-run.sh" --unshare-all --bind "$RUNBIND" /var/run/travelcat | tail -n 1
+  }
+  signpost_checks() {  # the first-run signpost, flipped under this running uhttpd: what uhttpd answers at the probe
+                       # paths follows the DNS pins. Each line counts only what happens after its own flip.
+    local got page
+    got=$(signpost OFFLINE true)
+    ok "setup done, offline: the worker pins no probe hostname and puts no answer in the docroot [$got]" "$got" "pins=0 answers=absent page=nopage"
+    ok "…and uhttpd answers none of the seven probe paths" "$(probe_answers "$port")" "$PROBE_SILENT"
+    got=$(signpost OFFLINE false)
+    ok "setup pending, offline: the worker pins the nine probe hostnames and puts the signpost's page where every probe path leads [$got]" \
+       "$got" "pins=9 answers=present page=present"
+    ok "…and uhttpd answers every probe path with it: a redirect to the path's directory, then the page" "$(probe_answers "$port")" "$PROBE_PINNED"
+    page=$(curl -s -L -o "$WORK/body" -w '%{http_code} %{content_type}' --resolve "connectivitycheck.gstatic.com:$port:127.0.0.1" "http://connectivitycheck.gstatic.com:$port/generate_204" || true)
+    ok "…and the page a phone's sign-in prompt opens is the one that sends it to the app [$page]" "$(grep -c 'http://travel.cat/' "$WORK/body" 2>/dev/null)" 2
+    got=$(signpost ONLINE false)
+    ok "online, setup still pending: the worker lifts the pins and takes the page out of the docroot [$got]" "$got" "pins=0 answers=absent page=nopage"
+    ok "…and the same uhttpd answers none of the probe paths: the probes pass through — no walled garden" "$(probe_answers "$port")" "$PROBE_SILENT"
   }
   https_checks() {  # <label> [<ca.pem>] — the trusted origin on this cat: chain and name are checked, never -k. With a CA
                     # given, that is what is trusted (a throwaway pair's); without one curl's system store, which on
                     # a real build IS public trust.
-    local tag=$1 hca=() i
+    local tag=$1 hca=()
     [ -z "${2:-}" ] || hca=(--cacert "$2")
-    local hres=(--resolve "$TLS_DOMAIN:$sport:127.0.0.1" -s "${hca[@]}")
-    for ((i = 0; i < 150; i++)); do curl "${hres[@]}" -o /dev/null "https://$TLS_DOMAIN:$sport/travelcat/" && break; sleep 0.2; done
-    hget() { curl "${hres[@]}" -o "$WORK/body" -w '%{http_code}' "https://$TLS_DOMAIN:$sport$1" || true; }
-    ok "$tag: the https listener is up, and the chain + the name verify" "$(curl "${hres[@]}" -o /dev/null -w '%{http_code}' "https://$TLS_DOMAIN:$sport/travelcat/")" 200
+    local hres=(--resolve "$TLS_DOMAIN:$sport:127.0.0.1" -s "${hca[@]}")   # serve() waited for the listener; nothing here waits again
+    hcode() { curl "${hres[@]}" -o /dev/null -w '%{http_code}' "https://$TLS_DOMAIN:$sport$1" || true; }
+    hget() { rm -f "$WORK/body"; answer=$(curl "${hres[@]}" -o "$WORK/body" -w '%{http_code} rc=%{exitcode} %{remote_ip}:%{remote_port}' "https://$TLS_DOMAIN:$sport$1" || true)
+             code=${answer%% *}; detail=${answer#* }; body=$(bsize); }
+    hget /travelcat/;                   ok "$tag: the https listener is up, and the chain + the name verify [$detail]" "$code" 200
     ok "…handing out the cert that is on the cat" "$(echo | openssl s_client -connect "127.0.0.1:$sport" -servername "$TLS_DOMAIN" 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null)" \
                                                  "$(openssl x509 -in "$root/etc/travelcat/tls/fullchain.pem" -noout -fingerprint -sha256)"
-    code=$(hget /travelcat/);                   ok "…https /travelcat/ (PWA index)" "$code" 200; echo "      $(stat -c %s "$WORK/body") bytes"
-    ok "…the same shell the phone installs from" "$(grep -c 'apple-mobile-web-app-title' "$WORK/body")" 1
-    ok "…manifest + sw reachable" "$(hget /travelcat/manifest.webmanifest)/$(hget /travelcat/sw.js)" "200/200"
-    code=$(hget '/cgi-bin/tc-api?op=state');    ok "…https /cgi-bin/tc-api?op=state" "$code" 200
+    ok "…https /travelcat/ (PWA index) [$detail]" "$code" 200; echo "      $body"
+    ok "…the same shell the phone installs from" "$(bcount apple-mobile-web-app-title)" 1
+    ok "…manifest + sw reachable" "$(hcode /travelcat/manifest.webmanifest)/$(hcode /travelcat/sw.js)" "200/200"
+    hget '/cgi-bin/tc-api?op=state';    ok "…https /cgi-bin/tc-api?op=state [$detail]" "$code" 200
+    ok "…executed here too: the body is the state JSON" \
+       "$(jq -r 'if type == "object" and has("walkthrough_done") then "state JSON" else "not the state JSON" end' "$WORK/body" 2>/dev/null || echo "not the state JSON")" "state JSON"
   }
-
-  serve; http_checks
+ 
+  RUNBIND=$WORK/http/run; rm -rf "$RUNBIND"; mkdir -p "$RUNBIND"   # the engine's /var/run/travelcat, shared by the sandboxes
+  cat > "$WORK/http/guest-signpost.sh" <<'EOF'
+umask 022; mkdir -p /var/run /var/lock /var/tmp /tmp/.uci; chmod 0700 /tmp/.uci
+eval "$(grep -E '^(RUN|DNSMASQ|PORTAL_[A-Z_]+)=' /usr/bin/tc-state)"   # the names the worker's portal code reads
+eval "$(sed -n -e '/^portal_answers_[a-z]*() {.*}$/p' -e '/^portal_pins_present() {/,/^}/p' -e '/^portal_pins_assert() {/,/^}/p' /usr/bin/tc-state)"
+STATE=$RUN/state.json; log() { echo "$*" >> "$RUN/signpost.log"; }
+mkdir -p "$RUN"; printf '%s\n' "$STATE_JSON" > "$STATE"
+state=$(jsonfilter -i "$STATE" -e '@.state')   # as the worker reads it each pass
+portal_pins_present && portal_pins_on=1 || portal_pins_on=0   # as the worker starts: it never restarts dnsmasq to learn what it serves
+portal_pins_assert
+n=0; for h in $PORTAL_PIN_HOSTS; do case " $(uci -q get "$DNSMASQ".address) " in *" /$h/$PORTAL_PIN_IP "*) n=$((n + 1)) ;; esac; done
+echo "pins=$n answers=$([ -e "$PORTAL_ANSWERS" ] && echo present || echo absent) page=$([ -e "$PORTAL_ANSWERS/index.html" ] && echo present || echo nopage)"
+EOF
+ 
+  serve || { give_up; return 1; }; http_checks; signpost_checks
   if [ -n "$l" ]; then
     https_checks "the image's own pair" "${TRAVELCAT_SIM_CA:-}"
-    stop
+    stop || return 1
     do_media "$root" "${TRAVELCAT_SIM_CA:-}" || bad=$((bad+1))   # counted, not fatal: the stages after it still tell
     # A pair that has lost its key: https goes off in uci and http never does. (A kept config with no key
     # to load: the stock init would skip https too. tc-tls makes it explicit, and leaves nothing pointing
     # at this directory for a certificate generator to write a self-signed pair into.)
     { guest_lib; echo 'rm -f /etc/travelcat/tls/privkey.pem; /usr/bin/tc-tls configure >/dev/null 2>&1; echo "uci=$(uci -q get uhttpd.main.listen_https)|$(uci -q get uhttpd.main.cert) status=$(/usr/bin/tc-tls status | head -n 1)"'; } > "$WORK/guest-nokey.sh"
     ok "a key that vanished: https off in uci, the pair unprovisioned" "$(run_guest "$root" "$WORK/guest-nokey.sh" | tail -n 1)" "uci=| status=unprovisioned"
-    serve
+    serve || { give_up; return 1; }
     ok "…and the PWA still answers on http" "$(curl --resolve "travel.cat:$port:127.0.0.1" -s -o "$WORK/body" -w '%{http_code}' "http://travel.cat:$port/travelcat/")" 200
-    ok "…while nothing listens for https" "$(curl --resolve "$TLS_DOMAIN:$sport:127.0.0.1" -s -o /dev/null -w '%{http_code}' --max-time 3 "https://$TLS_DOMAIN:$sport/travelcat/" 2>/dev/null; echo " rc=$?")" "000 rc=7"
-    stop
+    ok "…while the port that served https before refuses" "$(curl --resolve "$TLS_DOMAIN:$sport:127.0.0.1" -s -o /dev/null -w '%{http_code}' --max-time 3 "https://$TLS_DOMAIN:$sport/travelcat/" 2>/dev/null; echo " rc=$?")" "000 rc=7"
+    stop || return 1
   else
     ok "a cat with no key: its uhttpd was given no https listener" "$https" "||"
-    stop
+    stop || return 1
     do_media "$root" "" || bad=$((bad+1))
     echo "   the owner's push, exactly as it would reach the cat:"
     sim_push_tls "$root" || bad=$((bad+1))
-    serve; http_checks
+    serve || { give_up; return 1; }; http_checks
     cat "${TRAVELCAT_SIM_CA:-/dev/null}" "$WORK/tls-sim/pair/ca.pem" > "$WORK/tls-sim/trust.pem"   # both CAs this run made
     https_checks "the pushed pair" "$WORK/tls-sim/trust.pem"
-    stop
+    stop || return 1
     do_media "$root" "$WORK/tls-sim/trust.pem" || bad=$((bad+1))
   fi
+  # The config release 202612212208 left behind outlives it: sysupgrade keeps /etc/config, so its eight cgi_prefix
+  # list lines rode the first broken unit's own rollback and would ride every later image. Here is that kept file on
+  # this image's pristine ROM before its first boot — the way preinit lays a kept archive down; the uci-defaults run
+  # on top of it (guest_boot asserts what they leave), and uhttpd is judged on the command its own init script builds.
+  echo "== http, a kept config: /etc/config/uhttpd as release 202612212208 wrote it, on this image's first boot"
+  kept="$WORK/http-kept/root"
+  extract_rootfs "$1" "$kept"
+  { guest_lib; cat <<'EOF'
+newroot
+uci -q delete uhttpd.main.cgi_prefix     # that release's own 65-travelcat-portal: its eight lines, as a cat that booted it keeps them
+for p in /cgi-bin /generate_204 /gen_204 /hotspot-detect.html /connecttest.txt /ncsi.txt /success.txt /canonical.html; do
+	uci add_list "uhttpd.main.cgi_prefix=$p"
+done
+uci commit uhttpd
+EOF
+  } > "$WORK/guest-kept.sh"
+  run_guest "$kept" "$WORK/guest-kept.sh"
+  r=$(run_guest "$kept" "$WORK/guest-boot.sh" | grep -E '^  FAIL|^RESULT')
+  echo "$r" | tail -n 1
+  case "$(echo "$r" | tail -n 1)" in *fail=0) ;; *) echo "$r" | grep -E '^  FAIL' | head -n 5; echo "  FAIL the first boot on the kept config is red (above)"; bad=$((bad + 1)) ;; esac
+  n=0; uhttpd_exec_proof "$kept" ok || n=$?
+  [ "$n" = 0 ] || bad=$((bad + n))
+  echo "RESULT http from a kept config: $( [ "$n" = 0 ] && echo all-served || echo "$n failed")"
   echo "RESULT http: $( [ "$bad" -eq 0 ] && echo all-served || echo "$bad failed")"
   [ "$bad" -eq 0 ]
 }
@@ -699,7 +1044,7 @@ do_media() {  # <root> [<ca.pem>] — the Library's files by the image's OWN lig
               # the trusted name for the app at its https address — with the pair that is on the cat, so a second
               # <ca.pem> says which CA to trust (as https_checks). No pair: there must be no TLS listener at all.
               # For the bench: lighttpd's drop to `http` (like uhttpd's) and its real LAN address and ports.
-  local root=$1 ca=${2:-} conf sim mport sport i bad=0
+  local root=$1 ca=${2:-} conf sim mport sport bad=0 lighttpd_said verdict said
   if [ ! -f "$root/usr/lib/lighttpd/mod_mbedtls.so" ]; then
     echo "  NOTE the Library's media server is not run here: this image predates lighttpd-mod-mbedtls (only this tree's files/ are staged over it)"
     return 0
@@ -735,8 +1080,7 @@ EOF
   else
     ok "…a cat with no pair gets no TLS listener" "$(grep -c 'ssl.engine' "$conf" || true)" 0
   fi
-  while :; do mport=$(( 20000 + RANDOM % 40000 )); (exec 3<>"/dev/tcp/127.0.0.1/$mport") 2>/dev/null || break; done
-  while :; do sport=$(( 20000 + RANDOM % 40000 )); (exec 3<>"/dev/tcp/127.0.0.1/$sport") 2>/dev/null || break; done
+  mport=$(sim_port); sport=$(sim_port)
   media_simconf() {   # the sandbox's copy: loopback and free ports instead of the LAN address and 8081/8082, and no drop to `http`
     sed -e 's/^server\.bind = .*/server.bind = "127.0.0.1"/' -e "s/^server\.port = .*/server.port = $mport/" -e "s/:8082\"/:$sport\"/" \
         -e 's/== "192\.168\.77\.1:/== "127.0.0.1:/' \
@@ -748,14 +1092,16 @@ EOF
       --setenv TC_MEDIA_LIGHTTPD_SETTLE 1 2>&1 | sed 's/^/  /'
     media_simconf
   }
-  media_runs() {   # the image's own lighttpd on the config as it stands: "up" after 5 s, or "down"
-    local p i
+  media_runs() {   # the image's own lighttpd on the config as it stands -> two lines: "up", or "down" (it exited within
+                   # 5 s), and then what it said — a server that is not there has a reason, and the caller compares it
+    local i out
     sandbox "$root" "$WORK/guest-media-run.sh" --unshare-user --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try > "$WORK/http/media-probe.log" 2>&1 &
-    p=$!
-    for ((i = 0; i < 25; i++)); do kill -0 $p 2>/dev/null || break; sleep 0.2; done
-    if kill -0 $p 2>/dev/null; then echo up; else echo down; fi
-    kill $p 2>/dev/null || true; wait $p 2>/dev/null || true
-    echo "        lighttpd said: $(grep -v -E '^(server\.startup|server\.started|$)' "$WORK/http/media-probe.log" 2>/dev/null | head -n 2 | tr '\n' ';' | cut -c1-400)" >&2   # stderr: the verdict alone is compared
+    HTTPD_PID=$!
+    for ((i = 0; i < 25; i++)); do kill -0 "$HTTPD_PID" 2>/dev/null || break; sleep 0.2; done
+    if kill -0 "$HTTPD_PID" 2>/dev/null; then echo up; else echo down; fi
+    kill "$HTTPD_PID" 2>/dev/null || true; wait "$HTTPD_PID" 2>/dev/null || true
+    out=$(grep -v -E '^(server\.startup|server\.started|$)' "$WORK/http/media-probe.log" 2>/dev/null | head -n 2 | tr '\n' ';' | cut -c1-400) || true
+    echo "${out:-(nothing)}"
   }
   # hidden files on the stick must be refused by the image's own lighttpd, and only by a rule it really applies:
   # the rule was a pattern with a doubled backslash, which lighttpd 1.4.85's parser does not fold — it never matched
@@ -781,13 +1127,13 @@ EOF
        "$(media_rules "http://travel.cat:$mport" "${m[@]}")" "$DOTS_SERVED"
     ok "…and writes need the family login: none without it or with a wrong one; the family's own is stored" "$(media_login plain "http://travel.cat:$mport" "${m[@]}")" "401 401 201/stored"
   }
-  media_get() {   # <curl args…> — one request from the host while the image's own lighttpd serves the sandbox copy: the status
-    local p i out
+  media_get() {   # <curl args…> <url> — one request from the host while the image's own lighttpd serves the sandbox copy: the status
+    local url=${!#} out=000
+    local -a cargs=("${@:1:$# - 1}")
     sandbox "$root" "$WORK/guest-media-run.sh" --unshare-user --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try > "$WORK/http/media-probe.log" 2>&1 &
-    p=$!
-    for ((i = 0; i < 300; i++)); do curl "$@" -o /dev/null && break; kill -0 $p 2>/dev/null || break; sleep 0.2; done
-    out=$(curl "$@" -o "$WORK/body" -w '%{http_code}' 2>/dev/null)
-    kill $p 2>/dev/null || true; wait $p 2>/dev/null || true
+    HTTPD_PID=$!
+    serve_wait "$WORK/http/media-probe.log" 300 "$url" "${cargs[@]}" 1>&2 && out=$(curl "${cargs[@]}" -o "$WORK/body" -w '%{http_code}' "$url" 2>/dev/null || true)   # the reason goes to stderr: this runs in a substitution
+    kill "$HTTPD_PID" 2>/dev/null || true; wait "$HTTPD_PID" 2>/dev/null || true
     echo "$out"
   }
   media_simconf
@@ -801,7 +1147,7 @@ EOF
   HTTPD_PID=$!; trap 'kill ${HTTPD_PID:-0} 2>/dev/null || true' EXIT
   local m=(--resolve "travel.cat:$mport:127.0.0.1" -s) t=(--resolve "$TLS_DOMAIN:$sport:127.0.0.1" -s)
   [ -z "$ca" ] || t+=(--cacert "$ca")
-  for ((i = 0; i < 300; i++)); do curl "${m[@]}" -o /dev/null "http://travel.cat:$mport/Photos/a.png" && break; sleep 0.2; done
+  serve_wait "$WORK/http/media.log" 300 "http://travel.cat:$mport/Photos/a.png" "${m[@]}" || { sim_stop "$mport" "$sport"; return 1; }
   ok "the app at http://travel.cat gets a Library photo from :8081" "$(curl "${m[@]}" -o "$WORK/body" -w '%{http_code} %{content_type}' "http://travel.cat:$mport/Photos/a.png")" "200 image/png"
   ok "…byte for byte the file on the stick" "$(cmp -s "$WORK/body" "$root/srv/media/Photos/a.png" && echo same || echo differs)" same
   ok "…a Range request is answered, as a video seek asks" "$(curl "${m[@]}" -H 'Range: bytes=0-7' -o /dev/null -w '%{http_code}' "http://travel.cat:$mport/Photos/a.png")" 206
@@ -812,12 +1158,12 @@ EOF
   # the same sandbox flags as the server's: the network stays the host's, or loopback would not reach it
   ok "…and the probe tc-media judges the WebDAV endpoint by is answered by the image's own lighttpd" "$(sandbox "$root" "$WORK/guest-probe.sh" --unshare-user --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try 2>&1 | sed -n 's/^probe rc=//p')" 0
   media_plain_checks
-  kill ${HTTPD_PID:-0} 2>/dev/null || true; wait ${HTTPD_PID:-0} 2>/dev/null || true; trap - EXIT
+  sim_stop "$mport" || return 1
   echo "        lighttpd said: $(grep -v -E '^(server\.startup|server\.started|$)' "$WORK/http/media.log" 2>/dev/null | head -n 2 | tr '\n' ';' | cut -c1-160)"
   if [ -s "$root/etc/travelcat/tls/privkey.pem" ]; then
     sandbox "$root" "$WORK/guest-media-run.sh" --unshare-user --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try > "$WORK/http/media-tls.log" 2>&1 &
     HTTPD_PID=$!; trap 'kill ${HTTPD_PID:-0} 2>/dev/null || true' EXIT
-    for ((i = 0; i < 300; i++)); do curl "${t[@]}" -o /dev/null "https://$TLS_DOMAIN:$sport/Photos/a.png" && break; sleep 0.2; done
+    serve_wait "$WORK/http/media-tls.log" 300 "https://$TLS_DOMAIN:$sport/Photos/a.png" "${t[@]}" || { sim_stop "$mport" "$sport"; return 1; }
     ok "the app at its https address gets the same photo over TLS: chain and name verified, never -k" "$(curl "${t[@]}" -o "$WORK/body" -w '%{http_code} %{content_type}' "https://$TLS_DOMAIN:$sport/Photos/a.png")" "200 image/png"
     ok "…byte for byte" "$(cmp -s "$WORK/body" "$root/srv/media/Photos/a.png" && echo same || echo differs)" same
     ok "…with the certificate that is on the cat" "$(echo | openssl s_client -connect "127.0.0.1:$sport" -servername "$TLS_DOMAIN" 2>/dev/null | openssl x509 -noout -fingerprint -sha256 2>/dev/null)" \
@@ -825,15 +1171,15 @@ EOF
     ok "…a text file too (the frame that previews it)" "$(curl "${t[@]}" -o "$WORK/body" -w '%{http_code}' "https://$TLS_DOMAIN:$sport/Photos/notes.txt")" 200
     ok "…and hidden files on the stick stay private over TLS too" "$(media_rules "https://$TLS_DOMAIN:$sport" "${t[@]}")" "$DOTS_SERVED"
     ok "…and writes over TLS need the family login as well" "$(media_login tls "https://$TLS_DOMAIN:$sport" "${t[@]}")" "401 401 201/stored"
-    kill ${HTTPD_PID:-0} 2>/dev/null || true; wait ${HTTPD_PID:-0} 2>/dev/null || true; trap - EXIT
+    sim_stop "$mport" "$sport" || return 1
     echo "        lighttpd said: $(grep -v -E '^(server\.startup|server\.started|$)' "$WORK/http/media-tls.log" 2>/dev/null | head -n 2 | tr '\n' ';' | cut -c1-160)"
   else
     sandbox "$root" "$WORK/guest-media-run.sh" --unshare-user --unshare-pid --unshare-ipc --unshare-uts --unshare-cgroup-try > "$WORK/http/media-tls.log" 2>&1 &
     HTTPD_PID=$!; trap 'kill ${HTTPD_PID:-0} 2>/dev/null || true' EXIT
-    for ((i = 0; i < 200; i++)); do curl "${m[@]}" -o /dev/null "http://travel.cat:$mport/Photos/a.png" && break; sleep 0.2; done
+    serve_wait "$WORK/http/media-tls.log" 200 "http://travel.cat:$mport/Photos/a.png" "${m[@]}" || { sim_stop "$mport"; return 1; }
     ok "…and while there is no pair, :8081 serves the plain app all the same" "$(curl "${m[@]}" -o /dev/null -w '%{http_code}' "http://travel.cat:$mport/Photos/a.png")" 200
     media_plain_checks
-    kill ${HTTPD_PID:-0} 2>/dev/null || true; wait ${HTTPD_PID:-0} 2>/dev/null || true; trap - EXIT
+    sim_stop "$mport" || return 1
   fi
   if [ -n "$ca" ] && [ -s "$root/etc/travelcat/tls/privkey.pem" ]; then   # the throwaway pair this run pushed — never the
     local keep=$WORK/http/fullchain.keep key=$WORK/http/privkey.keep pair=$root/etc/travelcat/tls   # real one: a pair lighttpd cannot serve
@@ -847,7 +1193,10 @@ EOF
     printf -- '-----BEGIN CERTIFICATE-----\nnot a certificate at all\n-----END CERTIFICATE-----\n' >> "$pair/fullchain.pem"   # a good pair whose chain file ends in a block that is no certificate
     media_sync
     ok "a good pair tc-tls verifies, but with a chain lighttpd cannot load: the listener is written (nothing here could know)" "$(grep -c 'ssl.engine' "$conf" || true)" 1
-    ok "…and lighttpd 1.4.85 goes down on it — which would take :8081 with it" "$(media_runs)" down
+    said=$(media_runs); verdict=${said%%$'\n'*}; lighttpd_said=${said#*$'\n'}   # it ran in a substitution: the reason comes back on stdout
+    ok "…and lighttpd 1.4.85 goes down on it — which would take :8081 with it, because its plugins refused the pair" \
+       "$verdict: $(grep -c -E 'plugins failed|Going down' <<<"$lighttpd_said")" "down: 1"
+    echo "        lighttpd said: $lighttpd_said"
     { echo 'mkdir -p /var/run/travelcat; cat /etc/travelcat/tls/fullchain.pem /etc/travelcat/tls/privkey.pem | sha256sum | cut -d " " -f1 > /var/run/travelcat/media.tlsbad'; cat "$WORK/guest-media.sh"; } > "$WORK/guest-media-refused.sh"
     media_sync "$WORK/guest-media-refused.sh"   # ^ the stamp cmd_sync writes once the daemon it started on that pair is gone
     ok "…so once lighttpd has refused it, the config is written without the listener — :8081 serves again" \
@@ -877,7 +1226,7 @@ do_ownerlogin() {  # <image>... — does the image let the owner in? Its own dro
     if [[ -s $list && $n -gt 0 ]] && out=$(ssh-keygen -lf "$list" 2>&1) && [[ $(wc -l <<<"$out") -eq $n ]]; then
       echo "  PASS every line of the owner list is a public key:"; sed 's/^/        /' <<<"$out"
     else echo "  FAIL owner-ssh.pubkey is not a list of public keys ($(tail -n 1 <<<"${out:-no list}")"; bad=$((bad + 1)); continue; fi
-    while :; do port=$(( 20000 + RANDOM % 40000 )); (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null || break; done
+    port=$(sim_port)   # dropbear binds it inside its sandbox: the same rule as every sim's own server
     mkdir -p "$root/etc/dropbear"
     [[ -s $hk ]] && cp "$hk" "$root/etc/dropbear/dropbear_rsa_host_key"
     { guest_lib; echo "PORT=$port"; cat <<'EOF'
@@ -933,8 +1282,9 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
 A=images/travelcat-$OWRT-unit-A-sysupgrade.bin
 B=images/travelcat-$OWRT-unit-B-sysupgrade.bin
 G=images/travelcat-$OWRT-unit-generic-sysupgrade.bin
-sim_prologue "$@"
 BAD=0
+if [ "${1:-}" = selftest ]; then sim_selftest; exit $?; fi   # no namespace, no qemu: the sims' port rules, on this host as it is
+sim_prologue "$@"
 case "${1:-all}" in
   boot)    [ $# -ge 2 ] || { echo "usage: $0 boot <image> [identity.tar.gz]" >&2; exit 2; }
            mkdir -p "$WORK"; prepare_inputs; do_boot "$(basename "$2" .bin)" "$2" "${3:-}" ;;
@@ -946,6 +1296,7 @@ case "${1:-all}" in
   identity-tool) mkdir -p "$WORK"; do_identity_tool ;;
   all)
     mkdir -p "$WORK"; prepare_inputs
+    sim_selftest || BAD=$((BAD+1))   # the rules every stand-alone server below is started under
     do_boot unit-A "$A" || BAD=$((BAD+1))
     do_boot unit-B "$B" || BAD=$((BAD+1))
     do_boot generic "$G" || BAD=$((BAD+1))
@@ -962,13 +1313,13 @@ case "${1:-all}" in
     do_ownerlogin "$A" "$B" "$G" || BAD=$((BAD+1))
     # the signpost's wiring must be PROVED by some boot in this run, never merely untested: a whole
     # suite over ROMs that predate the feature used to go green while proving nothing about it
-    if [ -f files/www/tc-portal-common ] && [ "${PORTAL_EXERCISED:-0}" != 1 ]; then
+    if [ -L files/www/generate_204 ] && [ "${PORTAL_EXERCISED:-0}" != 1 ]; then
       echo "  FAIL the tree carries the first-run signpost but no boot in this run proved its wiring — every image here predates it; prove against a current-tree image"
       BAD=$((BAD + 1))
     fi
     echo "== simulation: $([ "$BAD" -eq 0 ] && echo GREEN || echo "$BAD step(s) FAILED")"
     [ "$BAD" -eq 0 ]
     ;;
-  *) echo "usage: $0 [boot <image> [identity.tar.gz] | validate <image>... | http <image> | ownerlogin [image...] | public-identity | all]" >&2; exit 2 ;;
+  *) echo "usage: $0 [boot <image> [identity.tar.gz] | validate <image>... | http <image> | ownerlogin [image...] | public-identity | selftest | all]" >&2; exit 2 ;;
 esac
 fi

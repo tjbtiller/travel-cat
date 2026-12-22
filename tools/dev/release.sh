@@ -46,6 +46,10 @@ ident() { local f=identities/unit-$1.json; [ -s "$f" ] || f=$HOME/Projects/trave
 COMMON=$(git rev-parse --path-format=absolute --git-common-dir)
 exec 8>>"$COMMON/tc-release.lock"
 flock -n 8 || die "REFUSED — another release holds the release lock"
+(   # everything from here on runs with the lock's fd CLOSED for every child (the subshell closes it; this
+    # shell keeps fd 8, and so the lock, until the script ends). Open, it was inherited by every process
+    # the release started — the simulators' orphaned guests held tc-release.lock after one matrix, and
+    # the next release would have been refused as "another release holds the release lock".
 
 tip=$(git rev-parse --short HEAD)
 version=$(cat VERSION 2>/dev/null || echo '?')
@@ -122,3 +126,4 @@ cat <<EOF
           the channel list back, then every check; each red is named above by unit and check
 EOF
 [ "${FLASH_RED:-0}" = 0 ] || die "RED — at least one unit or check is red (see the RED lines above)"
+) 8>&-

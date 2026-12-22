@@ -1,8 +1,0 @@
-#!/bin/sh
-# tc-portal-common — the one answer every OS captive-portal probe gets (sourced by the /www stubs).
-# A 302 is the "this network wants a sign-in" answer for Android, iOS, Windows and Firefox alike:
-# the OS shows its sign-in prompt or captive browser, which follows it to http://travel.cat/,
-# where the PWA stands. The stubs are reached only while tc-state has pinned the probe hostnames
-# to the cat — no uplink, first-run walkthrough pending. Otherwise the pins are gone, the probes
-# reach the real internet, and this file is never asked for again (no walled garden after setup).
-printf 'Status: 302 Found\r\nLocation: http://travel.cat/\r\nContent-Type: text/plain\r\nContent-Length: 0\r\n\r\n'

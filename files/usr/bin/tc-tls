@@ -104,7 +104,7 @@ configure() {
 		chmod 0644 "$TLS_CERT"
 		uci -q set uhttpd.main.cert="$TLS_CERT"
 		uci -q set uhttpd.main.key="$TLS_KEY"
-		# :80 must stay plain http — the fallback and LuCI never redirect to a cert phones
+		# :80 must stay plain http — the fallback never redirects to a cert phones
 		# can only validate by the pinned name.
 		uci -q set uhttpd.main.redirect_https='0'
 		# Replace whatever https listeners exist (the stock v4+v6 pair) with ONE v4 listener,

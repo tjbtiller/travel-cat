@@ -11,8 +11,8 @@ How the images were built and proven: `docs/IMAGE-MANIFEST.md`.
 > `WIFI:T:nopass;S:<ssid>;;`.
 > **Bench caveat:** before an uplink is configured and before the walkthrough is done, a phone
 > joining the open SSID gets the OS sign-in prompt: tc-state pins the probe hostnames
-> (captive.apple.com, the Android/Windows/Firefox checks) to the cat for that window, and the
-> /www CGI stubs answer them with a 302 to `http://travel.cat/`. The pins lift the moment the
+> (captive.apple.com, the Android/Windows/Firefox checks) to the cat for that window, and one
+> page in /www answers their paths, opening `http://travel.cat/`. The pins lift the moment the
 > cat is online or setup is done — after setup nothing is intercepted, and a phone that joins
 > mid-setup with an uplink already sees plain internet. Test the sign-in sheet on the phone
 > before picking an uplink (DESIGN §1 trade-off).
@@ -134,9 +134,9 @@ ssh -i ~/.ssh/id_rsa_tc root@192.168.77.1     # the owner RSA key: nothing to ty
   restored the kept `/etc/shadow`, `/etc/config/dropbear` and `authorized_keys`, so a blank
   password or a password-enabled dropbear that rides over from an older image is caught as well
   (`tools/simulate-ota.sh keep`).
-- **LuCI** (`http://travel.cat/luci/`) needs a root password, so it stays closed until the owner
-  sets one on purpose (`ssh root@travel.cat passwd`). That opens LuCI and the console only; SSH
-  stays key-only.
+- **No LuCI:** the image ships LuCI's files with no interpreter to run them (`/cgi-bin/luci` is
+  403, `/luci/` is absent), and the PWA has no link to it. A root password set by hand opens the
+  console only; SSH stays key-only.
 - **Bench and flash tooling use the owner key** from this build on: the ssh calls in `tools/e2e/`
   and on this card authenticate with it and ask for no password. They offer every key of the list
   whose private half is in `~/.ssh`, and `e2e/run-e2e.sh owner-login` proves on the cat that a
@@ -185,15 +185,13 @@ Retired-idea probe, safe (an RW *open* never writes): `n=$(sed -n 's/^mtd\([0-9]
 | 0 — join wifi | ✓ join open `Cat-A express` (no password; QR needs §8). Before an uplink exists iOS's CNA probe to captive.apple.com gets no DNS answer and no portal response — expect at most an iOS "no internet" note, not a sign-in sheet; `http://travel.cat` still loads the PWA (DESIGN §1 trade-off; bench-test on iPhone) |
 | 1–2 — intro, rename | ✓ overlay appears once; after "done" it stays gone across reboots (`tc-api?op=state` → `walkthrough_done:true`) |
 | 3 — DNS picker | buttons enqueue only until the `tc-state` DNS engine runs |
-| 4 — pick a network | the PWA picker scans/joins; fallback: LuCI → Services → Travelmate → **Interface Wizard** (or `/etc/init.d/travelmate setup`) |
+| 4 — pick a network | the PWA picker scans/joins; fallback: `/etc/init.d/travelmate setup` over ssh |
 | 5 — online | follows from 4 |
 
 `[INFERENCE]` the DoH package's stock instance (Cloudflare, forces LAN DNS through it) is live on boot
 until `tc-state` replaces it with the AdGuard default and the portal dance. If it gets in the way of a
 portal test: `/etc/init.d/https-dns-proxy stop`.
 
-LuCI (Advanced tier): `http://travel.cat/luci/`, root + a password — there is none until the
-owner sets one (§4).
 
 ## 7. Re-arm proof (the product promise, ~4 min)
 
@@ -239,7 +237,7 @@ Print A6, then run the `docs/setup-card.md` quality gates (scan from paper, two 
   password to fall back on, by design (§4).
 - **User wants the Wi-Fi password set** → Settings → Wi-Fi password: enter 8–63 chars, confirm,
   reconnect to the SSID with the new password and reopen `travel.cat`; Remove password returns to
-  open Wi-Fi. LuCI Wireless still works for troubleshooting.
+  open Wi-Fi. (There is no LuCI on this image to fall back to.)
 - **Bricked** → OEM u-boot TFTP recovery restores stock (RESEARCH §4; needs Cudy's stock firmware — download it to
   `images/upstream/cudy/` before the bench). No case opening.
 - **After an OTA update** (`docs/OTA.md`): the cat is back on its previous version by itself and says so → it rolled

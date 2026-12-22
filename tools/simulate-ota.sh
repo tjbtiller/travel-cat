@@ -58,9 +58,10 @@ sysupgrade_calls() { grep -E '^sysupgrade ' "$B/mock/log" 2>/dev/null | sed 's/^
 
 # ---- the device and its shims -----------------------------------------------------------------------------
 shim() { printf '%s\n' "$2" > "$B/pristine/tc-sim/shims/$1"; chmod 755 "$B/pristine/tc-sim/shims/$1"; }
-stage() {
-  local out
-  [ -f "$IMG" ] || { echo "no image at $IMG — tools/build-image.sh, or set TRAVELCAT_SIM_IMAGE" >&2; exit 1; }
+stage() {   # says why and RETURNS (1): a helper ends a run only through its caller's own decision. The e2e bench
+  local out # sources this file, and while stage exited the shell, the bench's `stage … || { echo … }` never ran
+            # and it died in silence (build 202612220230's proof, both attempts)
+  [ -f "$IMG" ] || { echo "no image at $IMG — tools/build-image.sh, or set TRAVELCAT_SIM_IMAGE" >&2; return 1; }
   rm -rf "$B"
   extract_rootfs "$IMG" "$B/pristine"   # (which starts from an empty directory)
   mkdir -p "$B/pristine/tc-sim/shims" "$B/pristine/tc-sim/mock"
@@ -72,7 +73,7 @@ stage() {
   done
   for k in extras-state.json storage-state.json unit.conf unit.json tls/privkey.pem tls/fullchain.pem; do
     grep -q -x "/etc/travelcat/$k" "$B/pristine/lib/upgrade/keep.d/travelcat" ||   # the overlay ships the state + identity in the keep list
-      { echo "overlay keep list lacks /etc/travelcat/$k" >&2; exit 1; }
+      { echo "overlay keep list lacks /etc/travelcat/$k" >&2; return 1; }
   done
   # the unit's identity is gitignored (whatever the builder baked): read it from the image
   ID_HOST=$(jq -r .hostname "$B/pristine/etc/travelcat/unit.json")
@@ -89,7 +90,7 @@ stage() {
   echo "$out" | grep -E '^  FAIL' || true
   # TC_OTA_OLDER_IMAGE=1: the image is one that shipped before this tree (scenario `live` puts a cat's real image
   # under the updater). This tree's first-boot checks are not that image's — they are said, and the run goes on.
-  if ! echo "$out" | tail -n 1 | grep -q 'fail=0$' && [[ ${TC_OTA_OLDER_IMAGE:-} != 1 ]]; then echo "first boot failed — fix that first" >&2; exit 1; fi
+  if ! echo "$out" | tail -n 1 | grep -q 'fail=0$' && [[ ${TC_OTA_OLDER_IMAGE:-} != 1 ]]; then echo "first boot failed — fix that first" >&2; return 1; fi
   shim sysupgrade '#!/bin/sh
 # Records what tc-ota asked for. `-T` is the validator: fails when mock/sysupgrade-test says fail,
 # lingers while mock/sysupgrade-slow exists (for the lock). What the real call answers is what procd
@@ -1047,12 +1048,22 @@ echo "extras_files=$([ -e /usr/lib/travelcat/extras/demo ] || [ -e /etc/travelca
 echo "storage_state=$(jq -c . /etc/travelcat/storage-state.json 2>/dev/null)"
 sha256sum /etc/travelcat/tls/privkey.pem /etc/travelcat/tls/fullchain.pem > /tc-sim/mock/tls-after.sha 2>/dev/null
 echo "tls_https=$(uci -q get uhttpd.main.listen_https)|$(uci -q get uhttpd.main.cert)|$(uci -q get uhttpd.main.redirect_https)"
+echo "cgi_prefix=$(set -- $(uci -q export uhttpd | grep -E '^[[:space:]]*(option|list)[[:space:]]+cgi_prefix[[:space:]]'); echo "$#:[$1][$2][$3]")"
 echo "defaults=[$(ls /etc/uci-defaults | tr '\n' ' ')]"
 echo "schema=$(uci -q get travelcat.config.schema)"
 echo "zone=$(uci -q get system.@system[0].timezone)"
 echo "zname=$(uci -q get system.@system[0].zonename)"
 echo "zdate=$(echo "$(uci -q get system.@system[0].timezone)" > /tmp/TZ; date +%Z)"
 echo "doh_link=$([ -e /etc/rc.d/S20https-dns-proxy ] && echo yes || echo no)"
+EOF
+  cat > "$B/broken-cgi.sh" <<'EOF'
+# release 202612212208's own 65-travelcat-portal, on the cat's config: what a unit that booted that release keeps
+uci -q delete uhttpd.main.cgi_prefix
+for p in /cgi-bin /generate_204 /gen_204 /hotspot-detect.html /connecttest.txt /ncsi.txt /success.txt /canonical.html; do
+	uci add_list "uhttpd.main.cgi_prefix=$p"
+done
+uci commit uhttpd
+/sbin/sysupgrade -b /tc-sim/mock/sysupgrade.tgz
 EOF
   cat > "$B/chosen-zone.sh" <<'EOF'
 # the owner picked a zone for this cat by hand (uci set system.@system[0].timezone=…), on the previous release
@@ -1089,6 +1100,19 @@ EOF
   ck "…and the stock zonename that would overrule it goes with it" "$(ev zname)" ""
   ck "…and the image's own date keeps it, the way cron and tc-ota read it" "$(ev zdate)" "$(TZ='MST7MDT,M3.2.0,M11.1.0' date +%Z)"
   ck "a service the owner switched off stays off" "$(ev doh_link)" no
+
+  # The config release 202612212208 left behind outlives it. sysupgrade keeps /etc/config, so its eight cgi_prefix
+  # list lines rode the first broken unit's own rollback — and would ride every later image: uhttpd takes ONE prefix,
+  # so its init script built one bogus -x argument from them and no CGI ran. The kept file lands on the new ROM
+  # before its first boot, the uci-defaults run on top, and uhttpd is judged on the command its own init script builds.
+  fresh; run_script "$B/root" "$B/configure.sh"; run_script "$B/root" "$B/broken-cgi.sh"
+  ck "the backup carries /etc/config/uhttpd with the eight cgi_prefix list lines" "$(tar -xzOf "$B/mock/sysupgrade.tgz" etc/config/uhttpd | grep -c 'list cgi_prefix')" 8
+  newrom $(( mine + 100 )) NEW-ROM-KEY; tar -xzf "$B/mock/sysupgrade.tgz" -C "$B/rom"
+  ck "…onto the new ROM before its first boot, as preinit lays a kept archive down" "$(grep -c 'list cgi_prefix' "$B/rom/etc/config/uhttpd")" 8
+  run_script "$B/rom" "$B/reboot.sh" --ro-bind "$WORK/radios.json" /inputs-radios.json "${ROMFS[@]}"
+  ck "this image's first boot turns the kept list back into the one option /cgi-bin" "$(ev cgi_prefix)" "3:[option][cgi_prefix]['/cgi-bin']"
+  ck "…65-travelcat-portal is what did it, and was consumed" "$(ev defaults)" "[]"
+  uhttpd_exec_proof "$B/rom" ck || :
 
   # What every cat ran before 63-travelcat-root: a blank root password, password auth on, a key a bench
   # session added by hand. preinit restores exactly that over the new ROM, before uci-defaults run.
@@ -1379,14 +1403,20 @@ SH
   for s in firstboot tcstate ota; do printf '#!/bin/sh\necho "RESULT stub %s"\n' "$s" > "$sk/tools/simulate-$s.sh"; done
   chmod 755 "$sk"/tools/simulate-*.sh; cp keys/ota.pubkey "$sk/keys/" 2>/dev/null || true
   git -C "$sk" init -q && git -C "$sk" add -A && git -C "$sk" -c user.name=sim -c user.email=sim@invalid commit -qm sim
-  proof_of() {   # proof_of <image> [identity] [ok] [sha256] [commit] -> the receipt build-image.sh writes
-    local img=$1 id com sha
+  proof_of() {   # proof_of <image> [identity] [ok] [sha256] [commit] -> the receipt build-image.sh writes:
+    local img=$1 id com sha checks n        # tier full and the five suites, each once, unless SIM_CHECKS / SIM_TIER say otherwise
     id=$(ota_read_image "$img" etc/travelcat/version.json | jq -r .build_id)
     com=$(ota_read_image "$img" etc/travelcat/version.json | jq -r .commit)
     sha=$(sha256sum "$img" | awk '{print $1}')
+    checks=$(for n in ${SIM_CHECKS:-firstboot tcstate ota web e2e}; do jq -cn --arg n "$n" '{name: $n, pass: 1, fail: 0, seconds: 0, ok: true}'; done | jq -cs .)
     mkdir -p "$sk/build/proof"
     jq -n --arg id "$id" --arg c "${5:-$com}" --argjson ok "${3:-true}" --arg k "${2:-generic}" --arg v "${4:-$sha}" \
-      '{build_id: $id, commit: $c, ok: $ok, checks: [{name: "sim", pass: 1, fail: 0, seconds: 0, ok: true}], images: {($k): $v}}' > "$sk/build/proof/$id.json"
+          --arg tier "${SIM_TIER:-full}" --argjson checks "$checks" \
+      '{build_id: $id, commit: $c, ok: $ok, tier: $tier, checks: $checks, images: {($k): $v}}' > "$sk/build/proof/$id.json"
+  }
+  refused_matrix() {   # refused_matrix <what the gate must say> <SIM_CHECKS> [SIM_TIER]: a receipt that is not the full matrix, refused
+    ( SIM_CHECKS="$2" SIM_TIER="${3:-full}" proof_of "$G" ); pubrun
+    ck "……a receipt with $1 is refused" "$rc $(grep -c -F "is not the full matrix — refused: $1" "$pub/publish.out") $(ls "$sk/build/ota" 2>/dev/null | wc -l)" "1 1 0"
   }
   pubrun() {   # pubrun [TLS_RENEW_DAYS]
     rc=0; ( cd "$sk" && env HOME=$B/fakehome TC_OTA_KEY=$TC_OTA_KEY TC_OTA_USIGN_IMAGE=$G ${1:+TLS_RENEW_DAYS=$1} "$sk/tools/publish-ota.sh" --no-build --no-upload ) > "$pub/publish.out" 2>&1 || rc=$?
@@ -1419,6 +1449,11 @@ SH
   proof_of "$G" A
   pubrun
   ck "……a receipt that does not cover the staged identity is refused" "$rc $(grep -c 'does not cover the generic image' "$pub/publish.out") $(ls "$sk/build/ota" 2>/dev/null | wc -l)" "1 1 0"
+  # ---- a green ok is not enough: the receipt must be THE full matrix, tier full and the five suites each once ----
+  refused_matrix "missing e2e" 'firstboot tcstate ota web'
+  refused_matrix "duplicated e2e" 'firstboot tcstate ota web e2e e2e'
+  refused_matrix "sim is not a suite of the full matrix" 'firstboot tcstate ota web e2e sim'
+  refused_matrix "its tier is 3, not full" 'firstboot tcstate ota web e2e' 3
   proof_of "$G"   # the receipt build-image.sh writes for a proven image: the real gate passes
   pubrun
   ck "the channel's image passes both gates" "$rc $(grep -c REFUSED "$pub/publish.out")" "0 0"

@@ -44,10 +44,16 @@ IMG=${TC_E2E_BASELINE_IMAGE:-$HERE/channel/v$BASE/$(jq -r '.units.A.file' "$HERE
 [[ $(sha256sum "$IMG" | cut -d' ' -f1) == "$BASE_A_SHA" ]] || { echo "$IMG is not the baseline this channel was staged for" >&2; exit 1; }
 cd "$WT"
 export TRAVELCAT_SIM_IMAGE="$IMG"
+export TC_OTA_OLDER_IMAGE=1             # the bench's baseline is an image that shipped before this tree: this tree's
+                                        # first-boot checks are SAID of it, not judged (a new check on an old image
+                                        # ended the bench in silence: build 202612220230's proof)
 # shellcheck source=/dev/null
 source tools/simulate-ota.sh            # helpers; sourcing it already puts us in the private user+mount
                                         # namespace with qemu's binfmt registration (its own sim_prologue)
-stage >/dev/null 2>&1 || { echo "could not stage the baseline image" >&2; exit 1; }
+stage_log=$(mktemp)                     # stage makes its own directory as it goes: the log cannot start inside it
+stage > "$stage_log" 2>&1 || { echo "could not stage the baseline image (simulate-ota.sh's stage, its last lines):" >&2; tail -n 12 "$stage_log" >&2; rm -f "$stage_log"; exit 1; }
+mv -f "$stage_log" "$B/e2e-stage.log"
+grep -E '^== first boot|^  FAIL' "$B/e2e-stage.log" >&2   # on record: what the first boot of the baseline said
 # shellcheck source=/dev/null
 . tools/ota-lib.sh                      # ota_usign, to re-sign the channel for the test port
 

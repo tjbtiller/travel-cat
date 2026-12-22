@@ -83,6 +83,20 @@ else
   proof=build/proof/$id.json
   [[ -s $proof ]] || ota_die "no proof receipt for build $id (build/proof/$id.json missing) — the images carry no full-matrix proof; build with tools/build-image.sh (drop --no-build), never publish unproven images"
   [[ $(jq -r '.ok // false' "$proof") == true ]] || ota_die "the proof receipt for build $id is not green — refused"
+  # …and green must mean THE full matrix: tier full, and exactly the five suites, each once. Judged here,
+  # where the release leaves, independently of the tool that assembles receipts — a green ok over four
+  # suites, a suite counted twice or a tier that is not full is no proof of the image.
+  incomplete=$(jq -r '
+    ["e2e", "firstboot", "ota", "tcstate", "web"] as $want
+    | (.checks // []) as $c
+    | [$c[].name] as $names
+    | (if .tier == "full" then [] else ["its tier is \(.tier // "absent"), not full"] end)
+      + [$want[] as $s | select($names | index($s) | not) | "missing \($s)"]
+      + [$c | group_by(.name)[] | select(length > 1) | "duplicated \(.[0].name)"]
+      + [$names[] as $n | select($want | index($n) | not) | "\($n) is not a suite of the full matrix"]
+    | if length == 0 then "" else join("; ") end' "$proof") \
+    || ota_die "the proof receipt for build $id cannot be read as a receipt — refused"
+  [ -z "$incomplete" ] || ota_die "the proof receipt for build $id is not the full matrix — refused: $incomplete"
   pkey=$identity; [[ $identity == generic ]] || pkey=$identity
   got=$(jq -r --arg k "$pkey" '.images[$k] // empty' "$proof")
   want=$(sha256sum "$img" | awk '{print $1}')

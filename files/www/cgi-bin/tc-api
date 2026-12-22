@@ -21,6 +21,8 @@ set -eu
 # installed extras bundles: their own CGI and ops (extras-hook.sh)
 # shellcheck source=/dev/null
 [ -r /usr/lib/travelcat/extras-hook.sh ] && . /usr/lib/travelcat/extras-hook.sh
+# shellcheck source=/dev/null
+[ -r /usr/lib/travelcat/job.sh ] && . /usr/lib/travelcat/job.sh   # tc_job_busy: the engine's own gate
 
 RUN=/var/run/travelcat
 STATE=$RUN/state.json
@@ -260,6 +262,16 @@ case "$op" in
   walkthrough.restart)
     if ! admin_granted; then
       emit '{"error":"admin","hint":"flip the side switch (60s)"}'
+    elif tc_job_busy "$RUN/update.running" 1800; then
+      emit '{"error":"busy","hint":"A firmware update is running - give it about '"$JOB_LEFT"'s more, then try again."}'
+    else
+      enqueue "$op" && emit '{"ok":true,"queued":true}'
+    fi ;;
+  reboot)
+    # the engine refuses a reboot during a firmware update (the flash would be cut): say so in the answer,
+    # not only in the engine's log
+    if tc_job_busy "$RUN/update.running" 1800; then
+      emit '{"error":"busy","hint":"A firmware update is running - give it about '"$JOB_LEFT"'s more, then try again."}'
     else
       enqueue "$op" && emit '{"ok":true,"queued":true}'
     fi ;;
@@ -422,7 +434,7 @@ case "$op" in
     esac ;;
   vpn.import)
     enqueue "$op" && emit "{\"ok\":true,\"queued\":true,\"request_id\":\"$RID\"}" ;;
-  dns.set|network.join|network.forget|network.trust.set|network.scan|portal.check|walkthrough.done|rename|led.set|reboot|ota.check|ota.install|ota.auto|extras.check|blocklist.update|vpn.mullvad.setup|vpn.connect|vpn.disconnect|vpn.forget)
+  dns.set|network.join|network.forget|network.trust.set|network.scan|portal.check|walkthrough.done|rename|led.set|ota.check|ota.install|ota.auto|extras.check|blocklist.update|vpn.mullvad.setup|vpn.connect|vpn.disconnect|vpn.forget)
     enqueue "$op" && emit '{"ok":true,"queued":true}' ;;
   *)
     # an installed extras bundle's own op or CGI (extras-hook.sh); anything else is unknown

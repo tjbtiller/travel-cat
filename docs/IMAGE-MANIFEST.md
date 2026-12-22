@@ -170,11 +170,11 @@ Decisions against the brief, each read from the 25.12.6 package index or the off
 | Item | Decision | Why |
 |---|---|---|
 | `jq` | **added** | `tc-api` and the identity code need it; it was in no package list |
-| `uhttpd`, `uhttpd-mod-ubus` | explicit | required by the PWA and by LuCI; were only transitive |
-| `luci` | full (`luci-light` + `luci-mod-admin-full` + package manager) | DESIGN §5 Advanced: "everything else … remains available under LuCI for advanced users" |
+| `uhttpd`, `uhttpd-mod-ubus` | explicit | required by the PWA; were only transitive |
+| `luci` | full (`luci-light` + `luci-mod-admin-full` + package manager) — **inert** | shipped, but nothing runs it: no `uhttpd-mod-ucode`/`-lua`, and the `lua_prefix` in `uhttpd.main` names a file the image lacks (`/cgi-bin/luci` is 403). The PWA has no LuCI row and `/luci/` is absent |
 | `dnsmasq-full` | **not needed** | travelmate depends on `ca-bundle curl iwinfo jshn jsonfilter libc rpcd rpcd-mod-rpcsys`; https-dns-proxy on `ca-bundle jsonfilter libc libcares libcurl4 libev resolveip` |
 | `coreutils-nohup` | not needed | nothing in the index depends on it |
-| `mod-alias` | does not exist in OpenWrt | `/luci/` is a shipped symlink `/www/luci -> cgi-bin/luci` (25.12's LuCI no longer creates one) |
+| `mod-alias` | does not exist in OpenWrt | no `/www/luci` symlink is shipped: 25.12's LuCI creates none, and the overlay's own was dropped — it only served the dispatcher's source as a file |
 | `kmod-ledtrig-timer` | does not exist | the `timer` trigger is built into the kernel (`CONFIG_LEDS_TRIGGER_TIMER=y`) |
 | `adblock-fast` | left out | not in DESIGN; AdGuard DoH is the ad-blocker (BUILD-PLAN's draft list had it) |
 | `kmod-usb-net*` | left out | USB tethering is roadmap v1.1 (DESIGN §8) |
@@ -215,22 +215,23 @@ generic image has none):
   -rwxr-xr-x  root/root    5794  /etc/uci-defaults/61-travelcat-net
   -rwxr-xr-x  root/root     468  /etc/uci-defaults/62-travelcat-library
   -rwxr-xr-x  root/root    2450  /etc/uci-defaults/63-travelcat-root
-  -rwxr-xr-x  root/root    1133  /etc/uci-defaults/65-travelcat-portal
+  -rwxr-xr-x  root/root    2584  /etc/uci-defaults/65-travelcat-portal
   -rwxr-xr-x  root/root    1885  /etc/uci-defaults/70-travelcat-migrate
   -rw-r--r--  root/root    1660  /lib/upgrade/keep.d/travelcat
   -rwxr-xr-x  root/root    5547  /usr/bin/tc-blocklist
   -rwxr-xr-x  root/root    21294  /usr/bin/tc-extras
   -rwxr-xr-x  root/root   33034  /usr/bin/tc-media
   -rwxr-xr-x  root/root   23431  /usr/bin/tc-ota
-  -rwxr-xr-x  root/root   69818  /usr/bin/tc-state
+  -rwxr-xr-x  root/root   75083  /usr/bin/tc-state
   -rwxr-xr-x  root/root   17434  /usr/bin/tc-storage
   -rwxr-xr-x  root/root    3420  /usr/lib/travelcat/extras-hook.sh
   -rwxr-xr-x  root/root   15273  /usr/lib/travelcat/media.sh
   -rwxr-xr-x  root/root   23804  /usr/lib/travelcat/storage.sh
   -rwxr-xr-x  root/root   28182  /usr/lib/travelcat/vpn.sh
+  -rw-r--r--  root/root     402  /usr/lib/travelcat/portal.html
   -rwxr-xr-x  root/root   23968  /www/cgi-bin/tc-api
   -rw-r--r--  root/root     182  /www/index.html
-  lrwxrwxrwx root/root       12  /www/luci -> cgi-bin/luci
+  lrwxrwxrwx root/root       25  /www/generate_204 -> /var/run/travelcat/portal   (likewise gen_204, hotspot-detect.html, connecttest.txt, ncsi.txt, success.txt, canonical.html: the OS probes' paths, each a link to the tmpfs directory tc-state fills while the signpost pins are up — §6.10)
   lrwxrwxrwx root/root       25  /etc/rc.d/S20https-dns-proxy -> ../init.d/https-dns-proxy
   lrwxrwxrwx root/root       20  /etc/rc.d/S25travelmate -> ../init.d/travelmate
   lrwxrwxrwx root/root       16  /etc/rc.d/S50uhttpd -> ../init.d/uhttpd
@@ -291,8 +292,8 @@ key only and no root password exists. `/etc/uci-defaults/63-travelcat-root` runs
 password-enabled dropbear can arrive with the backup. It sets `PasswordAuth off` and
 `RootPasswordAuth off` on every dropbear section, turns a **blank** root password into the lock token
 `*travelcat-key-only` (blank is the one dangerous state: with password auth on, dropbear logs in an
-empty password, and LuCI and the console ask for none), leaves a root password the owner set by hand
-alone (it opens LuCI and the console, never SSH), and makes `/etc/dropbear/authorized_keys` exactly
+empty password, and the console asks for none), leaves a root password the owner set by hand
+alone (it opens the console, never SSH), and makes `/etc/dropbear/authorized_keys` exactly
 `/etc/travelcat/owner-ssh.pubkey` (0600; not a merge — a kept or hand-added key that is not the
 image's goes, so the next image rotates the keys). `board.json` carries no `credentials` (asserted).
 The same commit stops the boot checks firing early (`tc-extras`/`tc-media` NTP-hotplug and boot
@@ -316,7 +317,7 @@ the real `hotplug-call` chain, `uci_apply_defaults` lifted verbatim from the ima
 | unit-A second boot (fresh tmpfs) | 7/7 — durable `walkthrough_done` in `/etc/config/travelcat`, one engine boot pass publishes `state.json`, `tc-api` reads it true, appliers consumed/nothing left to do, root stays locked (token in `/etc/shadow`, not tmpfs) |
 | sysupgrade validator | 4/4 — the **official 25.12.6** `/usr/libexec/validate_firmware_image` (board `cudy,tr1200-v1`): `valid/forceable = true/true` for unit-A, unit-B, generic, and the official image as control. Hop 3 needs no force |
 | ownerlogin, image's own dropbear | 15/15 — each image's own dropbear runs key-only (`-s -g`) and its own dbclient logs in per baked key type: every line of `owner-ssh.pubkey` is a public key; `ssh-rsa` logs in (`Pubkey auth succeeded for 'root' with ssh-rsa key`); a key not in the owner list is refused; at least one baked type is verified. The `ssh-ed25519` line is reported inert (`Unknown key type 'ed25519'`), not failed |
-| http, image's own uhttpd | `/` 200 → `/travelcat/`, `/travelcat/` 200 (30,178 B, iOS meta present; shell assets stamped `?v=202612191204`, SW cache `travelcat-shell-v4-202612191204`), `js/app.js` 200, icon 200, `cgi-bin/tc-api?op=state` 200 (complete state JSON whose `cat` is the baked Unit-A identity's cat name), `/luci/` 200. PWA in the image: manifest pins `start_url`/`scope` `/travelcat/` with generic "Travel Cat" labels, maskable 192/512 icons, 3 screenshots; `js/app.js` carries `visualViewport`, `tc-wt-pending`, `failed_id`/`request_id`/`vpn.import`/`network.trust.set`/`blocklist.update`, `wifi.password.set`/`clear`, `admin.request`, Extra storage/Tailscale screens (`storage.enable`/`disable`, `extras.install`/`connect`/`disconnect`/`remove`), Library screens (`library.*` ops, Shared QR), and stale-shell/navigation/trust-chip/LED fixes; `tc-state` carries `joining`/`dns_worker`/`dnsmasq restart`/trust-blocklist-VPN/OTA hooks/Wi-Fi password + physical admin gate + storage probe/worker ops + library/media ops + `extras_channel`; `tc-api` is the one-jq cached-state reader with storage/library defaults/validation and `extras_channel` |
+| http, the image's own uhttpd — started by the image's own init script on the command its `/etc/config/uhttpd` builds, with ubusd and rpcd up and only the `-p`/`-s` operands rewritten (asserted argument by argument; §6.10) | `/` 200 → `/travelcat/`, `/travelcat/` 200 (30,178 B, iOS meta present; shell assets stamped `?v=202612191204`, SW cache `travelcat-shell-v4-202612191204`), `js/app.js` 200, icon 200, `cgi-bin/tc-api?op=state` 200 and the state JSON — executed, never the script's source —, `cgi-bin/luci` executed — LuCI's dispatcher answers its login form (403, HTML) —, the seven OS-probe paths 302 → 200 only while the signpost pins are up and 404 once the cat is online, `/luci/` 404 (no link is shipped); and once more from a kept config carrying release 202612212208's eight `list cgi_prefix` lines, whose first boot turns them into the one option so that `/cgi-bin` executes. PWA in the image: manifest pins `start_url`/`scope` `/travelcat/` with generic "Travel Cat" labels, maskable 192/512 icons, 3 screenshots; `js/app.js` carries `visualViewport`, `tc-wt-pending`, `failed_id`/`request_id`/`vpn.import`/`network.trust.set`/`blocklist.update`, `wifi.password.set`/`clear`, `admin.request`, Extra storage/Tailscale screens (`storage.enable`/`disable`, `extras.install`/`connect`/`disconnect`/`remove`), Library screens (`library.*` ops, Shared QR), and stale-shell/navigation/trust-chip/LED fixes; `tc-state` carries `joining`/`dns_worker`/`dnsmasq restart`/trust-blocklist-VPN/OTA hooks/Wi-Fi password + physical admin gate + storage probe/worker ops + library/media ops + `extras_channel`; `tc-api` is the one-jq cached-state reader with storage/library defaults/validation and `extras_channel` |
 
 Also proven by the same run:
 
@@ -568,6 +569,22 @@ Also proven by the same run:
    of reload) so the regenerated runtime config is re-exec'd and committed records take effect on
    first boot. Simulator proves the engine issues `dnsmasq restart`; the first-boot live check is
    bench-validated (FLASH-CHEAT 7).
+10. **uhttpd runs CGI under ONE prefix — and a simulator that starts it with a command line of its own proves
+    nothing about the one the image builds (release 202612212208 → fixed):** the hand-over feature's
+    uci-defaults rebuilt `cgi_prefix` as a *list* of eight paths (the OS captive-portal probes).
+    `/etc/init.d/uhttpd` reads the option with `config_get` and hands procd one `uhttpd -x <value>`, so
+    the list became ONE argument, `-x "/cgi-bin /generate_204 …"`: no URL began with it, and the router
+    served the *source* of `tc-api` and of LuCI's script under `/cgi-bin`. Five suites were green on
+    that image because the first-boot suite's http stage started uhttpd with a command line of its own
+    (still `-x /cgi-bin`, and no `-u`), and judged `tc-api` by its status code — a 200 of source text
+    passed. Now: `65-travelcat-portal` keeps the record the one option `/cgi-bin` on every image and
+    turns a kept list back into it (sysupgrade keeps `/etc/config`, so the list rode the first unit's
+    own rollback); the probes are answered by one static page at their paths — each a symlink to
+    `/var/run/travelcat/portal`, a tmpfs directory `tc-state` fills while the DNS pins are up, so the
+    paths are 404 the moment the cat is online or setup is done; and the http stage starts uhttpd with
+    the command the image's own init script builds from the root's own config, with ubusd and rpcd up,
+    only the `-p`/`-s` operands rewritten (asserted argument by argument), and requires execution: the
+    state JSON, LuCI's own page.
 
 ## 7. Bench-only — not provable without the hardware
 

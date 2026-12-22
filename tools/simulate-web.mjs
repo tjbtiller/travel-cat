@@ -25,6 +25,14 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const WEB = path.join(ROOT, 'web');
 const CHROME = process.env.CHROME || 'google-chrome-stable';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// A request the page has just been told to make reaches the simulator's own server a moment later, and on a
+// loaded box later than a single read (build 202612220230's proof: two of these checks red, each once; green
+// alone). Every check that reads a hit list waits for its hit within a budget, like every other timing check.
+const hitArrives = async (hits, needle, ms = 2500) => {
+  let waited = 0;
+  while (!hits.includes(needle) && waited < ms) { await sleep(50); waited += 50; }
+  return hits.includes(needle);
+};
 
 function freePort() {
   return new Promise((resolve, reject) => {
@@ -1086,7 +1094,10 @@ async function launchChrome(url, extraArgs = [], opts = {}) {
   const waitFor = async (expr, timeout = 6000, step = 80) => {
     const end = Date.now() + timeout;
     while (Date.now() < end) {
-      if (await ev(expr)) return true;
+      // An expression that reads a screen that is not there yet (a bare `.hidden` on null) is a page still in
+      // motion, not the end of the suite: on a loaded box it once was (build 202612220230, under load). It is
+      // asked again until the budget is spent; anything else an expression throws still ends the run.
+      try { if (await ev(expr)) return true; } catch (e) { if (!/Cannot read propert/.test(String(e.message))) throw e; }
       await sleep(step);
     }
     return false;
@@ -2496,9 +2507,9 @@ try {
     await chrome.waitFor(`document.querySelector('#offer-tv .btn').textContent === 'Installing…' && document.querySelector('#offer-tv .btn').disabled && document.querySelector('#offer-tv .offer-meta').textContent === 'Downloading — takes a moment'`, 2500)
     && dev.extrasInstallPosts === 1 && JSON.stringify(dev.lastExtrasInstall) === JSON.stringify({ name: 'tv', confirm: true }) && dev.adminRequests === adminBefore,
     JSON.stringify({ body: dev.lastExtrasInstall, admin: [adminBefore, dev.adminRequests] }));
+  const installedShown = await chrome.waitFor(`!document.querySelector('#offer-tv') && !!document.querySelector('#row-tv')`, 8000);
   ck('extras offer: once the cat reports it installed the offer goes, the extra’s own page script is fetched from its bundle, and its own row appears',
-    await chrome.waitFor(`!document.querySelector('#offer-tv') && !!document.querySelector('#row-tv')`, 8000)
-    && dev.extraHits.includes('extras/tv/extra.js?v=0.1.1'), JSON.stringify(dev.extraHits));
+    installedShown && await hitArrives(dev.extraHits, 'extras/tv/extra.js?v=0.1.1'), JSON.stringify(dev.extraHits));
 
   resetDev(tvOffer({ state: 'OFFLINE' }));
   await chrome.goto('/travelcat/#home');
@@ -2531,7 +2542,7 @@ try {
   const updAfter = JSON.parse(await chrome.ev(`JSON.stringify({ row: !!document.querySelector('#row-tv'), offerHidden: document.querySelector('#extras-offers').hidden, offer: !!document.querySelector('#offer-tv') })`));
   ck('extras offer: …after the reload the extra is back, no offer left, and its script is asked for at the new version (never the cached old one)',
     updAfter.row && updAfter.offerHidden && !updAfter.offer && dev.state.extras_channel.installed[0].version === '0.2.0'
-    && dev.extraHits.includes('extras/tv/extra.js?v=0.1.1') && dev.extraHits.includes('extras/tv/extra.js?v=0.2.0'),
+    && await hitArrives(dev.extraHits, 'extras/tv/extra.js?v=0.2.0') && dev.extraHits.includes('extras/tv/extra.js?v=0.1.1'),
     JSON.stringify({ page: updAfter, installed: dev.state.extras_channel.installed, hits: dev.extraHits }));
 
   /* ===== S. The Library's files, per origin (DESIGN §install). The app asks for them on another port of its own
@@ -2595,10 +2606,12 @@ try {
     await cat.ev(`document.querySelector('#lib-panel-files button[aria-label="Open folder Files"]').click()`);
     await cat.waitFor(`document.querySelector('#lib-panel-files').innerText.includes('notes.txt')`, 2500);
     await cat.ev(`[...document.querySelectorAll('#lib-panel-files .file-main')].find((b) => b.innerText.includes('notes.txt')).click()`);
-    ck('…and the frame that previews a text file — which no CSP ever allowed on this origin before', await cat.waitFor(`!!document.querySelector('#lib-preview-frame') && (document.querySelector('#lib-preview-frame').getAttribute('src') || '').startsWith('${MEDIA_HTTP[0]}/Files/notes.txt')`, 2500)
-      && dev.mediaHits.includes(`${MEDIA_HTTP[0]}/Files/notes.txt`), JSON.stringify({ hits: dev.mediaHits.filter((h) => /notes|sunset/.test(h)),
-        frame: await cat.ev(`(document.querySelector('#lib-preview-frame') || {}).src || null`), sheet: await cat.ev(`!!document.querySelector('#lib-preview-close')`),
-        errors: quietErrors(cat).slice(-3).map((e) => e.slice(0, 200)) }));
+    // The frame's address is on the page at once; its REQUEST reaches the media server a moment after (hitArrives).
+    const notesFramed = await cat.waitFor(`!!document.querySelector('#lib-preview-frame') && (document.querySelector('#lib-preview-frame').getAttribute('src') || '').startsWith('${MEDIA_HTTP[0]}/Files/notes.txt')`, 2500);
+    const notesHit = notesFramed && await hitArrives(dev.mediaHits, `${MEDIA_HTTP[0]}/Files/notes.txt`);
+    ck('…and the frame that previews a text file — which no CSP ever allowed on this origin before', notesHit, JSON.stringify({ hits: dev.mediaHits.filter((h) => /notes|sunset/.test(h)),
+      frame: await cat.ev(`(document.querySelector('#lib-preview-frame') || {}).src || null`), sheet: await cat.ev(`!!document.querySelector('#lib-preview-close')`),
+      errors: quietErrors(cat).slice(-3).map((e) => e.slice(0, 200)) }));
     await cat.ev(`document.querySelector('#lib-preview-close').click()`);
     ck('http://travel.cat: every Library request went to the media port, and nothing tripped the CSP', dev.mediaHits.length >= 4 && dev.mediaHits.every((h) => h.startsWith(`${MEDIA_HTTP[0]}/`)) && quietErrors(cat).length === 0, JSON.stringify({ hits: dev.mediaHits, errors: quietErrors(cat).slice(0, 2) }));
   } finally { await cat.close(); }

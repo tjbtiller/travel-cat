@@ -53,6 +53,11 @@ The FULL matrix on built images runs **once**, in `tools/build-image.sh`, and it
 without a matching green receipt and never re-runs suites. A publish is a receipt check, not a
 test run. Suites queue through `tools/dev/sim-slot` (N flock slots) instead of waiting for a
 quiet PC.
+A receipt is the whole matrix or nothing: exactly the five suites — firstboot, tcstate, ota, web,
+e2e — each once, tier full. `tools/dev/proof-receipt.sh` refuses any other set of entries (a matrix
+that dies mid-run leaves a partial entries file beside the image, and completing it by hand must not
+turn it into a green receipt), and `tools/publish-ota.sh` judges the receipt by the same rule at the
+gate, where the release leaves.
 
 ## STANDING ORDERS — do these without asking anyone
 
