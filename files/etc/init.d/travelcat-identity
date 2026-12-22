@@ -8,6 +8,14 @@ START=10
 
 start() {
   mkdir -p /etc/travelcat /var/run/travelcat/cmd
+  # The resolver's runtime files, before dnsmasq (S19) first reads them; /usr/bin/tc-state rewrites
+  # each one only as a whole. The resolver forwards to exactly one place named in its servers file —
+  # the selector behind it (/etc/init.d/tc-dns) until the engine puts the blocker in front — and the
+  # selector starts on the forwarder, which follows the network's own learned servers by itself: so
+  # public names answer from the first moment an uplink is up, whatever the engine is doing.
+  mkdir -p /var/run/travelcat/dns-block.d /tmp/hosts /tmp/resolv.conf.d
+  [ -s /var/run/travelcat/dns-main.servers ] || echo 'server=127.0.0.1#5301' > /var/run/travelcat/dns-main.servers
+  [ -s /var/run/travelcat/dns-selector.servers ] || echo 'server=127.0.0.1#5302' > /var/run/travelcat/dns-selector.servers
 
   # OpenWrt 25.12 packages with apk; there is no opkg.
   command -v apk >/dev/null 2>&1 && {

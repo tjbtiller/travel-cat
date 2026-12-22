@@ -68,6 +68,15 @@ done
 [ -z "$missing$duplicated$stranger" ] \
   || die "not the full matrix — refused:${missing:+ missing$missing}${duplicated:+ duplicated$duplicated}${stranger:+ not a suite of the matrix$stranger}"
 
+# What the matrix left running on the box (tools/dev/leak-sweep.sh): named in the receipt as "leaked" and
+# ended — only when the proof step itself asks, which is to say when this script's parent is
+# tools/build-image.sh. Written by hand, or from land.sh --selftest's fixtures, the same entries make the
+# same receipt and nothing on the box is touched. Never fatal: a sweep that cannot run changes no verdict.
+leaked='[]'
+case "$(tr '\0' ' ' < "/proc/$PPID/cmdline" 2>/dev/null)" in
+  *tools/build-image.sh*) leaked=$(tools/dev/leak-sweep.sh "$root" || echo '[]') ;;
+esac
+
 # the images this proof names: every target's, by hash of the file on disk
 pin=$(sed -n 's/^OPENWRT=//p' "$root/tools/build-image.sh" | head -1)
 [[ $pin =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "no OpenWrt pin in $root/tools/build-image.sh"
@@ -81,9 +90,10 @@ done
 commit=$(git -C "$root" rev-parse --short HEAD 2>/dev/null || echo unknown)
 
 # -n gives jq no input, so the entries are referenced as $checks — never as .checks (null)
-body=$(jq -cn --argjson checks "$checks" --argjson wall "${wall:-null}" \
+body=$(jq -cn --argjson checks "$checks" --argjson wall "${wall:-null}" --argjson leaked "$leaked" \
   '{tier: "full", checks: $checks, ok: (all($checks[]; .ok)),
-    proof_seconds: ($wall // ([$checks[] | (.seconds // 0) + (.rerun.seconds // 0)] | add // 0))}')
+    proof_seconds: ($wall // ([$checks[] | (.seconds // 0) + (.rerun.seconds // 0)] | add // 0))}
+    + (if $leaked == [] then {} else {leaked: $leaked} end)')
 if [ "$(jq -r .ok <<<"$body")" != true ]; then
   echo "FULL MATRIX RED — $(jq -r '[.checks[] | select(.ok != true) | .name] | join(", ")' <<<"$body"); see $root/build/proof-logs/$bid/ ; no proof written" >&2
   exit 1

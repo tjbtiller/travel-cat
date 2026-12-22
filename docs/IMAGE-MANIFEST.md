@@ -584,7 +584,8 @@ Also proven by the same run:
    immediately. `tc-state`'s `dnsmasq_apply` now **restarts** dnsmasq after `uci commit dhcp` (instead
    of reload) so the regenerated runtime config is re-exec'd and committed records take effect on
    first boot. Simulator proves the engine issues `dnsmasq restart`; the first-boot live check is
-   bench-validated (FLASH-CHEAT 7).
+   bench-validated (FLASH-CHEAT 7). (2026-12-22: that restart, and every other, is gone — the
+   resolver is never restarted after its boot start; DESIGN §3, §7.13.)
 10. **uhttpd runs CGI under ONE prefix — and a simulator that starts it with a command line of its own proves
     nothing about the one the image builds (release 202612212208 → fixed):** the hand-over feature's
     uci-defaults rebuilt `cgi_prefix` as a *list* of eight paths (the OS captive-portal probes).
@@ -640,7 +641,22 @@ Also proven by the same run:
 12. Extras channel live check from the unit: fetch `manifest.json` + `manifest.json.sig` over https
     from `https://store.tyler-browning.com/travelcat/extras/`, verify with `usign -V -p
     /etc/travelcat/ota.pubkey`, then `tc-extras check` → `outcome:"ok"`, `problem:null`
-    (`docs/BUILD-PLAN.md` Phase 2). Host origin port `8797` (8799 was taken) is bench-debug only.
+     (`docs/BUILD-PLAN.md` Phase 2). Host origin port `8797` (8799 was taken) is bench-debug only.
+13. **The resolver's first minutes after a boot, on a real unit** (DESIGN §3): the simulator runs the
+    image's own dnsmasq and https-dns-proxy under qemu (`tools/simulate-tcstate.sh resolver settle
+    settle_ota`), but the device's own speed, memory and procd are only the device's. Measure, don't
+    guess: `tools/dev/resolver-timeline.sh` (read-only, not in the image, started by nothing) is
+    copied to the cat and run there as root from `/tmp` right after a boot —
+    `sh /tmp/resolver-timeline.sh 600` — and prints one line a second (the resolver's pid@start, who
+    listens on 53/5300/5301/5302/5353, whether the cat's own names and a public name answer,
+    MemAvailable, the resolver's RSS) plus the ubus and logread events that name each reload or
+    restart. What it must show: resolver restarts 0; own names answered from the first seconds and at
+    every probe, with no uplink too and in both families (by hand as well: `nslookup -type=AAAA
+    travel.cat 127.0.0.1` prints `Non-authoritative answer:` and no error line); public names from the
+    first moment the uplink is up; and, by hand, a name on the
+    blocklist answering `0.0.0.0` from `127.0.0.1` while a plain name answers normally — the image's
+    small `nslookup` prints each address as `Address: <ip>` (and no address line for a miss). Also watch the
+    first load of the 365k-line list (the blocker's start time and RSS) on the 580 MHz core.
 
 ## 8. The engine in this image, and what is still missing
 

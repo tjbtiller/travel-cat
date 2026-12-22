@@ -107,14 +107,52 @@ if [ -f /etc/config/firewall ]; then
 fi
 
 # ---- dnsmasq: bigger cache + the PWA's publicly trusted name --------------------------------
+# The resolver on :53 starts once per boot and is never restarted after that: every record it
+# serves at runtime is written where a reload (SIGHUP, listener stays bound) picks it up —
+# never in uci, where a change would be a restart. The engine (/usr/bin/tc-state) owns those
+# files; /etc/init.d/tc-dns runs what stands behind dnsmasq (docs/DESIGN.md §3):
+#   blocker  (127.0.0.1:5300)  the blocklist; a new list restarts the blocker, never the resolver
+#   selector (127.0.0.1:5301)  where public names go next: the DoH proxy, or the forwarder
+#   forwarder (127.0.0.1:5302) the network's own DNS (netifd's resolv.conf.auto)
+#   doh      (127.0.0.1:5353)  https-dns-proxy, the one instance, while the cat is ONLINE
+# So dnsmasq reads no resolv.conf of its own (noresolv) and takes exactly one forwarder — the
+# selector, or the blocker in front of it — from its servers file (re-read on SIGHUP).
 if [ -f /etc/config/dhcp ]; then
 	uci -q set dhcp.@dnsmasq[0].cachesize='4096'
+	uci -q set dhcp.@dnsmasq[0].noresolv='1'
+	uci -q set dhcp.@dnsmasq[0].serversfile='/var/run/travelcat/dns-main.servers'
+	# forwarders the engine of an earlier release wrote straight into uci (and the DoH package's)
+	uci -q delete dhcp.@dnsmasq[0].server
+	uci -q delete dhcp.@dnsmasq[0].doh_server
+	uci -q delete dhcp.@dnsmasq[0].doh_backup_server
+	uci -q delete dhcp.@dnsmasq[0].doh_backup_noresolv
 	# The PWA's https origin (DESIGN §install): pin travelcat.tyler-browning.com to the router so
 	# LAN devices resolve it here even with no uplink, and the cert matches. uci's add_list
 	# does not dedupe and this script re-runs after a keep-settings upgrade: take it out first.
 	uci -q del_list dhcp.@dnsmasq[0].address='/travelcat.tyler-browning.com/192.168.77.1'
 	uci add_list dhcp.@dnsmasq[0].address='/travelcat.tyler-browning.com/192.168.77.1'
+	# …in both families, by the resolver itself (docs/DESIGN.md §3). With address_as_local the resolver's own init
+	# writes a local= line beside every address= record: the A record is served here, the AAAA question gets a local
+	# NODATA, and nothing is forwarded for the cat's names. Forwarded, that question is answered only while an uplink
+	# answers, and refused or left waiting when none does — and the image's own resolver library fails a whole lookup
+	# on such an answer, A record or not. A cat with no uplink is the family's main case.
+	uci -q set dhcp.@dnsmasq[0].address_as_local='1'
 	uci commit dhcp
+fi
+
+# ---- https-dns-proxy: nothing of the package's own ever runs ------------------------------------------
+# Its boot start rewrites dnsmasq's forwarders in uci and restarts dnsmasq; its boot trigger does it
+# again on the first interface that comes up; its start, stop and reload do it whenever dhcp has a
+# pending change. None of that may touch a resolver that is already answering: this runs at boot
+# (S10) before the service would (S20), takes its boot link away, and empties its configuration.
+# The proxy itself runs as /etc/init.d/tc-dns's `doh` instance, from a file the engine writes.
+if [ -f /etc/config/https-dns-proxy ]; then
+	uci -q set https-dns-proxy.config.dnsmasq_config_update=''
+	while [ -n "$(uci -q get https-dns-proxy.@https-dns-proxy[0])" ]; do
+		uci -q delete https-dns-proxy.@https-dns-proxy[0]
+	done
+	uci commit https-dns-proxy
+	rm -f /etc/rc.d/S??https-dns-proxy /etc/rc.d/K??https-dns-proxy
 fi
 
 # ---- wireless: no 802.11b legacy rates, DTIM 3 on the APs ----------------------------------

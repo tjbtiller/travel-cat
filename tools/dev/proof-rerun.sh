@@ -14,7 +14,8 @@
 #                   usage line and exited 2, which the receipt then read as "rerun also red" (one
 #                   release day, build 202612212042);
 #   any other suite the whole-suite command it was run with.
-# Prints the command on one line. Never prints a router name, SSID or key.
+# Prints the command on one line, under the simulator lock (flock --close -w 3600 /tmp/tc-sim.lock …).
+# Never prints a router name, SSID or key.
 set -euo pipefail
 if [ "${1:-}" = --failed ]; then   # a suite's output on stdin -> its failed stages, one per line, spaces kept;
   # never fatal, whatever the output holds: a red suite that names no failed RESULT line (the web suite
@@ -25,8 +26,13 @@ if [ "${1:-}" = --failed ]; then   # a suite's output on stdin -> its failed sta
 fi
 [ $# -ge 2 ] || { sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 2; }
 suite=$1 whole=$2; shift 2
+# Under the simulator lock, as every other simulator run takes it. The alone-rerun ran bare, so it could land
+# beside another lane's suite on the same box — and "alone" is the whole point of the rerun (2026-12-21: three
+# proofs shared the box with a TV lane's simulator). Taken with --close: the suite and its guests never inherit
+# the lock's descriptor, so an orphaned guest cannot hold the lock after the run.
+LOCK='flock --close -w 3600 /tmp/tc-sim.lock'
 case $suite in
-  tcstate|ota) if [ $# -gt 0 ]; then printf 'tools/simulate-%s.sh' "$suite"; printf ' %s' "$@"; printf '\n'; else printf '%s\n' "$whole"; fi ;;
-  firstboot) printf 'tools/simulate-firstboot.sh all\n' ;;
-  *) printf '%s\n' "$whole" ;;
+  tcstate|ota) if [ $# -gt 0 ]; then printf '%s tools/simulate-%s.sh' "$LOCK" "$suite"; printf ' %s' "$@"; printf '\n'; else printf '%s %s\n' "$LOCK" "$whole"; fi ;;
+  firstboot) printf '%s tools/simulate-firstboot.sh all\n' "$LOCK" ;;
+  *) printf '%s %s\n' "$LOCK" "$whole" ;;
 esac

@@ -74,6 +74,48 @@ sqfs_offset() {  # first "hsqs" in the image that is a valid squashfs superblock
   echo "no squashfs in $1" >&2; return 1
 }
 
+overlay_links() {  # <root>: the boot link the ImageBuilder makes for every overlay init script (its START= line). An
+  local f n s   # image built before the script was there lacks it, and the staged overlay carries the script only:
+  for f in files/etc/init.d/*; do   # without this the boot never ran it (staged over an image, the ImageBuilder did not)
+    [ -f "$f" ] || continue
+    n=${f##*/}
+    s=$(sed -n 's/^START=\([0-9][0-9]*\).*/\1/p' "$f" 2>/dev/null | head -n 1)
+    [ -n "$s" ] || continue
+    ln -sf "../init.d/$n" "$1/etc/rc.d/$(printf 'S%02d%s' "$s" "$n")"
+  done
+}
+lift_fns() {  # lift_fns <tc-state> <name…>: each named function, from its own "name() {" line to its own close — a
+  local src=$1 tmp bad=""; shift   # one-liner closes on its own line; then bash -n per function: a broken lift is the
+  tmp=$(mktemp) || return 1        # harness's fault, named here, before any guest runs (a sed range ran on and lifted
+  awk -v names="$*" '              # the next function came whole, and the eval died on unexpected else before
+    BEGIN { n = split(names, a, " "); for (i = 1; i <= n; i++) want[a[i]] = 1 }
+    !infn && $1 ~ /^[A-Za-z_][A-Za-z0-9_]*\(\)$/ {
+      nm = substr($1, 1, length($1) - 2)
+      if (!(nm in want)) next
+      depth = gsub(/\{/, "{") - gsub(/\}/, "}"); printed[nm] = 1; out = outfile "." nm
+      print > out
+      if (depth > 0) infn = 1   # else: a one-liner — opened and closed on this line, nothing more to swallow
+      next
+    }
+    infn {
+      depth += gsub(/\{/, "{") - gsub(/\}/, "}"); print > out
+      if (depth <= 0) infn = 0
+    }
+    END { for (nm in want) if (!(nm in printed)) { printf "lift_fns: %s is not in %s\n", nm, outfile > "/dev/stderr"; exit 1 } }
+  ' outfile="$tmp" "$src" || { rm -f "$tmp".*; return 1; }
+  for n in "$@"; do
+    [ -s "$tmp.$n" ] || { echo "lift_fns: '$n' not found in $src" >&2; rm -f "$tmp".*; return 1; }
+    bash -n "$tmp.$n" 2> "$tmp.err" || { echo "lift_fns: '$n' does not parse as lifted from $src — the harness lifted it wrong:" >&2; head -n 3 "$tmp.err" >&2; rm -f "$tmp".* "$tmp.err"; return 1; }
+    # a lift that ran past the function's own close swallowed the next one: a multiline body ends at its close
+    if [ "$(wc -l < "$tmp.$n")" -gt 1 ] && ! case "$(tail -n 1 "$tmp.$n")" in "}"|"} "*) true ;; *) false ;; esac; then
+      echo "lift_fns: '$n' does not end at its own close — the lift ran past it (a dropped brace upstream?):" >&2
+      tail -n 2 "$tmp.$n" >&2 | cut -c1-160
+      rm -f "$tmp".* "$tmp.err"; return 1
+    fi
+  done
+  for n in "$@"; do cat "$tmp.$n"; done
+  rm -f "$tmp".* "$tmp.err"
+}
 extract_rootfs() {  # <image> <dest>
   rm -rf "$2"; mkdir -p "$2"
   # creating device nodes is the only thing that fails for a non-root unsquashfs
@@ -228,6 +270,7 @@ eval "$(sed -n '/^uci_apply_defaults() {/,/^}/p' /etc/init.d/boot)"
 uci_apply_defaults >/dev/null 2>/tmp/uad.err; cd /
 if [ "$MODE" = identity ]; then
   ck "pinned LAN names (fallback + trusted https name)" "$(uci -q get dhcp.@dnsmasq[0].address)" "/travel.cat/192.168.77.1 /travelcat.tyler-browning.com/192.168.77.1"
+  ck "…answered by the resolver itself in both families: address_as_local writes a local= line beside each record (AAAA a local NODATA, nothing forwarded)" "$(uci -q get dhcp.@dnsmasq[0].address_as_local)" 1
   ck "DHCPv4 server on lan"  "$(uci -q get dhcp.lan.dhcpv4)" server
   ck "uhttpd http on"   "$(uci -q get uhttpd.main.listen_http)" "0.0.0.0:80"
   ck "dropbear bound to lan" "$(uci -q get dropbear.@dropbear[0].Interface)" lan
@@ -320,6 +363,11 @@ ck "vpn zone present" "$(uci -q get firewall.zone_vpn.name)/$(uci -q get firewal
 ck "DNS lock redirects + DoT block" "$(uci -q get firewall.dns_lock_udp.src_dport)/$(uci -q get firewall.block_dot.dest_port)/$(uci -q get firewall.block_dot.target)" "53/853/REJECT"
 ck "wan inbound ping rule removed" "$(uci -q show firewall | grep -c 'Allow-Ping')" 0
 ck "dnsmasq cache 4096" "$(uci -q get dhcp.@dnsmasq[0].cachesize)" 4096
+ck "the resolver takes one forwarder from a servers file and reads no resolv.conf of its own: nothing may rewrite its uci at runtime (noresolv / serversfile / forwarders left)" "$(uci -q get dhcp.@dnsmasq[0].noresolv)/$(uci -q get dhcp.@dnsmasq[0].serversfile)/$(uci -q show dhcp | grep -c -E 'doh_|list server')" "1//var/run/travelcat/dns-main.servers/0"
+ck "the stock DoH service never boots — the proxy is the resolver's own to run: no boot links / dnsmasq off its menu / its instances gone" "$(ls /etc/rc.d | grep -c https-dns-proxy)/$(uci -q get https-dns-proxy.config.dnsmasq_config_update)/$(grep -c '^config https-dns-proxy' /etc/config/https-dns-proxy)" "0//0"
+ck "what stands behind the resolver boots with it, behind it: S19dnsmasq, then S19tc-dns, whose three configs — blocker, forwarder, selector — each keep to loopback" \
+   "$(ls /etc/rc.d | grep -E -c '^S19(dnsmasq|tc-dns)$')/$(ls /etc/init.d | grep -c '^tc-dns$')/$(ls /etc/travelcat/dns | tr '\n' ' ')$(cat /etc/travelcat/dns/*.conf | grep -c '^listen-address=127.0.0.1$')" \
+   "2/1/blocker.conf forwarder.conf selector.conf 3"
 ck "wifi legacy 802.11b rates off" "$(uci -q get wireless.radio0.legacy_rates)/$(uci -q get wireless.radio1.legacy_rates)" "0/0"
 ck "AP DTIM period 3" "$(uci -q get wireless.default_radio0.dtim_period)/$(uci -q get wireless.default_radio1.dtim_period)" "3/3"
 ck "/www/luci is not on the image (a link to the dispatcher, which nothing on this image can run, would be served as its source)" "$([ -e /www/luci ] || [ -L /www/luci ] && echo present || echo absent)" absent
@@ -934,7 +982,7 @@ do_http() {  # <image> — boot it, then serve it with its own uhttpd, with the 
                 # is from /etc/init.d/boot) and fed the state the engine publishes. What it writes goes to $RUNBIND —
                 # bound as /var/run/travelcat into this sandbox and into uhttpd's, the one tmpfs the two share.
     { echo "STATE_JSON='{\"state\":\"$1\",\"walkthrough_done\":$2}'"; cat "$WORK/http/guest-signpost.sh"; } > "$WORK/http/guest-signpost-run.sh"
-    sandbox "$root" "$WORK/http/guest-signpost-run.sh" --unshare-all --bind "$RUNBIND" /var/run/travelcat | tail -n 1
+    sandbox "$root" "$WORK/http/guest-signpost-run.sh" --unshare-all --bind "$RUNBIND" /var/run/travelcat --bind "$PINSDIR" /tmp/hosts --ro-bind "$WORK/http/lifted-fns.sh" /lifted-fns.sh | tail -n 1
   }
   signpost_checks() {  # the first-run signpost, flipped under this running uhttpd: what uhttpd answers at the probe
                        # paths follows the DNS pins. Each line counts only what happens after its own flip.
@@ -973,16 +1021,24 @@ do_http() {  # <image> — boot it, then serve it with its own uhttpd, with the 
   }
  
   RUNBIND=$WORK/http/run; rm -rf "$RUNBIND"; mkdir -p "$RUNBIND"   # the engine's /var/run/travelcat, shared by the sandboxes
+  PINSDIR=$WORK/http/tmp-hosts; rm -rf "$PINSDIR"; mkdir -p "$PINSDIR"   # the cat's /tmp/hosts, as persistent across the worker's passes: the pins file lives here
+  # The worker's portal functions, lifted on the host from this image's own tc-state — each from its own
+  # "name() {" line to its own close, bash -n per function on the host (a one-liner's sed range ran on into the
+  # next function and the guest's eval died on "unexpected else", leaving the signpost checks without a reading).
+  # dns_reload rides along: portal_pins_assert reloads the resolver when the pins flip, and the guest has the image's own dnsmasq init to do it with
+  lift_fns "$root/usr/bin/tc-state" portal_answers_on portal_answers_off portal_pins_present portal_pins_assert dns_reload \
+    > "$WORK/http/lifted-fns.sh" || { ok "the worker's portal functions lift from this image's tc-state" lifted broken; bad=$((bad+1)); return 1; }
   cat > "$WORK/http/guest-signpost.sh" <<'EOF'
 umask 022; mkdir -p /var/run /var/lock /var/tmp /tmp/.uci; chmod 0700 /tmp/.uci
-eval "$(grep -E '^(RUN|DNSMASQ|PORTAL_[A-Z_]+)=' /usr/bin/tc-state)"   # the names the worker's portal code reads
-eval "$(sed -n -e '/^portal_answers_[a-z]*() {.*}$/p' -e '/^portal_pins_present() {/,/^}/p' -e '/^portal_pins_assert() {/,/^}/p' /usr/bin/tc-state)"
+eval "$(grep -E '^(RUN|DNSMASQ|PINS|PORTAL_[A-Z_]+)=' /usr/bin/tc-state)"   # the names the worker's portal code reads, dns_reload among its functions
+eval "$(cat /lifted-fns.sh)"   # the functions, lifted and parsed on the host before this guest ran
 STATE=$RUN/state.json; log() { echo "$*" >> "$RUN/signpost.log"; }
 mkdir -p "$RUN"; printf '%s\n' "$STATE_JSON" > "$STATE"
 state=$(jsonfilter -i "$STATE" -e '@.state')   # as the worker reads it each pass
 portal_pins_present && portal_pins_on=1 || portal_pins_on=0   # as the worker starts: it never restarts dnsmasq to learn what it serves
 portal_pins_assert
-n=0; for h in $PORTAL_PIN_HOSTS; do case " $(uci -q get "$DNSMASQ".address) " in *" /$h/$PORTAL_PIN_IP "*) n=$((n + 1)) ;; esac; done
+# the pins are the hosts file (DESIGN §2.3: the probe pins are an additional hosts file; uci holds none) — counted there
+n=$(cat "$PINS" 2>/dev/null | grep -c "^$PORTAL_PIN_IP ")
 echo "pins=$n answers=$([ -e "$PORTAL_ANSWERS" ] && echo present || echo absent) page=$([ -e "$PORTAL_ANSWERS/index.html" ] && echo present || echo nopage)"
 EOF
  

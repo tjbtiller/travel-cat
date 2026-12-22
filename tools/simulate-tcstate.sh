@@ -30,6 +30,8 @@ cd "$(dirname "$0")/.."
 IMG=${TRAVELCAT_SIM_IMAGE:-$PWD/images/travelcat-$(sed -n 's/^OPENWRT=//p' tools/build-image.sh)-unit-A-sysupgrade.bin}
 # the design's intervals are 10 s / 60 s / 60 s / 30 s; the engine takes them from the environment
 TICK=1 PROBE_EVERY=3 DOH_EVERY=3 SCAN_CACHE=4 JOIN_TIMEOUT=3 VPN_TIMEOUT=4 TAILSCALE_TIMEOUT=4 OVERLAY_WAIT=4
+BLOCK_WAIT=240 BLOCK_RETRY=60   # the blocker's budgets (tc-state: TC_BLOCK_WAIT, TC_BLOCK_RETRY); a scenario may scale them down
+bw_wait() { echo $(( BLOCK_WAIT + 30 )); }   # the design gives a blocker start BLOCK_WAIT; a wait for it measures the whole budget, not an idle-box guess
 
 # The namespace, the qemu registration, the sandbox and the first-boot code are simulate-firstboot.sh's.
 # shellcheck source=tools/simulate-firstboot.sh
@@ -52,9 +54,9 @@ kill_run_guests() {
   esac
   done
 }
-trap kill_run_guests EXIT
-trap kill_run_guests INT
-trap kill_run_guests TERM
+trap 'kill_run_guests; stop_real' EXIT
+trap 'kill_run_guests; stop_real' INT
+trap 'kill_run_guests; stop_real' TERM
 sim_prologue "$@"
 B=$PWD/build/sim-tcstate
 
@@ -85,7 +87,7 @@ stage() {   # pristine: the image with this repo's files/ overlaid, first-booted
   ID_CAT=$(jq -r .cat_name "$B/pristine/etc/travelcat/unit.json")
   ID_HOST=$(jq -r .hostname "$B/pristine/etc/travelcat/unit.json")
   ID_SSID=$(jq -r .ssid "$B/pristine/etc/travelcat/unit.json")
-  ln -sf ../init.d/tc-state "$B/pristine/etc/rc.d/S97tc-state"   # what the ImageBuilder does for an overlay init script
+  overlay_links "$B/pristine"   # what the ImageBuilder does for an overlay init script: its START link (tc-state S97, tc-dns S19, …)
   prepare_inputs; guest_boot "" "" 1 0 > "$B/guest-boot.sh"   # this tree's overlay is on it: its clock and schema are enforced
   out=$(run_guest "$B/pristine" "$B/guest-boot.sh") || true
   echo "== first boot of the image with this overlay (simulate-firstboot.sh's own checks): $(echo "$out" | tail -n 1)"
@@ -93,7 +95,10 @@ stage() {   # pristine: the image with this repo's files/ overlaid, first-booted
   echo "$out" | tail -n 1 | grep -q 'fail=0$' || { echo "first boot failed — fix that first" >&2; exit 1; }
   sed -i "s/^\toption walkthrough_done '1'$/\toption walkthrough_done '0'/" "$B/pristine/etc/config/travelcat"   # re-armed
   mkdir -p "$B/pristine/tc-sim/shims" "$B/pristine/tc-sim/mock" "$B/pristine/tc-sim/sys/block"
-  for s in dnsmasq https-dns-proxy travelmate firewall ksmbd wsdd2 lighttpd minidlna; do
+  mkdir -p "$B/pristine/tc-sim/orig"   # the real init scripts, kept for the scenarios that boot them (settle, settle_ota)
+  for s in dnsmasq https-dns-proxy tc-dns travelmate firewall ksmbd wsdd2 lighttpd minidlna; do
+    [ -f "$B/pristine/etc/init.d/$s" ] || continue   # tc-dns exists on this tree's overlay only
+    cp -a "$B/pristine/etc/init.d/$s" "$B/pristine/tc-sim/orig/$s"
     printf '#!/bin/sh\nexec /tc-sim/shims/initd %s "$@"\n' "$s" > "$B/pristine/etc/init.d/$s"; chmod 755 "$B/pristine/etc/init.d/$s"
   done
   printf '#!/bin/sh\necho "wifi $*" >> /tc-sim/mock/log\n' > "$B/pristine/tc-sim/shims/wifi"
@@ -109,6 +114,7 @@ stage() {   # pristine: the image with this repo's files/ overlaid, first-booted
 umask 022
 mkdir -p /tmp/run /tmp/lock /tmp/.uci /tmp/resolv.conf.d /tmp/run/travelmate /tc-sim/mock/out
 chmod 0700 /tmp/.uci
+/etc/init.d/travelcat-identity start >/dev/null 2>&1 || true   # S10: the runtime files the resolver reads from S19 on
 [ -p /tc-sim/mock/console.in ] || mkfifo /tc-sim/mock/console.in
 TAB="$(printf '\t')"
 # console: run the command lines the host sends ("tag<TAB>command", one at a time) inside the sandbox
@@ -129,8 +135,43 @@ EOF
 # Stands in for /etc/init.d/<service>: records what tc-state asked for, and what the real init
 # script would make of the uci it was handed (read back with the image's own uci).
 M=/tc-sim/mock
-name=$1; shift
+	name=$1; shift
 echo "$name $*" >> "$M/log"
+listen() {   # listen start|stop <port>: the stand-in listener for the real proxy (5353) and the real blocker (5300)
+	local p q alive="" n=0 st   # leave on 127.0.0.1 — tc-state waits for it (/proc/net), so it must be there: a dnsmasq with nothing to do
+	# Whatever listens for this port now is found by the marker in its command line, never by the pid file: at the
+	# boot's first start $! was empty here, so the first listener was never killed again and every later start died on
+	# "address in use" — a restart never replaced the listener, and an engine that proves a restart by a new socket
+	# (tc-state's blocker) never saw one.
+	for p in /proc/[0-9]*; do
+		case "$(tr '\0' ' ' < "$p/cmdline" 2>/dev/null)" in *dnsmasq*"--local=/listen-shim-$2/"*) p=${p#/proc/}; kill "$p" 2>/dev/null; alive="$alive $p" ;; esac
+	done
+	rm -f "$M/pids/listen$2"
+	while [ -n "$alive" ] && [ "$n" -lt 200000 ]; do   # a stop, like a restart, takes the port away: tc-state waits for that (/proc/net)
+		q=""; for p in $alive; do read -r _ _ st _ 2>/dev/null < "/proc/$p/stat" || continue; [ "$st" = Z ] || q="$q $p"; done
+		alive=$q; n=$((n + 1)); [ -n "$alive" ] || break
+	done
+	[ "$1" = start ] || return 0
+	( exec /usr/sbin/dnsmasq -d -k -p "$2" -a 127.0.0.1 --bind-interfaces --no-resolv --no-hosts --cache-size=0 "--local=/listen-shim-$2/" ) >/dev/null 2>&1 &
+	echo $! > "$M/pids/listen$2"   # the local record is only a marker in the command line: this one is killed, nothing else
+}
+	case "$name" in
+	tc-dns)   # what tc-dns leaves on the loopback, as tc-state waits for it: the blocker (5300) and the proxy (5353)
+		case ${1:-} in
+		start|restart)
+			case ${2:-} in
+			doh) listen start 5353 ;;
+			blocker) listen start 5300 ;;
+			'') listen start 5300; [ -s /var/run/travelcat/dns-doh.conf ] && listen start 5353 ;;   # the whole service: the proxy only where its file is
+			esac ;;
+		stop)
+			case ${2:-} in
+			doh) listen stop 5353 ;;
+			blocker) listen stop 5300 ;;
+			'') listen stop 5300; listen stop 5353 ;;
+			esac ;;
+		esac ;;
+	esac
 	tls_dead() { [ "$name" = lighttpd ] && [ -f "$M/lighttpd-tls-dead" ] && grep -q 'ssl.engine = "enable"' /etc/lighttpd/lighttpd.conf; }
 	case ${1:-} in
 	restart)   # lighttpd 1.4.85 goes down on a pair it cannot load: $M/lighttpd-tls-dead, and a config with the listener
@@ -156,11 +197,15 @@ echo "$name $*" >> "$M/log"
 	esac
 	case $name in
 dnsmasq)
-	echo "dnsmasq-conf noresolv=$(uci -q get dhcp.@dnsmasq[0].noresolv) server=$(uci -q get dhcp.@dnsmasq[0].server)" >> "$M/log" ;;
+	# what it is handed: the uci it serves from (a forwarder here is a restart waiting to happen) and its servers file
+	echo "dnsmasq-conf noresolv=$(uci -q get dhcp.@dnsmasq[0].noresolv) server=$(uci -q get dhcp.@dnsmasq[0].server) forwarder=$(tr '\n' ' ' < /var/run/travelcat/dns-main.servers 2>/dev/null)" >> "$M/log" ;;
 https-dns-proxy)
 	case $1 in
 	disable) rm -f /etc/rc.d/S??https-dns-proxy /etc/rc.d/K??https-dns-proxy ;;   # what rc.common's disable does
-	start) echo "doh-instance url=$(uci -q get https-dns-proxy.travelcat.resolver_url) bootstrap=$(uci -q get https-dns-proxy.travelcat.bootstrap_dns) port=$(uci -q get https-dns-proxy.travelcat.listen_port) instances=$(uci -q show https-dns-proxy | grep -c '=https-dns-proxy$')" >> "$M/log" ;;
+	esac ;;
+tc-dns)
+	case ${1:-}_${2:-} in   # the proxy is tc-dns's `doh` instance: the endpoint it runs is the engine's file, nothing else's
+	start_doh) echo "doh-instance url=$(cut -d'|' -f1 /var/run/travelcat/dns-doh.conf 2>/dev/null) bootstrap=$(cut -d'|' -f2 /var/run/travelcat/dns-doh.conf 2>/dev/null) port=5353" >> "$M/log" ;;
 	esac ;;
 travelmate)
 	case $1 in
@@ -513,6 +558,7 @@ EOF
   printf '#!/bin/sh\necho "reboot" >> /tc-sim/mock/log\n' > "$B/pristine/tc-sim/shims/reboot"
   printf '#!/bin/sh\necho "log: $*" >> /tc-sim/mock/log\n' > "$B/pristine/tc-sim/shims/logger"
   chmod 755 "$B/pristine/tc-sim/guest.sh" "$B/pristine/tc-sim/shims/"*
+  real_shims   # what the scenarios that boot the real resolver run on: a stand-in procd, the internet, the watchers
   slider_binding
 }
 
@@ -567,6 +613,42 @@ spool_count() { find "$SPOOL" -maxdepth 1 -name '*.json' 2>/dev/null | wc -l; }
 rc_links() { find "$B/root/etc/rc.d" -maxdepth 1 -name "*$1*" | wc -l | tr -d ' '; }   # boot/shutdown links of a service
 count_reaches() { [[ $(log_count "$1") -ge $2 ]]; }   # for has: re-read every poll
 log_count_after() { [[ $(log_count "$1") -gt $2 ]]; }   # for has: a line written AFTER the trigger — $2 is the count taken just before it
+settled() {   # settled <pattern> [<seconds>] — wait, with no check of its own, until the engine's log holds <pattern>
+  local end=$((SECONDS + ${2:-12}))
+  while ((SECONDS < end)); do grep -q -- "$1" "$LOG" 2>/dev/null && return 0; sleep 0.1; done
+  echo "  (waited ${2:-12}s in vain for '$1' in the engine's log)"; return 1
+}
+quiesce() {   # wait until the DNS worker has finished what it was doing: two seconds without a resolver reload, a
+  local a b i=0   # blocker restart or a blocklist line (at most 30 s)
+  a=$(log_count '^dnsmasq reload$\|^tc-dns restart blocker$\|blocklist: ')
+  while ((i < 15)); do
+    sleep 2; b=$(log_count '^dnsmasq reload$\|^tc-dns restart blocker$\|blocklist: ')
+    [ "$a" = "$b" ] && return 0; a=$b; i=$((i + 1))
+  done
+  echo "  (the worker was still busy after 30 s: counted anyway)"; return 1
+}
+signpost_baseline() {   # the resolver's reload count once the first-run signpost's pins are down (their two reloads,
+  settled 'portal signpost off'   # up at an engine start with no uplink and down at the first state that is not OFFLINE, are the signpost's)
+  quiesce   # and once whatever the first online moment asked of the blocker is done: counted from here, not half-way
+  r0=$(log_count '^dnsmasq reload$')
+}
+reload_delta() { echo $(( $(log_count '^dnsmasq reload$') - ${r0:-0} )); }   # resolver reloads since that baseline
+route_flips() {   # how often the resolver's forwarder changed — round the blocker (#5301) and back through it (#5300) —
+  local last=1 n=0 f   # as every call of the dnsmasq init recorded it; the boot's route is round it
+  while read -r f; do [ "$f" = "$last" ] || { n=$((n + 1)); last=$f; }; done < <(sed -n 's/^dnsmasq-conf .* forwarder=server=127\.0\.0\.1#530\([01]\) *$/\1/p' "$LOG")
+  echo "$n"
+}
+reload_balance() {   # the whole scenario, no baseline (DESIGN §3): every resolver reload has exactly one cause — a
+  echo $(( $(log_count '^dnsmasq reload$') - $(log_count 'portal signpost \(on\|off\):') - $(route_flips) - $(log_count 'the resolver forgets the answers of the path it left') ))
+}                   # flip (the pins, a route flip (the blocklist), or a forget (a new state, a new path) — else not 0
+selector_mode() {   # what the engine has the selector on: dhcp (the forwarder, the network's DNS) | doh (the proxy) | none
+  case "$(cat "$RUNH/dns-selector.servers" 2>/dev/null)" in *'#5353'*) echo doh ;; *'#5302'*) echo dhcp ;; *) echo none ;; esac
+}
+main_route() {   # the resolver's one forwarder: through the blocker, or round it
+  case "$(cat "$RUNH/dns-main.servers" 2>/dev/null)" in *'#5300'*) echo blocker ;; *'#5301'*) echo direct ;; *) echo none ;; esac
+}
+signpost() { [[ -e $B/tmp/hosts/travelcat-signpost ]] && echo up || echo down; }   # the first-run probe pins: an additional hosts file
+export -f selector_mode main_route signpost; export B RUNH   # …so a `has` can ask them from its own bash -c
 spool_empties() { [[ $(spool_count) -eq 0 ]]; }
 uptime_passes() { [[ $(sval .uptime) -gt $1 ]]; }
 
@@ -739,9 +821,10 @@ run() {   # run <scenario>: a fresh device for each
   echo "== $name"
   stop_engine; reset_world; UPTIME_OFFSET=0
   PROBE_EVERY=3 DOH_EVERY=3
+  BLOCK_WAIT=240 BLOCK_RETRY=60
   if "scenario_$name"; then :; else echo "  (scenario aborted)"; fi
-  stop_engine
-  if ((FAIL > f)); then echo "  --- trace (mock/log, tail):"; tail -n 25 "$LOG" | cut -c1-200 | sed 's/^/    /'; fi
+  stop_engine; stop_real
+  if ((FAIL > f)); then echo "  --- trace (mock/log, tail):"; tail -n 60 "$LOG" | cut -c1-200 | sed 's/^/    /'; fi
   echo "RESULT $name: pass=$((PASS - p)) fail=$((FAIL - f))"
 }
 
@@ -832,113 +915,154 @@ scenario_walk() {
   wifi none; at_state "wifi lost from PORTAL → OFFLINE" 6 '.state == "OFFLINE"'
 }
 
-scenario_adopt() {   # the engine makes itself the only writer of dnsmasq and the DoH proxy
-  reset_world; boot_bench   # what a boot leaves when the stock DoH service ran first
-  console s0 'uci set dhcp.@dnsmasq[0].noresolv=1; uci add_list dhcp.@dnsmasq[0].server="/use-application-dns.net/"; uci add_list dhcp.@dnsmasq[0].server="127.0.0.1#5053"; uci add_list dhcp.@dnsmasq[0].doh_server="127.0.0.1#5053"; uci set dhcp.@dnsmasq[0].doh_backup_noresolv=-1; uci commit dhcp'
-  ck "the setup: service enabled, its Cloudflare + Google instances, dnsmasq bent to them" "$(rc_links https-dns-proxy) $(grep -c '^config https-dns-proxy' "$B/root/etc/config/https-dns-proxy") $(grep -c -E 'doh_|noresolv|list server' "$B/root/etc/config/dhcp")" "2 2 5"
+scenario_adopt() {   # the engine is the only writer of the resolver's forwarders — and nothing may restart the resolver for them
+  reset_world; boot_bench   # what the image's first boot leaves, before any engine ran
+  ck "the first boot already put the stock DoH service out of the way, before it could ever boot: no boot links, no instances, dnsmasq off its menu" \
+     "$(rc_links https-dns-proxy) $(grep -c '^config https-dns-proxy' "$B/root/etc/config/https-dns-proxy") $(sed -n "s/^	option dnsmasq_config_update '\(.*\)'$/\1/p" "$B/root/etc/config/https-dns-proxy")" "0 0 "
+  ck "dnsmasq takes one forwarder from a servers file and reads no resolv.conf of its own (a forwarder in uci is a restart waiting to happen)" \
+     "$(sed -n "s/^	option noresolv '\(.*\)'$/\1/p" "$B/root/etc/config/dhcp") $(sed -n "s/^	option serversfile '\(.*\)'$/\1/p" "$B/root/etc/config/dhcp") $(grep -c -E 'doh_|list server' "$B/root/etc/config/dhcp")" \
+     "1 /var/run/travelcat/dns-main.servers 0"
+  has "…and the resolver's runtime files are laid down at boot (S10)" 30 test -s "$RUNH/dns-main.servers"
+  ck "the resolver's runtime files are laid down at boot (S10), before dnsmasq first reads them: its forwarder, the selector's" \
+     "$(cat "$RUNH/dns-main.servers" 2>/dev/null) $(cat "$RUNH/dns-selector.servers" 2>/dev/null)" \
+     "server=127.0.0.1#5301 server=127.0.0.1#5302"
+  ck "what stands behind the resolver ships as tc-dns's instances: one config a helper, one port each, loopback only" \
+     "$(ls "$B/root/etc/travelcat/dns/" | tr '\n' ' ') $(grep -h '^port=' "$B/root/etc/travelcat/dns/"*.conf | tr '\n' ' ') $(cat "$B/root/etc/travelcat/dns/"*.conf | grep -c '^listen-address=127.0.0.1$')" \
+     "blocker.conf forwarder.conf selector.conf  port=5300 port=5302 port=5301  3"
+  ck "travel.cat record survives" "$(grep -c "list address '/travel.cat/192.168.77.1'" "$B/root/etc/config/dhcp")" 1
   stop_engine; boot_engine
   at_state "engine is up" 12 '.state == "OFFLINE"'
-  local order; order=$(grep -n -E '^https-dns-proxy (stop|disable)$' "$LOG" | cut -d: -f2- | tr '\n' ' ')
-  ck "stock DoH service stopped, then disabled at start" "$order" "https-dns-proxy stop https-dns-proxy disable "
-  ck "its boot and shutdown links are gone" "$(rc_links https-dns-proxy)" 0
   ck "its instances are gone while not ONLINE" "$(grep -c '^config https-dns-proxy' "$B/root/etc/config/https-dns-proxy")" 0
   ck "it will not rewrite dnsmasq any more" "$(sed -n "s/^	option dnsmasq_config_update '\(.*\)'$/\1/p" "$B/root/etc/config/https-dns-proxy")" ""
-  has "dnsmasq switched to DHCP-learned" 5 grep -q 'dnsmasq-conf noresolv= server=' "$LOG"
-  ck "dhcp has no DoH leftovers" "$(grep -c -E 'doh_|noresolv|list server' "$B/root/etc/config/dhcp")" 0
-  ck "dnsmasq was told: DHCP-learned" "$(log_count 'dnsmasq-conf noresolv= server=')" 1
-  ck "travel.cat record survives" "$(grep -c "list address '/travel.cat/192.168.77.1'" "$B/root/etc/config/dhcp")" 1
+  ck "dhcp has no DoH leftovers, and no forwarder" "$(grep -c -E 'doh_|list server' "$B/root/etc/config/dhcp")" 0
+  has "the helpers behind the resolver are asked for (a start is idempotent under procd)" 5 grep -q '^tc-dns start$' "$LOG"
+  ck "the selector on the network's DNS, the resolver round the blocker — as the boot left them: nothing re-asserted" "$(selector_mode) $(main_route) $(log_count '^tc-dns ')" "dhcp direct 1"
+  ck "dnsmasq was restarted never" "$(log_count '^dnsmasq restart$')" 0
+  ck "…and not even reloaded at an engine start that changed nothing" "$(log_count '^dnsmasq reload$')" 0
   ck "action spool is anyone-writable, only the engine consumes" "$(stat -c %a "$SPOOL")" 1777
+
+  # a configuration an earlier release left behind: its forwarders in uci. The image's uci-defaults move
+  # them before anything boots; a cat whose configuration was restored from an old backup still has
+  # them when the engine starts — moved once, and said.
+  console s0 'uci set dhcp.@dnsmasq[0].noresolv=1; uci add_list dhcp.@dnsmasq[0].server="127.0.0.1#5353"; uci add_list dhcp.@dnsmasq[0].doh_server="127.0.0.1#5353"; uci -q delete dhcp.@dnsmasq[0].serversfile; uci commit dhcp'
+  stop_engine; boot_engine
+  at_state "engine is up again" 12 '.state == "OFFLINE"'
+  has "…moved out of uci, once, by the engine" 5 grep -q 'resolver forwarders were in uci' "$LOG"
+  console s1 'uci -q get dhcp.@dnsmasq[0].noresolv; uci -q get dhcp.@dnsmasq[0].serversfile; uci -q get dhcp.@dnsmasq[0].server; uci -q get dhcp.@dnsmasq[0].doh_server'
+  ck "noresolv, the servers file named, no forwarder left" "$(echo "$OUT" | tr '\n' ' ')" "1 /var/run/travelcat/dns-main.servers "
+  ck "and the engine itself still asked for no dnsmasq restart" "$(log_count '^dnsmasq restart$')" 0
 }
 
-scenario_dns() {   # DESIGN §3: five profiles, one DoH instance, dnsmasq forwards only to it
-  boot_engine; online
-  has "AdGuard proxy running" 6 grep -q 'doh-instance url=https://dns.adguard-dns.com/dns-query bootstrap=94.140.14.14,94.140.15.15 port=5353 instances=1' "$LOG"
-  has "dnsmasq on AdGuard" 6 grep -q 'dnsmasq-conf noresolv=1 server=127.0.0.1#5353' "$LOG"
-  ck "AdGuard is the default, on 127.0.0.1:5353" "$(log_count 'doh-instance url=https://dns.adguard-dns.com/dns-query bootstrap=94.140.14.14,94.140.15.15 port=5353 instances=1')" 1
-  ck "dnsmasq forwards only to it" "$(log_count 'dnsmasq-conf noresolv=1 server=127.0.0.1#5353')" 1
+scenario_dns() {   # DESIGN §3: five profiles, one DoH instance; the selector moves — the resolver never does
+  boot_engine; online; signpost_baseline
+  has "AdGuard proxy running" 6 grep -q 'doh-instance url=https://dns.adguard-dns.com/dns-query bootstrap=94.140.14.14,94.140.15.15 port=5353$' "$LOG"
+  has "the selector on AdGuard" 6 bash -c "test \"\$(selector_mode)\" = doh"
+  ck "AdGuard is the default, on 127.0.0.1:5353" "$(log_count 'doh-instance url=https://dns.adguard-dns.com/dns-query bootstrap=94.140.14.14,94.140.15.15 port=5353$')" 1
   console c1 'uci -q get dhcp.@dnsmasq[0].noresolv; uci -q get dhcp.@dnsmasq[0].server; uci -q get dhcp.@dnsmasq[0].address; uci -q get dhcp.@dnsmasq[0].resolvfile'
-  ck "in uci: noresolv / server / both pinned names / resolvfile kept" "$(echo "$OUT" | tr '\n' ' ')" "1 127.0.0.1#5353 /travel.cat/192.168.77.1 /travelcat.tyler-browning.com/192.168.77.1 /tmp/resolv.conf.d/resolv.conf.auto "
+  ck "in uci: noresolv / no forwarder / both pinned names / resolvfile kept" "$(echo "$OUT" | tr '\n' ' ')" "1 /travel.cat/192.168.77.1 /travelcat.tyler-browning.com/192.168.77.1 /tmp/resolv.conf.d/resolv.conf.auto "
+  ck "what the selector was handed: the proxy, and nothing else" "$(cat "$RUNH/dns-selector.servers")" "server=127.0.0.1#5353"
+  ck "…from the file the proxy instance runs on" "$(cat "$RUNH/dns-doh.conf")" "https://dns.adguard-dns.com/dns-query|94.140.14.14,94.140.15.15"
   local p name url boot n=1
   for p in 'cloudflare https://cloudflare-dns.com/dns-query 1.1.1.1,1.0.0.1' 'google https://dns.google/dns-query 8.8.8.8,8.8.4.4' \
            'quad9 https://dns.quad9.net/dns-query 9.9.9.9,149.112.112.112'; do
     read -r name url boot <<<"$p"; n=$((n + 1))
     drop_action dns.set "{\"profile\":\"$name\"}"
     at_state "dns.set $name lands in state.json" 6 ".dns_profile == \"$name\""
-    has "…the DoH instance for $name is up" 6 grep -q "doh-instance url=$url bootstrap=$boot port=5353 instances=1" "$LOG"
-    has "…dnsmasq on the $name profile" 6 bash -c "test \$(grep -c 'dnsmasq-conf noresolv=1 server=127.0.0.1#5353' '$LOG') -ge $n"
-    ck "…and the DoH instance is $name" "$(log_count "doh-instance url=$url bootstrap=$boot port=5353 instances=1")" 1
-    ck "…still one instance, dnsmasq still on it" "$(log_count 'dnsmasq-conf noresolv=1 server=127.0.0.1#5353')" "$n"
+    has "…the DoH instance for $name is up" 6 grep -q "doh-instance url=$url bootstrap=$boot port=5353$" "$LOG"
+    ck "…and the DoH instance is $name" "$(log_count "doh-instance url=$url bootstrap=$boot port=5353$")" 1
+    has "…the selector on the $name profile (a profile is a new endpoint for the same proxy, not a new forwarder)" 6 bash -c "test \"\$(selector_mode)\" = doh"
+    ck "…still one instance" "$(log_count 'doh-instance ')" "$n"
+    ck "…a new endpoint restarts the proxy — never the resolver" "$(log_count '^tc-dns stop doh$') $(( $(log_count '^dnsmasq restart$') + $(reload_delta) ))" "$((n - 1)) 0"
   done
-  local st0 dh0
-  st0=$(log_count '^https-dns-proxy stop$'); dh0=$(log_count 'dnsmasq-conf noresolv= server=')
+  local rc0; rc0=$(log_count '^tc-dns reload selector$')
   drop_action dns.set '{"profile":"router"}'
-  at_state "router's own = DHCP-learned" 6 '.dns_profile == "router"'
-  has "proxy stopped for router DNS" 6 bash -c "test \$(grep -c '^https-dns-proxy stop$' '$LOG') -gt $st0"
-  has "dnsmasq back to DHCP DNS for router" 6 bash -c "test \$(grep -c 'dnsmasq-conf noresolv= server=' '$LOG') -gt $dh0"
-  ck "proxy stopped after the switch back to DHCP DNS" "$(grep -n -E '^https-dns-proxy (stop|start)$' "$LOG" | tail -n 1 | cut -d: -f2)" "https-dns-proxy stop"
-  ck "one new DHCP-learned dnsmasq apply" "$(( $(log_count 'dnsmasq-conf noresolv= server=') - dh0 ))" 1
+  at_state "router's own = the network's DNS" 6 '.dns_profile == "router"'
+  has "…the selector on the network's DNS" 4 bash -c "test \"\$(selector_mode)\" = dhcp"
+  has "…and the proxy gone, its file with it" 6 bash -c "test ! -e '$RUNH/dns-doh.conf'"
+  # The file goes first; the init call is logged a moment later (portal_dance says the same): a wait, not an instant read
+  has "…and stopped" 8 bash -c "test \$(grep -c '^tc-dns stop doh\$' '$LOG') -ge 4"
+  ck "one selector reload for the way back, and the proxy stopped once" "$(( $(log_count '^tc-dns reload selector$') - rc0 )) $(log_count '^tc-dns stop doh$')" "1 4"
   ck "not degraded (there is nothing to degrade)" "$(sval .dns_degraded)" "false"
   drop_action dns.set '{"profile":"adguard"}'
   at_state "back to AdGuard" 6 '.dns_profile == "adguard" and .dns_degraded == false'
   has "AdGuard re-asserted" 6 bash -c "test \$(grep -c 'doh-instance url=https://dns.adguard-dns.com/dns-query' '$LOG') -ge 2"
+  has "…the selector on it again" 6 bash -c "test \"\$(selector_mode)\" = doh"
+  quiesce   # the counts below read the log whole
   ck "re-asserted" "$(log_count 'doh-instance url=https://dns.adguard-dns.com/dns-query')" 2
+  has "…and the selector back on it" 6 bash -c "test \"\$(selector_mode)\" = doh"
   local n_quad; n_quad=$(log_count 'curl https://dns.quad9.net'); sleep 3
   ck "no DoH check while on 'router'" "$(log_count 'curl https://dns.quad9.net')" "$n_quad"
+  # A profile change among DoH endpoints is none of the resolver's business; Router's own and back move where
+  # public names go next — one forget each (DESIGN §3), counted race-free: every reload has exactly one cause.
+  quiesce   # the identity below reads the log whole
+  ck "in all of it the resolver was restarted never, and reloaded only for a cause — the three forgets (the sweep's start on AdGuard, Router's own, and back)" "$(log_count '^dnsmasq restart$') $(reload_balance)" "0 0"
+  ck "…three forgets, one line each" "$(log_count 'the resolver forgets the answers of the path it left')" 3
 }
 
-scenario_portal_dance() {   # DESIGN §3.1: DHCP DNS while ASSOCIATED/PORTAL, the profile back on ONLINE
-  boot_engine; wifi assoc; ifstatus down
+scenario_portal_dance() {   # DESIGN §3.1: the network's DNS while ASSOCIATED/PORTAL, the profile back on ONLINE — on the selector
+  boot_engine; wifi assoc; ifstatus down; signpost_baseline
   at_state "ASSOCIATED" 8 '.state == "ASSOCIATED"'
-  has "ASSOCIATED applies DHCP-learned DNS" 5 grep -q 'dnsmasq-conf noresolv= server=' "$LOG"
-  ck "ASSOCIATED: DHCP-learned DNS, proxy stopped" "$(log_count 'dnsmasq-conf noresolv= server=') $(log_count '^https-dns-proxy start$')" "1 0"
+  ck "ASSOCIATED: the network's DNS, proxy stopped — nothing to apply: the selector starts there" "$(selector_mode) $(log_count '^tc-dns start doh$') $(log_count '^tc-dns reload selector$')" "dhcp 0 0"
   ifstatus up; captive portal; at_state "PORTAL" 8 '.state == "PORTAL"'
-  ck "PORTAL: still no encrypted DNS" "$(log_count '^https-dns-proxy start$')" 0
+  ck "PORTAL: still no encrypted DNS" "$(log_count '^tc-dns start doh$')" 0
   captive ok; at_state "ONLINE" 6 '.state == "ONLINE"'
-  has "ONLINE starts the proxy" 6 grep -q '^https-dns-proxy start$' "$LOG"
-  has "ONLINE points dnsmasq at the proxy" 6 grep -q 'dnsmasq-conf noresolv=1 server=127.0.0.1#5353' "$LOG"
-  ck "ONLINE: proxy started" "$(log_count '^https-dns-proxy start$')" 1
-  ck "ONLINE: dnsmasq on the proxy" "$(log_count 'dnsmasq-conf noresolv=1 server=127.0.0.1#5353')" 1
+  has "ONLINE starts the proxy" 6 grep -q '^tc-dns start doh$' "$LOG"
+  has "ONLINE moves the selector to the proxy" 6 bash -c "test \"\$(selector_mode)\" = doh"
+  ck "ONLINE: proxy started" "$(log_count '^tc-dns start doh$')" 1
+  ck "ONLINE: the selector on the proxy, alone" "$(selector_mode)" doh
   ck "dns_degraded false" "$(sval .dns_degraded)" "false"
   captive portal; at_state "session expires → PORTAL" 8 '.state == "PORTAL"'
-  has "PORTAL clears forwarders again" 6 bash -c "test \$(grep -c 'dnsmasq-conf noresolv= server=' '$LOG') -ge 2"
-  has "PORTAL stops the proxy again" 6 bash -c "test \$(grep -c '^https-dns-proxy stop$' '$LOG') -ge 2"
-  ck "PORTAL: forwarders cleared again" "$(log_count 'dnsmasq-conf noresolv= server=')" 2
-  ck "PORTAL: proxy stopped again" "$(log_count '^https-dns-proxy stop$')" 2
-  local s1 d1 d2 k2 order=no
-  s1=$(grep -n '^https-dns-proxy start$' "$LOG" | head -n 1 | cut -d: -f1); d1=$(grep -n 'dnsmasq-conf noresolv=1' "$LOG" | head -n 1 | cut -d: -f1)
-  d2=$(grep -n 'dnsmasq-conf noresolv= server=' "$LOG" | tail -n 1 | cut -d: -f1); k2=$(grep -n '^https-dns-proxy stop$' "$LOG" | tail -n 1 | cut -d: -f1)
-  [[ $s1 -lt $d1 && $d1 -lt $d2 && $d2 -lt $k2 ]] && order=yes
-  ck "in: the proxy listens before dnsmasq points at it; out: dnsmasq leaves before it stops" "$order (lines $s1 $d1 $d2 $k2)" "yes (lines $s1 $d1 $d2 $k2)"
+  has "PORTAL: the selector back on the network's DNS, in one step" 4 bash -c "test \"\$(selector_mode)\" = dhcp"
+  has "…and the proxy gone" 6 test ! -e "$RUNH/dns-doh.conf"
+  has "…and stopped" 6 bash -c "test \$(grep -c '^tc-dns stop doh\$' '$LOG') -ge 1"   # the file goes first; the init call is logged a moment later
+  ck "PORTAL: the selector on the network's DNS, proxy stopped" "$(selector_mode) $(log_count '^tc-dns stop doh$')" "dhcp 1"
+  local s1 r1 r2 k2 order=no
+  s1=$(grep -n '^tc-dns start doh$' "$LOG" | head -n 1 | cut -d: -f1); r1=$(grep -n '^tc-dns reload selector$' "$LOG" | head -n 1 | cut -d: -f1)
+  r2=$(grep -n '^tc-dns reload selector$' "$LOG" | tail -n 1 | cut -d: -f1); k2=$(grep -n '^tc-dns stop doh$' "$LOG" | tail -n 1 | cut -d: -f1)
+  [[ $s1 -lt $r1 && $r1 -lt $r2 && $r2 -lt $k2 ]] && order=yes
+  ck "in: the proxy listens before the selector points at it; out: the selector leaves before it stops" "$order (lines $s1 $r1 $r2 $k2)" "yes (lines $s1 $r1 $r2 $k2)"
   captive ok; at_state "ONLINE again" 6 '.state == "ONLINE"'
-  has "proxy starts again" 6 bash -c "test \$(grep -c '^https-dns-proxy start$' '$LOG') -ge 2"
+  has "proxy starts again" 6 bash -c "test \$(grep -c '^tc-dns start doh\$' '$LOG') -ge 2"
   has "AdGuard instance again" 6 bash -c "test \$(grep -c 'doh-instance url=https://dns.adguard-dns.com/dns-query' '$LOG') -ge 2"
-  ck "profile re-asserted" "$(log_count '^https-dns-proxy start$') $(log_count 'doh-instance url=https://dns.adguard-dns.com/dns-query')" "2 2"
+  # The selector moves after the proxy's port is seen — the same pass, a moment later: a wait, like every path change
+  has "…and the selector on it again" 8 bash -c "test \"\$(selector_mode)\" = doh"
+  ck "profile re-asserted" "$(log_count '^tc-dns start doh$') $(log_count 'doh-instance url=https://dns.adguard-dns.com/dns-query') $(selector_mode)" "2 2 doh"
+  has "…and the list is back behind the resolver (the third blocklist change)" "$(bw_wait)" bash -c "grep -qx fallback '$RUNH/block.mode' 2>/dev/null && test \"\$(main_route)\" = blocker"
+  quiesce   # the identity below reads the log whole: let the last pass put its reload and its cause down together
+  # Every resolver reload has one cause (DESIGN §3): a signpost flip (the pins), a route flip (the blocklist: round the
+  # blocker while it loads a list, back through it after — two for a list replaced in place), or a forget — a pass that
+  # changed the state or where public names go next empties the cache once. A transition that does both (PORTAL to
+  # ONLINE) is still one forget; and the first, OFFLINE to ASSOCIATED, is the signpost's own reload.
+  ck "the whole dance cost the resolver no restart, and no reload without a cause (a signpost flip, a route flip, a forget)" "$(log_count '^dnsmasq restart$') $(reload_balance)" "0 0"
+  ck "…and it forgot once a pass that changed its path or state: the pause, the return, the pause, the return" "$(log_count 'the resolver forgets the answers of the path it left')" 4
 }
 
 scenario_degraded() {   # DESIGN §3.2: two failures → the network's DNS + the chip; two recoveries → back
-  boot_engine; wifi assoc; ifstatus up; captive ok; doh ok
-  at_state "ONLINE with the endpoint answering" 12 '.state == "ONLINE"' and .dns_degraded == false
-  has "initial AdGuard proxy up" 6 grep -q '^https-dns-proxy start$' "$LOG"
-  has "initial dnsmasq on proxy" 6 grep -q 'dnsmasq-conf noresolv=1 server=127.0.0.1#5353' "$LOG"
+  boot_engine; wifi assoc; ifstatus up; captive ok; doh ok; signpost_baseline
+  at_state "ONLINE with the endpoint answering" 12 '.state == "ONLINE" and .dns_degraded == false'
+  has "initial AdGuard proxy up" 6 grep -q '^tc-dns start doh$' "$LOG"
+  has "initial selector on proxy" 6 bash -c "test \"\$(selector_mode)\" = doh"
   local n0; n0=$(log_count 'curl https://dns.adguard-dns.com')
   doh fail
   has "first failed check happens" 8 count_reaches 'curl https://dns.adguard-dns.com' "$((n0 + 1))"
-  ck "one failure is not a verdict" "$(sval .dns_degraded)" "false"
+  ck "one failure is not a verdict" "$(sval .dns_degraded)" false
   at_state "second failure → degraded" 8 '.dns_degraded == true'
-  ck "dnsmasq fell back to DHCP-learned DNS" "$(log_count 'dnsmasq-conf noresolv= server=')" 1
-  ck "proxy stopped" "$(log_count '^https-dns-proxy stop$')" 2
+  has "the selector fell back to the network's DNS" 6 bash -c "test \"\$(selector_mode)\" = dhcp"
+  ck "proxy stopped" "$(log_count '^tc-dns stop doh$')" 1
   has "logged for the owner" 2 grep -q 'private DNS unreachable' "$LOG"
   still "still ONLINE (the user keeps browsing)" 2 '.state == "ONLINE" and .dns_degraded == true'
   doh ok
   at_state "endpoint back → profile re-asserted" 12 '.dns_degraded == false'
-  has "proxy started again" 6 bash -c "test \$(grep -c '^https-dns-proxy start$' '$LOG') -ge 2"
-  ck "proxy started again" "$(log_count '^https-dns-proxy start$')" 2
+  has "proxy started again" 6 bash -c "test \$(grep -c '^tc-dns start doh\$' '$LOG') -ge 2"
+  ck "proxy started again" "$(log_count '^tc-dns start doh$')" 2
   has "logged for the owner" 2 grep -q 'private DNS is back' "$LOG"
+  quiesce   # the identity below reads the log whole
+  ck "…and the resolver never restarted, and never reloaded without a cause, for the whole round trip" "$(log_count '^dnsmasq restart$') $(reload_balance)" "0 0"
 
   wifi none; at_state "offline" 6 '.state == "OFFLINE"'
   doh fail; captive ok; wifi assoc; ifstatus up
   at_state "endpoint dead on arrival: ONLINE, degraded, never a dead DNS" 12 '.state == "ONLINE" and .dns_degraded == true'
-  ck "the profile was never switched in" "$(log_count '^https-dns-proxy start$') $(log_count 'dnsmasq-conf noresolv=1')" "2 2"
+  ck "the profile was never switched in: no second start, the selector on the network's DNS" "$(log_count '^tc-dns start doh$') $(selector_mode)" "2 dhcp"
   ck "state still names the chosen profile" "$(sval '[.dns_profile, .dns_degraded] | join(" ")')" "adguard true"
   has "spool empty" 1 spool_empties
 }
@@ -1206,11 +1330,16 @@ scenario_restart() {   # nothing needs saving: a restarted engine rebuilds every
   has "quad9 asserted before the restart" 6 grep -q 'doh-instance url=https://dns.quad9.net/dns-query' "$LOG"
   stop_engine
   ck "a stale state file is what the CGI serves meanwhile" "$(sval .state)" ONLINE
+  local d0; d0=$(grep -c '^tc-dns start doh$' "$LOG")
   boot_engine
   has "the new engine is up" 10 count_reaches 'log: -t tc-state engine started' 2
-  has "…and asserts the profile it finds in uci" 12 count_reaches 'doh-instance url=https://dns.quad9.net/dns-query' 2
+  # An engine that comes back adopts what it finds (DESIGN §3): what is down it raises (tc-dns start), what is
+  # up it re-asserts nothing about — the proxy was never down, so no second instance start of it.
+  has "…and the proxy it finds is up: listening, and no instance start of it since the engine came back" 12 bash -c "test \"\$(selector_mode)\" = doh && test \"\$(grep -c '^tc-dns start doh\$' '$LOG')\" -eq $d0"
+  console rr 'cat /proc/net/udp /proc/net/tcp | grep -ci ": 0100007F:14E9 "; cat /var/run/travelcat/dns-doh.conf'
+  ck "…listening on 127.0.0.1:5353, with the profile's endpoint" "$(echo "$OUT" | tr '\n' ' ' | sed 's/ *$//')" "2 https://dns.quad9.net/dns-query|9.9.9.9,149.112.112.112"
   at_state "ONLINE, same profile, not degraded" 6 '.state == "ONLINE" and .dns_profile == "quad9" and .dns_degraded == false'
-  ck "the DoH service is adopted again, then the chosen profile asserted" "$(grep -E '^https-dns-proxy (stop|disable|start)$' "$LOG" | tail -n 3 | tr '\n' ' ')" "https-dns-proxy stop https-dns-proxy disable https-dns-proxy start "
+  ck "the DoH service is adopted again; the files already name the chosen profile, so nothing is re-asserted" "$(grep -E '^https-dns-proxy (enabled|disable|start)$' "$LOG" | tail -n 2 | tr '\n' ' ')" "https-dns-proxy enabled https-dns-proxy disable "
 }
 
 scenario_drain() {   # tc-state drain: the spool consumed once, no engine, no network, no LED
@@ -1407,24 +1536,32 @@ scenario_trust() {   # saved-network trust toggle + blocklist gating (DESIGN §4
   at_state "auto blocklist refresh failure recorded (busy cleared, plain error, never updated)" 8 '.blocklist.busy == false and .blocklist.updated == 0 and (.blocklist.error | test("Could not download the blocklist"))'
   printf 'busy=0\nlast_success=1700000000\nlast_error=\n' > "$RUNH/blocklist.status"
   at_state "blocklist.status timestamp published as updated" 5 '.blocklist.updated == 1700000000 and .blocklist.busy == false and .blocklist.error == null'
-  ck "fallback linked into dnsmasq confdir" "$(head -1 "$B/tmp/dnsmasq.d/travelcat-block" 2>/dev/null | cut -c1-20)" "# Travel Cat bundled"
+  ck "fallback linked into the blocker's conf-dir, rewritten as answers" "$(head -1 "$RUNH/dns-block.d/travelcat-block" 2>/dev/null)" "# Travel Cat blocklist — a blocked name answers 0.0.0.0 (address=/domain/0.0.0.0)"
+  ck "…every other line is address=/domain/0.0.0.0, none the upstream local= form (a blocked name answers, never vanishes)" \
+     "$(tail -n +2 "$RUNH/dns-block.d/travelcat-block" 2>/dev/null | grep -vc '^address=/[A-Za-z0-9._-]*/0\.0\.0\.0$') $(grep -c '^local=' "$RUNH/dns-block.d/travelcat-block" 2>/dev/null)" "0 0"
   ck "fallback entry count in state" "$(sval '.blocklist.entries > 5000')" true
-  has "DNS worker has applied the online profile" 8 grep -q 'dnsmasq-conf noresolv=1' "$LOG"
-  local n0; n0=$(log_count 'dnsmasq-conf noresolv=1')
+  has "the blocker holds the fallback, and the resolver goes through it" "$(bw_wait)" bash -c "grep -qx fallback '$RUNH/block.mode' 2>/dev/null && test \"\$(main_route)\" = blocker"
+  ck "…for that the resolver was only routed through the blocker: restarted never" "$(log_count '^dnsmasq restart$')" 0
+  local b1 rf1; b1=$(log_count '^tc-dns restart blocker$'); rf1=$(route_flips)   # counted from here: one blocklist change is about to happen
   cgi t1 network.trust.set '{"ssid":"Hilton Honors","trusted":true}'
   ck "network.trust.set queued" "$OUT" '{"ok":true,"queued":true}'
   at_state "trusted uplink → lenient, blocklist paused" 8 '.protection == "lenient" and .uplink_trusted == true and .blocklist.active == false and .blocklist.source == "off"'
-  ck "blocklist link removed" "$([ -e "$B/tmp/dnsmasq.d/travelcat-block" ] && echo present || echo gone)" gone
+  ck "blocklist link removed from the blocker's conf-dir" "$([ -e "$RUNH/dns-block.d/travelcat-block" ] && echo present || echo gone)" gone
   ck "trust choice persisted in uci" "$(grep -c "option trusted '1'" "$B/root/etc/config/travelcat")" 1
-  has "DNS worker restarted dnsmasq for the blocklist switch" 8 bash -c "test \$(grep -c 'dnsmasq-conf noresolv=1' '$LOG') -gt $n0"
-  ck "dnsmasq restarted once for the blocklist switch" "$(log_count 'dnsmasq-conf noresolv=1')" "$((n0 + 1))"
+  has "the blocker was restarted without it" 8 bash -c "test \$(grep -c '^tc-dns restart blocker\$' '$LOG') -gt $b1"
+  has "…and the resolver goes round it" 8 bash -c "test \"\$(main_route)\" = direct"
+  # Leaving the blocker is one reload — the route round it (DESIGN §3) — and neither the signpost's pins nor the
+  # path move here. The counts are deltas of whole-scenario totals taken together just before the switch: a reload
+  # cannot be missed for having happened a tick sooner than a count.
+  ck "the trust switch: the blocker restarted once since, the resolver's forwarder changed once since (round it), no reload without a cause, restarted never" \
+     "$(( $(log_count '^tc-dns restart blocker$') - b1 )) $(( $(route_flips) - rf1 )) $(reload_balance) $(log_count '^dnsmasq restart$')" "1 1 0 0"
   cgi t2 network.trust.set '{"ssid":"Hilton Honors","trusted":false}'
   at_state "untrusted again → strict fallback" 8 '.protection == "strict" and .uplink_trusted == false and .blocklist.active == true and .blocklist.source == "fallback"'
   printf '# live list test\nlocal=/ads.example/\n' > "$RUNH/blocklist.live"
   echo 236496 > "$RUNH/blocklist.entries"
   touch "$RUNH/blocklist.new"
   at_state "cron-updated live list picked up" 8 '.blocklist.source == "live" and .blocklist.entries == 236496'
-  ck "confdir link serves the live list" "$(grep -c 'ads.example' "$B/tmp/dnsmasq.d/travelcat-block")" 1
+  ck "the blocker's conf-dir link serves the live list" "$(grep -c 'ads.example' "$RUNH/dns-block.d/travelcat-block")" 1
   captive portal
   at_state "PORTAL → paused, blocklist off for sign-in" 8 '.state == "PORTAL" and .protection == "paused" and .blocklist.active == false'
   captive ok
@@ -1449,7 +1586,12 @@ scenario_trust() {   # saved-network trust toggle + blocklist gating (DESIGN §4
   rm -f "$MOCK/blocklist-delay" "$MOCK/blocklist-delayed"
   cgi bu2 blocklist.update '{}'
   at_state "manual update success: error cleared, timestamp advanced, entries updated" 30 '.blocklist.busy == false and .blocklist.error == null and .blocklist.updated > 1700000000 and .blocklist.entries == 100000 and .blocklist.source == "live"'
-  ck "successful update replaced the live list" "$(grep -c 'd0.example' "$B/tmp/dnsmasq.d/travelcat-block" 2>/dev/null)" 2
+  # The state says the download landed; the list itself is the DNS worker's to load, behind the main loop's back
+  # (DESIGN §2: "Publish first, DNS second") — a moment later.
+  has "successful update replaced the live list (the worker's, a moment after the state says so)" 15 bash -c "test \"\$(grep -c 'd0.example' '$RUNH/dns-block.d/travelcat-block' 2>/dev/null)\" -eq 2"
+  ck "successful update replaced the live list" "$(grep -c 'd0.example' "$RUNH/dns-block.d/travelcat-block" 2>/dev/null)" 2
+  quiesce   # the identity below reads the log whole
+  ck "…and in the whole scenario the resolver was restarted never, and reloaded only for a cause (the route round the blocker and back for each list, a forget a path change, the signpost)" "$(log_count '^dnsmasq restart$') $(reload_balance)" "0 0"
 }
 
 scenario_vpn() {   # WireGuard import + Mullvad account flow + kill switch
@@ -1596,8 +1738,9 @@ scenario_handover() {   # handing the cat to someone else (DESIGN §6): walkthro
   ck "the configured cat exists: one uplink, one station, one saved record" "$(echo "$OUT" | tail -n 1)" "sections=1"
   wifi assoc; ifstatus up; captive ok
   at_state "a configured, online cat" 12 '.state == "ONLINE" and .walkthrough_done == true and .family_name == "Miller"'
-  console h1 'uci -q get dhcp.@dnsmasq[0].address | grep -c connectivitycheck'
-  ck "no probe pins on a done, online cat" "$OUT" 0
+  console h1 'uci -q get dhcp.@dnsmasq[0].address | grep -c connectivitycheck; [ -e /tmp/hosts/travelcat-signpost ] && echo file || echo none'
+  ck "no probe pins on a done, online cat — in uci, and as the hosts file" "$OUT" "0
+none"
   ck "…and no signpost log line yet" "$(log_count 'portal signpost')" 0
 
   # the tc-api gate, then the flip with the grant
@@ -1609,9 +1752,9 @@ scenario_handover() {   # handing the cat to someone else (DESIGN §6): walkthro
   at_state "setup pending again — the PWA's guide will open — with the family's choices intact" 12 '.walkthrough_done == false and .family_name == "Miller" and .dns_profile == "quad9"'
   wifi none; ifstatus down
   at_state "the forgotten uplink is gone from the world too" 8 '.state == "OFFLINE" and .uplink_ssid == null and .joining == null'
-  has "the signpost went up: the probe pins are in dnsmasq" 10 bash -c "grep -q connectivitycheck.gstatic.com '$B/root/etc/config/dhcp'"
-  console h5 'uci -q get dhcp.@dnsmasq[0].address | tr " " "\n" | grep -c "/192.168.77.1"'
-  ck "…the nine probe hosts are pinned and the cat's own two names stay" "$OUT" 11
+  has "the signpost went up: the probe pins are an additional hosts file now" 10 bash -c "test \"\$(signpost)\" = up && grep -q connectivitycheck.gstatic.com '$B/tmp/hosts/travelcat-signpost'"
+  console h5 'grep -c "^192.168.77.1 " /tmp/hosts/travelcat-signpost; uci -q get dhcp.@dnsmasq[0].address | tr " " "\n" | grep -c "/192.168.77.1"; grep -c connectivitycheck /etc/config/dhcp'
+  ck "…the nine probe hosts are pinned in the hosts file, the cat's own two names stay in uci, uci holds no probe pin" "$(echo "$OUT" | tr '\n' ' ')" "9 2 0 "
   ck "…one log line for the flip" "$(log_count 'portal signpost on')" 1
   has "…and the answers with them: the signpost's page is where every probe path in the docroot leads" 5 test -s "$RUNH/portal/index.html"
   ck "…a page that opens the app — its refresh, and a link to tap" "$(grep -c 'http://travel.cat/' "$RUNH/portal/index.html" 2>/dev/null)" 2
@@ -1624,10 +1767,16 @@ scenario_handover() {   # handing the cat to someone else (DESIGN §6): walkthro
   console h6d 'grep -c walkthrough /tc-sim/mock/log'
   ck "hand-back trace: the full line is the engine's own" "$OUT" 1   # the no-op line is asserted after the second call below
 
-  # safe to call twice: nothing left to forget, one log line, no second signpost flip
+  # safe to call twice: it forgets the uplink and nothing else, ever — the second call flips the signpost never.
+  # If the pins move here at all, they move as a state blip's down-and-up pair (the state left the OFFLINE line and
+  # came back, and the pins follow the state — DESIGN §6's "forgets the uplink — nothing else"), never a bare re-pin.
+  local on1 off1 d_on d_off; on1=$(log_count 'portal signpost on'); off1=$(log_count 'portal signpost off')
   drop_action walkthrough.restart '{}'
   has "the second call logs its no-op" 8 grep -q 'walkthrough restart: setup shows again (no uplink was saved)' "$LOG"
-  ck "…and no second flip of the pins" "$(log_count 'portal signpost on')" 1
+  quiesce   # the pair below reads the log whole
+  d_on=$(( $(log_count 'portal signpost on') - on1 )); d_off=$(( $(log_count 'portal signpost off') - off1 ))
+  ck "…and the second restart flips the pins never (at most a state blip's down-and-up pair; the pins stay up)" \
+     "$(( d_on == d_off && d_on <= 1 ? 1 : 0 )) $(signpost)" "1 up"
 
   # refused while a firmware update is in flight — the same check the updater's reboot gate uses.
   # The flag holds the uptime the pass started at (tc-ota writes int(/proc/uptime)); write it the
@@ -1644,18 +1793,22 @@ scenario_handover() {   # handing the cat to someone else (DESIGN §6): walkthro
   # puts the page back — no second flip of the signpost
   stop_engine; rm -rf "$B/tmp"; mkdir -p "$B/tmp"; boot_engine
   has "after a reboot the page is back in the docroot, under the pins that never went down" 12 test -s "$RUNH/portal/index.html"
-  ck "…and that is no second flip of the signpost: still one log line" "$(log_count 'portal signpost on')" 1
+  # The reboot wiped /tmp, so the fresh boot puts the signpost up again — and says so, like every flip does: the
+  # pins are up at an engine start with no uplink and down at the first state that is not OFFLINE. Its line is the
+  # boot's, not a second walkthrough: the worker logs it a tick behind the page it puts back, so this is a wait.
+  has "…the boot put the signpost up again, with its own line, as every flip has" 10 count_reaches 'portal signpost on' 2
+  ck "…and that is no silent restore: the pins are up, the page is back, the line is the boot's" "$(signpost)" up
 
   # the recipient picks their own Wi-Fi while setup is still pending: the signpost comes down at once
   wifi assoc; ifstatus up; captive ok
   at_state "their network joined, setup still pending" 8 '.state == "ONLINE" and .walkthrough_done == false'
   has "the signpost came down once there was an uplink" 10 count_reaches 'portal signpost off' 1
-  console h10 'uci -q get dhcp.@dnsmasq[0].address | grep -c connectivitycheck'
-  ck "…no pins left while the cat is online: the probes pass through" "$OUT" 0
+  console h10 '[ -e /tmp/hosts/travelcat-signpost ] && echo file || echo none'
+  ck "…no pins left while the cat is online: the probes pass through" "$OUT" none
   has "…and the answers left the docroot with them: no probe path exists while the cat is online" 5 test ! -e "$RUNH/portal"
   stop_engine; reset_world; boot_engine   # the pins must also be re-asserted by a fresh engine on the same flash
   at_state "engine back up, still mid-setup, offline" 12 '.state == "OFFLINE" and .walkthrough_done == false'
-  has "…the fresh engine puts the signpost up again" 10 bash -c "grep -q connectivitycheck.gstatic.com '$B/root/etc/config/dhcp'"
+  has "…the fresh engine puts the signpost up again" 10 bash -c "test \"\$(signpost)\" = up"
   has "…and its answers again" 5 test -s "$RUNH/portal/index.html"
   # done again: the walkthrough flag lands, the signpost flag clears, the pins stay down
   drop_action walkthrough.done '{}'
@@ -1664,8 +1817,9 @@ scenario_handover() {   # handing the cat to someone else (DESIGN §6): walkthro
   ck "walkthrough.done cleared the signpost flag" "$OUT" ""
   wifi none; ifstatus down
   at_state "offline again after setup" 8 '.state == "OFFLINE"'
-  has "…and a done cat keeps no probe pins even offline (the worker lifts them)" 10 bash -c "test \$(grep -c connectivitycheck '$B/root/etc/config/dhcp') -eq 0"
+  has "…and a done cat keeps no probe pins even offline (the worker lifts them)" 10 bash -c "test \"\$(signpost)\" = down"
   has "…nor any answer: the page leaves the docroot with the pins" 5 test ! -e "$RUNH/portal"
+  ck "each flip was a file and a reload: the resolver was restarted never" "$(log_count '^dnsmasq restart$') $(log_count '^dnsmasq reload$')" "0 2"
   # the fresh engine's log is what remains (reset_world truncates at the re-boot above): one flip
   # each way since it took over, on from the re-assert, off when the recipient finished setup —
   # the worker's flip trails the published state by a tick, so this is a wait, not an instant read
@@ -2810,8 +2964,644 @@ scenario_jobbusy() {
   cgi d1 reboot '{}'
   ck "…tc-api queues again" "$OUT" '{"ok":true,"queued":true}'
 }
+
+# ---- the resolver as the device runs it: resolver, settle, settle_ota -----------------------------------------
+# These three boot the image's OWN /etc/init.d/dnsmasq and — where the overlay has them — /etc/init.d/tc-dns
+# and /etc/init.d/https-dns-proxy, with the real binaries under qemu, in a private network namespace:
+#   procd   a stand-in for its service and trigger API (shims-real/ubus): what a `service set` means (an
+#           instance started, kept or stopped), what a trigger means (a uci commit or an interface event runs
+#           a service's script after its timeout: shims-real/procd-trigger, shims-real/uci). Every call is
+#           logged with the uptime and its caller: that log says who started, stopped or signalled what, and when.
+#   netifd  a resolv.conf.auto the scenario writes; lan, an interface event the scenario emits
+#   dnsmasq the image's own on :53 — and, under the green tree, its three helpers behind it
+#   the internet, on loopback: its DNS (a dnsmasq answering every public name with 93.184.216.34), its DoH
+#           endpoints (a host-side RFC 8484 server over TLS, answering 185.199.108.153) and the release channel
+#           (the same server, given a directory). Not the documentation ranges: dnsmasq's rebind protection,
+#           stock on the cat, throws an answer in 203.0.113.0/24 away as "private" — the resolver would look
+#           broken while it is right.
+#   two watchers, inside the sandbox: without pause one client asks the cat's own names and one public
+#           name — and, while the uplink is up, a name on the blocklist — with the image's own nslookup
+#           (it prints an address as "Address: <ip>", and no address line at all for a miss)
+#   sandbox truths: no uid but root is mapped (dnsmasq and the proxy lose -u/-g and their user= lines), and
+#           dnsmasq's stock config is bind-dynamic on every local address — in here the internet's DNS is one
+#           of them — so the resolver is given the cat's two listen addresses and nothing else (both trees).
+# `resolver` is the strict one: a cold boot, the first answers, the blocklist asked by name — under three
+# minutes. `settle` is ten minutes of the world changing under the resolver; `settle_ota` asks for an update
+# early after boot. What they prove is the shape — who starts, who reloads, who answers — and every count;
+# under qemu-user a dnsmasq start takes seconds, not the device's fraction of one, so a gap the watcher
+# records here is longer than the device's: the length of one on the device is the bench's to measure
+# (tools/dev/resolver-timeline.sh). Nothing here is flashed: sysupgrade refuses.
+NET_IPS='192.0.2.53,1.1.1.1,1.0.0.1,8.8.8.8,8.8.4.4,94.140.14.14,94.140.15.15,9.9.9.9,149.112.112.112'   # the internet's addresses, on loopback
+PLAIN_IP=93.184.216.34   # what the network's own DNS answers a public name with
+DOH_IP=185.199.108.153   # what the DoH proxy's endpoint answers it with
+BLOCKED=ad.001zb.com     # on the bundled fallback list — and on the live list below
+BLOCKED_LIVE=d7.example  # on the live list only: it answers 0.0.0.0 only once the live list is the one loaded
+PROCD=$MOCK/procd; WATCH=$MOCK/watch
+real_shims() {
+  local R=$B/pristine/tc-sim/shims-real
+  mkdir -p "$R" "$B/tls"
+  extract_rootfs "$IMG" "$B/stock"   # the ROM as built, before any first boot: what a cold boot starts from
+  cat > "$R/ubus" <<'EOF'
+#!/bin/sh
+# mini-procd — the `service` object, as far as the image's real init scripts use it (/lib/functions/procd.sh,
+# /etc/rc.common): set and add (an instance started, or kept because its definition is unchanged — `data`,
+# procd applies that without a restart), delete (a stop: TERM, and gone before anything may bind in its
+# place), signal, list, event (a service's own "configuration changed" notice, as procd hears it). A
+# service's triggers are kept for procd-trigger. Every call is logged with the uptime and its caller: that
+# log says who started, stopped or signalled what, and when.
+M=/tc-sim/mock/procd
+up() { cut -d' ' -f1 /proc/uptime; }
+log() { echo "$(up)	$*" >> "$M/log"; }
+alive() {
+	read -r _ _ s _ 2>/dev/null < "/proc/$1/stat" && [ "$s" != Z ]
+}
+stop() {   # <svc> <inst> <how> <by>: as procd's instance_stop — SIGTERM, and the caller is not kept waiting for a
+	p=$(cat "$M/inst/$1.$2.pid" 2>/dev/null); rm -f "$M/inst/$1.$2.pid"   # daemon that will not go
+	[ -n "$p" ] || return 0
+	log "service $3 $1.$2 stop pid=$p by=$4"
+	kill -TERM "$p" 2>/dev/null
+	n=0
+	while alive "$p" && [ "$n" -lt 3000 ]; do n=$((n + 1)); done   # a daemon that means to go is gone in a moment
+	alive "$p" || return 0
+	# One that does not: SIGKILL when its term timeout is up (procd's default, 5 s) — off the caller's back for a
+	# plain stop; waited out only where a replacement must bind in its place (procd starts that after the exit).
+	[ "$3" = delete ] && { ( close_fds; i=0; while alive "$p" && [ "$i" -lt 5 ]; do sleep 1; i=$((i + 1)); done; alive "$p" && kill -KILL "$p" 2>/dev/null ) >/dev/null 2>&1 &
+		log "service $1.$2 did not stop on SIGTERM: SIGKILL in 5s (procd: not stopped on SIGTERM, sending SIGKILL instead)"; return 0; }
+	log "service $1.$2 did not stop on SIGTERM: waiting out its term timeout before the replacement"
+	i=0; while alive "$p" && [ "$i" -lt 5 ]; do sleep 1; i=$((i + 1)); done
+	alive "$p" && kill -KILL "$p" 2>/dev/null
+	n=0; while alive "$p" && [ "$n" -lt 3000 ]; do n=$((n + 1)); done
+}
+close_fds() {   # as procd starts an instance and its timers: with nothing but the standard streams. Everything else
+	for fd in /proc/self/fd/*; do n=${fd##*/}; [ "$n" -gt 2 ] 2>/dev/null && eval "exec $n>&-"; done   # came down from the init script that asked — its service lock (fd 1000) and ours (fd 9) among it
+}
+spawn() {   # <svc> <inst> <json file> <by>. Two sandbox truths: no uid but root is mapped (dnsmasq and the proxy
+	svc=$1 inst=$2 args=$3 by=$4 prev=""   # lose -u/-g) and dnsmasq runs in debug mode: no fork, its log on stderr
+	args=$(jq -r --arg i "$inst" '.instances[$i].command[]' "$args")
+	set -f; set --
+	IFS='
+'
+	for w in $args; do
+		case "$prev" in -u|-g) ;; *) case $w in -u|-g) ;; *) set -- "$@" "$w" ;; esac ;; esac
+		prev=$w
+	done
+	set +f; unset IFS
+	[ "$1" = /usr/sbin/dnsmasq ] && set -- "$@" -d
+	( close_fds; exec "$@" < /dev/null > "$M/inst/$svc.$inst.out" 2>&1 ) &
+	echo $! > "$M/inst/$svc.$inst.pid"
+	log "service start $svc.$inst pid=$! cmd=$(echo "$*" | tr '\n' ' ') by=$by"
+}
+while [ $# -gt 0 ]; do case $1 in -t) shift 2 ;; -*) shift ;; *) break ;; esac; done
+[ "${1:-}" = call ] && [ "${2:-}" = service ] || exec /tc-sim/shims/ubus "$@"
+by=$(tr '\0' ' ' < "/proc/$PPID/cmdline" 2>/dev/null | cut -c1-110)   # who asked: the init script, or the engine
+if [ "$3" = event ]; then   # procd_set_config_changed <package>: a service flags a package as changed
+	t=$(printf '%s' "$4" | jq -r '.type // empty'); p=$(printf '%s' "$4" | jq -r '.data.package // empty')
+	log "event $t${p:+ package=$p} by=$by"
+	[ "$t" = config.change ] && printf 'config.change\tpackage=%s\n' "$p" > "$M/evt"
+	exit 0
+fi
+mkdir -p "$M/inst"
+exec 9>"$M/lock"; flock 9
+cmd=$3 svc=$(printf '%s' "$4" | jq -r '.name // empty' 2>/dev/null)   # ubus call service <cmd> '<json>'
+case $cmd in
+signal)   # {"name":svc[,"instance":i][,"signal":n]} — no signal given is procd's own default, HUP
+	sig=$(printf '%s' "$4" | jq -r '.signal // 1'); inst=$(printf '%s' "$4" | jq -r '.instance // empty')
+	for f in ${inst:+$M/inst/$svc.$inst.pid} ${inst:-$M/inst/$svc.*.pid}; do
+		[ -s "$f" ] || continue
+		p=$(cat "$f"); alive "$p" && kill -"$sig" "$p" 2>/dev/null && log "service signal $svc${inst:+.$inst} sig=$sig pid=$p by=$by"
+	done ;;
+delete)
+	inst=$(printf '%s' "$4" | jq -r '.instance // empty')
+	for f in ${inst:+$M/inst/$svc.$inst.pid} ${inst:-$M/inst/$svc.*.pid}; do
+		[ -e "$f" ] || continue
+		i=${f#$M/inst/$svc.}; i=${i%.pid}; stop "$svc" "$i" delete "$by"; rm -f "$M/inst/$svc.$i.def"
+	done ;;
+set|add)
+	f=$M/set.$$; printf '%s' "$4" > "$f"
+	for i in $(jq -r '.instances // {} | keys[]' "$f"); do
+		d=$M/inst/$svc.$i.def; jq -c --arg i "$i" '.instances[$i] | del(.data)' "$f" > "$d.new"
+		p=$(cat "$M/inst/$svc.$i.pid" 2>/dev/null)
+		if cmp -s "$d.new" "$d" && alive "$p"; then mv -f "$d.new" "$d"; log "service keep $svc.$i pid=$p by=$by"; continue; fi
+		mv -f "$d.new" "$d"; stop "$svc" "$i" "$cmd" "$by"; spawn "$svc" "$i" "$f" "$by"
+	done
+	[ "$cmd" = set ] && for d in "$M/inst/$svc."*.def; do   # instances no longer defined are gone
+		[ -e "$d" ] || continue
+		i=${d#$M/inst/$svc.}; i=${i%.def}
+		jq -e --arg i "$i" '.instances[$i]' "$f" >/dev/null 2>&1 || { stop "$svc" "$i" gone "$by"; rm -f "$d"; }
+	done
+	# <event type>|its condition if it has one (field=value)|the timeout|the command — as procd.sh wrote them:
+	# ["config.change", ["if", ["eq","package","dhcp"], ["run_script","/etc/init.d/x","reload"]], 2000] or
+	# ["interface.*.up", [["run_script","/etc/init.d/x","reload","on_interface_up"]], 5000]. Joined with "|", not
+	# tabs: a trigger without a condition has an empty field, and a shell reader would not see it between tabs.
+	jq -r '.triggers[]? | [ .[0], (if .[1][0] == "if" then ((.[1][1][1] // "") + "=" + (.[1][1][2] // "")) else "" end), (.[2] // 1000),
+	                         (.[1] | if .[0] == "if" then .[2][1:] else .[0][1:] end | join(" ")) ] | join("|")' "$f" > "$M/$svc.triggers" 2>/dev/null || true
+	rm -f "$f" ;;
+list)   # {"<service>":{"instances":{"<instance>":{"running":true|false,"pid":n}}}} — what rc.common's running()/status() read
+	names=$(printf '%s' "$4" | jq -r '.name // empty'); [ -n "$names" ] || names=$(cd "$M/inst" 2>/dev/null && for f in *.pid; do [ -e "$f" ] || continue; echo "${f%%.*}"; done | sort -u)
+	sep=""; printf '{'
+	for s in $names; do
+		printf '%s"%s":{"instances":{' "$sep" "$s"; sep=","; isep=""
+		for f in "$M/inst/$s."*.pid; do
+			[ -e "$f" ] || continue
+			i=${f#$M/inst/$s.}; i=${i%.pid}; p=$(cat "$f"); alive "$p" && r=true || r=false
+			printf '%s"%s":{"running":%s,"pid":%s}' "$isep" "$i" "$r" "${p:-0}"; isep=","
+		done
+		printf '}}'
+	done
+	printf '}\n' ;;
+esac
+exit 0
+EOF
+  cat > "$R/procd-trigger" <<'EOF'
+#!/bin/sh
+# procd's triggers: an event (a uci commit, an interface coming up, a service's own notice) runs what a
+# service asked for, after its timeout. Events arrive on stdin, one "<type>\t<field>=<value>…" a line, from
+# the uci shim, from mini-procd and from the scenario; each service's triggers, one a line, are
+# <type>|<field=value>|<timeout>|<command> as mini-procd wrote them.
+M=/tc-sim/mock/procd
+TAB=$(printf '\t')
+PIPE='|'
+cond_holds() { case "$TAB$2$TAB" in *"$TAB$1$TAB"*) return 0 ;; esac; return 1; }
+while IFS="$TAB" read -r t data; do
+	[ -n "$t" ] || continue
+	for f in "$M"/*.triggers; do
+		[ -e "$f" ] || continue
+		while IFS="$PIPE" read -r type cond to cmd; do
+			case $t in $type) ;; *) continue ;; esac   # a trigger's type may be a glob (interface.*); the event's is a name
+			[ -z "$cond" ] || cond_holds "$cond" "$data" || continue
+			( sleep $(( ${to:-1000} / 1000 )); echo "$(cut -d' ' -f1 /proc/uptime)	trigger $type $data -> $cmd" >> "$M/log"
+			  eval "$cmd" >> "$M/trigger.out" 2>&1 ) &
+		done < "$f"
+	done
+done
+EOF
+  cat > "$R/uci" <<'EOF'
+#!/bin/sh
+# the image's own uci, plus the one thing procd hears from it: a commit that changed something is a config.change
+had=
+[ "${1:-}" = commit ] && [ -n "${2:-}" ] && had=$(/sbin/uci -q changes "$2" 2>/dev/null)
+/sbin/uci "$@"; rc=$?
+if [ "$rc" = 0 ] && [ -n "$had" ]; then printf 'config.change\tpackage=%s\n' "$2" > /tc-sim/mock/procd/evt & fi
+exit $rc
+EOF
+  # The engine's probes stay scripted: the canned shim answers the URLs it knows, arguments as given. Anything
+  # the canned one does not know — a release channel, a URL of its own — is the real curl's, with every argument
+  # as given too: the canned parser consumes what it recognises, and a real curl cannot be handed what is left.
+  # (one pattern list, the labels joined with "|": a case arm takes alternatives on one line; the canned shim's own
+  # default, "*", is not among them)
+  labels=$(sed -n '/^case \$url in$/,/^\*) exit 6 ;;$/p' "$B/pristine/tc-sim/shims/curl" | sed -n -E 's/^(\*[^)]*)\).*/\1/p' | grep -vx '\*' | paste -sd'|' -)
+  case "${labels:-}" in *'*dns-query*'*) ;; *) echo "simulate-tcstate: the curl shim's case labels were not found — shims-real/curl could not tell the canned URLs from a channel's" >&2; exit 1 ;; esac
+  cat > "$R/curl" <<EOF
+#!/bin/sh
+# The engine's probes stay scripted: the canned shim (/tc-sim/shims/curl) answers the URLs it knows, with the
+# arguments as given. Anything else — a release channel, a URL of its own — is the real curl's, with every argument
+# as given too.
+for a in "\$@"; do
+	case \$a in
+	$labels) exec /tc-sim/shims/curl "\$@" ;;
+	esac
+done
+exec /usr/bin/curl "\$@"
+EOF
+  # logger, with the uptime in front: here the engine's lines and procd's share one clock, so a scenario can tell
+  # who did what when (the canned one writes "log: …"; this writes "<uptime>	log: …")
+  cat > "$R/logger" <<'EOF'
+#!/bin/sh
+# logger, with the uptime in front: here the engine's lines and procd's share one clock, so a scenario can
+# tell who did what when (the canned one writes "log: …"; this writes "<uptime><tab>log: …").
+tag=
+while [ $# -gt 0 ]; do case $1 in -t) tag=$2; shift 2 ;; -*) shift ;; *) break ;; esac; done
+printf '%s\tlog: %s\n' "$(cut -d' ' -f1 /proc/uptime)" "${tag:+-t $tag }$*" >> /tc-sim/mock/log
+EOF
+  printf '#!/bin/sh\n# Nothing is flashed from a simulator: the validator refuses, and that is where tc-ota stops\necho "sysupgrade $*" >> /tc-sim/mock/log\nexit 1\n' > "$R/sysupgrade"
+  {   # the network's own DNS server, and every DoH endpoint's address: what the internet looks like from here
+    echo "port=53"; echo "listen-address=$NET_IPS"; echo "bind-interfaces"; echo "no-resolv"
+    echo "no-hosts"; echo "cache-size=0"
+    for h in localhost releases.example dns.adguard-dns.com cloudflare-dns.com dns.google dns.quad9.net; do echo "address=/$h/127.0.0.1"; done
+    echo "address=/#/$PLAIN_IP"; echo "local=/#/"; echo "local-ttl=60"   # …AAAA is a clean NODATA, as from a real upstream — not REFUSED — and its
+    # answers live 60 s in the resolver's cache, as the proxy's do. The channel is staged under .example, not .test:
+    # the stock resolver loads /usr/share/dnsmasq/rfc6761.conf (server=/test/ …), which answers every name under a
+    # reserved TLD with NXDOMAIN on the cat itself — right for a real cat, fatal for a channel staged at .test.
+  } > "$B/pristine/tc-sim/internet.conf"
+  cat > "$B/dohserver.py" <<'EOF'
+#!/usr/bin/env python3
+"""The internet's DoH endpoints, and (given a directory) the release channel: one TLS server on 127.0.0.1:443 of
+the sandbox's network namespace. RFC 8484 GET/POST /dns-query answers every A question with 185.199.108.153 — the
+DoH path's address, so a probe can tell it from the network's plain DNS — except the names that must stay
+local. Anything else is a static file."""
+import base64, http.server, os, ssl, struct, sys
+
+cert, key = sys.argv[1], sys.argv[2]
+LOCAL = ("releases.example", "localhost")
+DOH = bytes([185, 199, 108, 153])
+
+def text(wire):
+    out, i = [], 0
+    while wire[i]:
+        out.append(wire[i + 1:i + 1 + wire[i]].decode()); i += 1 + wire[i]
+    return ".".join(out)
+
+def answer(q):
+    i = 12
+    while q[i] != 0:
+        i += 1 + q[i]
+    i += 5
+    qtype = struct.unpack(">H", q[i - 4:i - 2])[0]
+    a = b"\x7f\x00\x00\x01" if text(q[12:i - 4]) in LOCAL else DOH
+    an = q[12:i - 4] + struct.pack(">HHIH4s", 1, 1, 60, 4, a) if qtype == 1 else b""
+    return q[:2] + struct.pack(">5H", 0x8180, 1, 1 if qtype == 1 else 0, 0, 0) + q[12:i] + an
+
+class H(http.server.SimpleHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def _dns(self, body):
+        r = answer(body)
+        self.send_response(200); self.send_header("Content-Type", "application/dns-message")
+        self.send_header("Content-Length", str(len(r))); self.end_headers(); self.wfile.write(r)
+    def do_GET(self):
+        if self.path.startswith("/dns-query"):
+            d = self.path.split("dns=")[1].split("&")[0]
+            self._dns(base64.urlsafe_b64decode(d + "=" * (-len(d) % 4)))
+        elif len(sys.argv) > 3: super().do_GET()
+        else: self.send_error(404)
+    def do_POST(self):
+        if self.path.startswith("/dns-query"): self._dns(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+        else: self.send_error(404)
+
+if len(sys.argv) > 3: os.chdir(sys.argv[3])
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 443), H)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.load_cert_chain(cert, key)
+srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+srv.serve_forever()
+EOF
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj '/CN=travel-cat simulator' \
+    -addext 'subjectAltName=DNS:localhost,DNS:releases.example,DNS:dns.adguard-dns.com,DNS:cloudflare-dns.com,DNS:dns.google,DNS:dns.quad9.net,IP:127.0.0.1' \
+    -keyout "$B/tls/key.pem" -out "$B/tls/cert.pem" >/dev/null 2>&1   # trusted inside the sandbox in place of the system's bundle
+  cat > "$B/pristine/tc-sim/guest-real.sh" <<'EOF'
+#!/bin/sh
+# A boot, in procd's order, on the image's own init scripts: the uci-defaults of a first boot (FIRSTBOOT=1:
+# before anything else, as on a cold ROM), S10 identity, S19 dnsmasq and tc-dns, S20 the stock DoH service
+# where the overlay still boots it; then S97 the engine, exactly as procd starts it. Around it: a console,
+# procd's trigger runner, the internet's DNS and the two watchers.
+umask 022
+echo "$(cut -d' ' -f1 /proc/uptime)" > /tc-sim/mock/t0
+mkdir -p /tmp/run /tmp/lock /tmp/.uci /tmp/resolv.conf.d /tmp/hosts /tmp/run/travelmate /tmp/sysinfo /var/state /tc-sim/mock/out
+chmod 0700 /tmp/.uci; echo cudy,tr1200-v1 > /tmp/sysinfo/board_name
+[ -p /tc-sim/mock/console.in ] || mkfifo /tc-sim/mock/console.in
+TAB="$(printf '\t')"
+( while :; do
+	while IFS="$TAB" read -r tag cmd; do
+		[ -n "$tag" ] || continue
+		sh -c "$cmd" > "/tc-sim/mock/out/$tag" 2>&1
+		rc=$?; echo >> "/tc-sim/mock/out/$tag"; echo "rc=$rc" >> "/tc-sim/mock/out/$tag"
+	done < /tc-sim/mock/console.in
+done ) &
+( while :; do /tc-sim/shims-real/procd-trigger < /tc-sim/mock/procd/evt; done ) &
+( while :; do   # a client on the LAN: the cat's own names, without pause
+	t=$(cut -d' ' -f1 /proc/uptime); a=FAIL; b=FAIL
+	/usr/bin/nslookup travel.cat 192.168.77.1 2>/dev/null | grep -q '^Address: 192.168.77.1$' && a=ok
+	/usr/bin/nslookup travelcat.tyler-browning.com 192.168.77.1 2>/dev/null | grep -q '^Address: 192.168.77.1$' && b=ok
+	echo "$t $a $b" >> /tc-sim/mock/watch/own
+done ) &
+( while :; do   # and a public name — plus a name on the blocklist — while the uplink is up
+	[ -e /tc-sim/mock/world/uplink ] || { sleep 1; continue; }
+	t=$(cut -d' ' -f1 /proc/uptime)
+	p=$(/usr/bin/nslookup example.com 192.168.77.1 2>/dev/null | sed -n 's/^Address: //p' | head -n 1)
+	r=$(/usr/bin/nslookup "$BLOCKED" 192.168.77.1 2>&1)
+	case $r in *"Address: "*) k=$(echo "$r" | sed -n 's/^Address: //p' | head -n 1) ;; *NXDOMAIN*) k=NXDOMAIN ;; *) k=FAIL ;; esac
+	echo "$t ${p:-FAIL} $k" >> /tc-sim/mock/watch/public
+done ) &
+: > /tmp/resolv.conf.d/resolv.conf.auto   # netifd's file, before any lease
+/usr/sbin/dnsmasq -d -k -C /tc-sim/internet.conf > /tc-sim/mock/internet.out 2>&1 &
+if [ "$FIRSTBOOT" = 1 ]; then
+	cd /
+	eval "$(sed -n '/^uci_apply_defaults() {/,/^}/p' /etc/init.d/boot)"
+	uci_apply_defaults >/dev/null 2>/tmp/uad.err; cd /
+fi
+/etc/init.d/travelcat-identity start
+/etc/init.d/dnsmasq boot
+[ -e /etc/rc.d/S??tc-dns ] && /etc/init.d/tc-dns boot   # as procd does: only what is enabled boots
+[ -e /etc/rc.d/S??https-dns-proxy ] && /etc/init.d/https-dns-proxy boot
+echo "$(cut -d' ' -f1 /proc/uptime)" > /tc-sim/mock/booted
+exec /usr/bin/tc-state
+EOF
+  chmod 755 "$R"/* "$B/pristine/tc-sim/guest-real.sh"
+}
+boot_real() {   # FIRSTBOOT=1 models the first boot of a ROM; CHANNEL=<dir> is served at https://releases.example
+  local a ipcmds="" env
+  # dnsmasq's stock config is bind-dynamic: it binds every local address, and in this sandbox the internet's own
+  # DNS is one of them. Sim-only, on the red tree and the green alike: the resolver listens where a cat's does —
+  # loopback and the LAN address — and nowhere else.
+  awk '{ print } /^config dnsmasq$/ && !d { printf "\tlist listen_address %c127.0.0.1%c\n\tlist listen_address %c192.168.77.1%c\n", 39, 39, 39, 39; d = 1 }' "$B/root/etc/config/dhcp" > "$B/tmp/dhcp.sim" &&
+    mv -f "$B/tmp/dhcp.sim" "$B/root/etc/config/dhcp"
+  grep -q "^	list listen_address '192.168.77.1'$" "$B/root/etc/config/dhcp" || { echo "simulate-tcstate: could not give the resolver the cat's two listen addresses" >&2; return 1; }
+  sed -i -e '/^user=dnsmasq$/d' -e '/^group=dnsmasq$/d' "$B/root"/etc/travelcat/dns/*.conf 2>/dev/null || true   # no uid but root is mapped in here
+  for a in ${NET_IPS//,/ }; do ipcmds+="ip addr add $a/32 dev lo; "; done
+  rm -rf "$PROCD" "$WATCH"; mkdir -p "$PROCD/inst" "$WATCH" "$MOCK/world"; mkfifo "$PROCD/evt"
+  env="--setenv TC_TICK $TICK --setenv TC_PROBE_EVERY $PROBE_EVERY --setenv TC_DOH_EVERY $DOH_EVERY --setenv TC_SCAN_CACHE $SCAN_CACHE --setenv TC_JOIN_TIMEOUT $JOIN_TIMEOUT --setenv TC_VPN_TIMEOUT $VPN_TIMEOUT --setenv TC_TAILSCALE_TIMEOUT $TAILSCALE_TIMEOUT --setenv TC_OVERLAY_REBOOT_AFTER $OVERLAY_WAIT --setenv TC_DNS_LISTEN_WAIT ${TC_DNS_LISTEN_WAIT:-60} --setenv TC_BLOCK_WAIT $BLOCK_WAIT --setenv TC_BLOCK_RETRY $BLOCK_RETRY"
+  unshare --net bash -c "
+    ip link set lo up; ip addr add 192.168.77.1/24 dev lo; $ipcmds echo 0 > /proc/sys/net/ipv4/ip_unprivileged_port_start   # the LAN address, then the internet's
+    python3 '$B/dohserver.py' '$B/tls/cert.pem' '$B/tls/key.pem' ${CHANNEL:+'$CHANNEL'} > '$MOCK/dohserver.out' 2>&1 &
+    echo \$! > '$B/host.pid'
+    exec bwrap --die-with-parent --new-session --unshare-all --share-net \
+      --bind '$B/root' / --proc /proc --dev /dev --bind '$B/tmp' /tmp \
+      --bind '${LEDS_MOUNT:-$LEDS}' /sys/class/leds --bind '$MOCK' /tc-sim/mock \
+      --ro-bind '$B/tls/cert.pem' /etc/ssl/certs/ca-certificates.crt \
+      --setenv PATH /tc-sim/shims-real:/tc-sim/shims:/usr/sbin:/usr/bin:/sbin:/bin --setenv LC_ALL C $env \
+      --setenv FIRSTBOOT '${FIRSTBOOT:-0}' --setenv BLOCKED '$BLOCKED' \
+      --setenv TC_SIM_SYSFS /tc-sim/sys --setenv TC_SIM_MOUNTS /tc-sim/mounts --setenv TC_SIM_MTD /tc-sim/mtd \
+      --chdir / /bin/busybox sh /tc-sim/guest-real.sh" > "$B/engine.out" 2>&1 &
+  ENGINE_PID=$!
+}
+stop_real() {   # the sandbox went with stop_engine; the host-side server in its network namespace is next (mine: its command line says so)
+  local p
+  [ -s "$B/host.pid" ] || return 0
+  read -r p < "$B/host.pid"; rm -f "$B/host.pid"
+  case "$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null)" in *dohserver.py*) kill "$p" 2>/dev/null ;; esac
+}
+real_first_boot() {   # the tree a cold boot starts from: the real init scripts, the ROM's uci-defaults, its stock DoH service
+  local f
+  cp -a "$B/pristine/tc-sim/orig/"* "$B/root/etc/init.d/"
+  [ "${FIRSTBOOT:-0}" = 1 ] || return 0
+  cp -a "$B/stock/etc/uci-defaults/." "$B/root/etc/uci-defaults/"; cp -a files/etc/uci-defaults/. "$B/root/etc/uci-defaults/"
+  cp -a "$B/stock/etc/config/https-dns-proxy" "$B/root/etc/config/https-dns-proxy"
+  for f in "$B/stock"/etc/rc.d/*https-dns-proxy; do ln -sf "$(readlink "$f")" "$B/root/etc/rc.d/${f##*/}"; done
+}
+uplink() {   # uplink up|down — netifd's part (the learned resolv file) and the world the engine observes
+  if [[ $1 == up ]]; then
+    wifi assoc; ifstatus up; captive ok; printf 'nameserver 192.0.2.53\n' > "$B/tmp/resolv.conf.d/resolv.conf.auto"; : > "$MOCK/world/uplink"
+  else
+    wifi none; ifstatus down; captive fail; : > "$B/tmp/resolv.conf.d/resolv.conf.auto"; rm -f "$MOCK/world/uplink"
+  fi
+}
+own_fails() { awk '$2 == "ok" && $3 == "ok" { on = 1; next } on { n++ } END { print n + 0 }' "$WATCH/own" 2>/dev/null; }   # after the first answer: before it there is no boot yet
+own_first() { awk -v t0="$(cat "$MOCK/t0" 2>/dev/null)" '$2 == "ok" && $3 == "ok" { printf "%d", $1 - t0; exit }' "$WATCH/own" 2>/dev/null; }
+dns_started() { awk -F'\t' -v t0="$(cat "$MOCK/t0" 2>/dev/null)" '$2 ~ /^service start dnsmasq\./ { printf "%d", $1 - t0; exit }' "$PROCD/log" 2>/dev/null; }
+ck_first_answer() {   # ck_first_answer <label> — the cat's own names answer within seconds of the resolver's own start.
+  local s f d=never   # Not of power-on: how long a boot takes to reach S19 is qemu's, not the cat's.
+  s=$(dns_started); f=$(own_first)
+  [[ -n $f && -n $s ]] && d=$((f - s))
+  if [[ $d =~ ^[0-9]+$ ]] && [ "$d" -le 10 ]; then
+    ck "$1" "the resolver started +${s}s after power-on, the first answer +${f}s: ${d}s later" "the resolver started +${s}s after power-on, the first answer +${f}s: ${d}s later"
+  else
+    FAIL=$((FAIL + 1)); echo "  FAIL $1: got 'the resolver started +${s:-?}s after power-on, the first answer +${f:-never}s: ${d}s later' want 'at most 10s between them'"
+  fi
+}
+pub_fails() {   # pub_fails <since uptime> [<from>:<until>...] — public misses since <since>, outside those windows (the
+  awk -v s="$1" -v w="${2:-}" 'BEGIN { n = split(w, win, ",") }   # seconds just after an uplink comes up)
+    { if ($2 == "FAIL" && $1 >= s) { miss = 1; for (i = 1; i <= n; i++) if (split(win[i], b, ":") == 2 && $1 >= b[1] && $1 < b[2]) miss = 0; m += miss } }
+    END { print m + 0 }' "$WATCH/public" 2>/dev/null; }
+pub_seen() { awk '{ print $2 }' "$WATCH/public" 2>/dev/null | sort -u | tr '\n' ' '; }
+block_answers() {   # the blocklist column of the public watcher: what a blocked name answered, each answer once
+  awk '{ print $3 }' "$WATCH/public" 2>/dev/null | sort -u | tr '\n' ' '; }
+block_probes() {   # block_probes <answer> — how many probes the blocked name answered with <answer>
+  awk -v a="$1" '$3 == a' "$WATCH/public" 2>/dev/null | wc -l | tr -d ' '; }
+block_nothing() {   # …and with nothing at all
+  awk '$3 == "" || $3 == "FAIL" || $3 == "NXDOMAIN"' "$WATCH/public" 2>/dev/null | wc -l | tr -d ' '; }
+at_least_one() { [ "$1" -ge 1 ] && echo yes || echo "no ($1)"; }   # for ck: at_least_one "$(block_probes 0.0.0.0)" → yes
+main_starts() { grep -c 'service start dnsmasq\.' "$PROCD/log" 2>/dev/null | tr -d ' '; }
+main_reloads() { grep -c 'service signal dnsmasq ' "$PROCD/log" 2>/dev/null | tr -d ' '; }
+helper_starts() { grep -c 'service start tc-dns\.' "$PROCD/log" 2>/dev/null | tr -d ' '; }
+ask() {   # ask <tag> <names…>: from inside the sandbox, one client's lookups at the cat's LAN address —
+  console "$1" 'for n in '"$2"'; do printf "%s=%s " "$n" "$(/usr/bin/nslookup "$n" 192.168.77.1 2>/dev/null | sed -n "s/^Address: //p" | head -n 1)"; done; echo'   # OUT = "<name>=<address> …", no address for a miss
+  OUT=$(echo "$OUT" | tr '\n' ' ' | sed 's/  */ /g; s/^ //; s/ $//')
+}
+answer_is() { ask a "$1"; [[ $OUT == *"$2"* ]]; }   # for has: answer_is "<names…>" "<what OUT must hold>"
+resolves_normally() {   # for has: resolves_normally <name> — answered with an address that is not the blocklist's
+  ask a "$1"; [[ $OUT == "$1=0.0.0.0"* ]] && return 1; [[ $OUT == "$1="[0-9]* ]] }
+live_fixture() {   # both list downloads answer with it: two lists' worth of `local=` lines, the blocked name on it — and one only it has
+  awk -v b="$BLOCKED" -v l="$BLOCKED_LIVE" 'BEGIN { printf "local=/%s/\nlocal=/%s/\n", b, l; for (i = 0; i < 60000; i++) printf "local=/d%d.example/\n", i }' > "$MOCK/blocklist-fixture"
+}
+timeline() {   # timeline <seconds> — plays SCHED ("at-seconds|command", from power-on) against a line every 5 s
+  local total=$1 start=$SECONDS e i next=0 el
+  local -a left=("${SCHED[@]}")
+  while :; do
+    el=$((SECONDS - start))
+    for i in "${!left[@]}"; do
+      e=${left[$i]}
+      [[ $e == [0-9]*'|'* ]] || continue
+      if ((el >= ${e%%|*})); then eval "${e#*|}"; left[$i]=played; echo "  [t=+${e%%|*}] ${e#*|}"; fi
+    done
+    if ((el >= next)); then
+      printf '  t=+%03ds own=%s pub=%s block=%s resolver_starts=%s reloads=%s helper_starts=%s state=%s\n' "$el" \
+        "$(tail -n 1 "$WATCH/own" 2>/dev/null | awk '{ print ($2 == "ok" && $3 == "ok") ? "ok" : "MISS" }')" \
+        "$(if [ -e "$MOCK/world/uplink" ]; then tail -n 1 "$WATCH/public" 2>/dev/null | awk '{ print $2 }'; else echo -; fi)" \
+        "$(if [ -e "$MOCK/world/uplink" ]; then tail -n 1 "$WATCH/public" 2>/dev/null | awk '{ print $3 }'; else echo -; fi)" \
+        "$(main_starts)" "$(main_reloads)" "$(helper_starts)" "$(sval .state)"
+      next=$((el + 5))
+    fi
+    ((el >= total)) && break
+    sleep 1
+  done
+  echo "  who did what (seconds since power-on; procd's view and the engine's, one clock):"
+  local tt0; tt0=$(cat "$MOCK/t0" 2>/dev/null || echo 0)   # NOT the caller's t0: a scenario's whole-second baseline
+  { awk -F'\t' -v t0="$tt0" '$2 ~ /dnsmasq|tc-dns|trigger/ { printf "%010.2f\t    +%6.1fs %s\n", $1 - t0, $1 - t0, $2 }' "$PROCD/log" 2>/dev/null   # must survive this print
+    awk -F'\t' -v t0="$tt0" '$2 ~ /log: -t tc-state / { sub(/log: -t tc-state /, "engine: ", $2); printf "%010.2f\t    +%6.1fs %s\n", $1 - t0, $1 - t0, $2 }' "$LOG" 2>/dev/null
+  } | sort -n | cut -f2
+  grep -E 'log: -t tc-state (blocklist:|signpost|private DNS|engine started)' "$LOG" 2>/dev/null | grep -v '^[0-9]' | sed 's/^log: -t tc-state /    engine: /'
+}
+LAN_UP='printf "interface.lan.up\tinterface=lan\n" > "$PROCD/evt"'   # lan comes up (S20): every service's interface trigger
+scenario_resolver() {   # the strict one — a cold boot, the first answers, the blocklist asked by name
+  local u0 up0
+  FIRSTBOOT=1; reset_world; real_first_boot; boot_real
+  has "the boot sequence reached the engine" 120 test -s "$MOCK/booted"
+  eval "$LAN_UP"
+  has "the cat's own names answer" 150 grep -q ' ok ok$' "$WATCH/own"
+  ck_first_answer "THE FIRST ANSWER: the cat's own names answer within seconds of the resolver's start, whatever a boot costs under qemu"
+  # THE OWN NAMES, BOTH FAMILIES, NO UPLINK (DESIGN §3): the family's main case is a cat with nothing behind it. The
+  # resolver answers the cat's own names itself — the A record, and a local NODATA for the AAAA question — and
+  # forwards nothing for them: with no uplink nothing could answer a forwarded question, so a reply that is neither
+  # refused nor left waiting came from the resolver. The image's own resolver library fails a whole lookup whose AAAA
+  # answer is refused or left waiting, A record or not: the image's own curl, a process on the cat, is the client.
+  console nf 'for n in travel.cat travelcat.tyler-browning.com; do a=$(nslookup -type=A "$n" 127.0.0.1 2>&1 | sed -n "s/^Address: //p" | head -n 1); s=$(nslookup -type=AAAA "$n" 127.0.0.1 2>&1); case "$s" in *find*) a6="refused: $(echo "$s" | sed -n "s/.*find [^:]*: //p" | head -n 1)";; *"Address: "*) a6=answered;; *Non-authoritative*) a6=NODATA;; *) a6=other;; esac; echo "$n A=$a AAAA=$a6"; done; curl -s -o /dev/null --connect-timeout 5 --max-time 20 http://travel.cat/ 2>/dev/null; case $? in 0 | 7 | 28 | 52 | 56) l=resolved;; 6) l=unresolved;; *) l="rc=$?";; esac; echo "a process on the cat, http://travel.cat/: $l"'
+  ck "THE OWN NAMES, BOTH FAMILIES, NO UPLINK: the resolver itself answers the A record and a local NODATA for AAAA, both names — and a process on the cat resolves travel.cat" \
+     "$(echo "$OUT" | tr '\n' '|')" "travel.cat A=192.168.77.1 AAAA=NODATA|travelcat.tyler-browning.com A=192.168.77.1 AAAA=NODATA|a process on the cat, http://travel.cat/: resolved|"
+  uplink up; up0=$(cut -d. -f1 /proc/uptime)
+  has "ONLINE, the bundled list protecting" 60 jq -e '.state == "ONLINE" and .blocklist.source == "fallback"' "$STATE"
+  u0=$(awk '$2 != "FAIL" { printf "%d", $1 + 1; exit }' "$WATCH/public"); [ -n "$u0" ] || u0=$up0
+  has "THE BLOCKLIST: a blocked name answers 0.0.0.0 from the cat's resolver, a plain name answers normally — through the proxy" "$(bw_wait)" \
+     answer_is "$BLOCKED example.com" "$BLOCKED=0.0.0.0 example.com=$DOH_IP"
+  # The conf-dir itself. Until now the engine linked the list into /tmp/dnsmasq.d while the stock init generated
+  # conf-dir=/tmp/dnsmasq.<section>.d: never read, on any image. The blocker's config names its own directory, and
+  # the engine's link is in it.
+  console cd 'grep -h "^conf-dir=" /etc/travelcat/dns/blocker.conf 2>/dev/null; cmp -s /var/run/travelcat/dns-block.d/travelcat-block /tmp/run/travelcat/blocklist.fallback && echo is-the-fallback-list; head -n 1 /var/run/travelcat/dns-block.d/travelcat-block 2>/dev/null'
+  ck "THE CONF-DIR: the blocker's config names its own directory, the list the engine linked is in it, and it is the list (a hard link: the same bytes), first line first" \
+     "$(echo "$OUT" | tr '\n' '|' | sed 's/|$//')" \
+     "conf-dir=/var/run/travelcat/dns-block.d|is-the-fallback-list|# Travel Cat blocklist — a blocked name answers 0.0.0.0 (address=/domain/0.0.0.0)"
+  live_fixture; drop_action blocklist.update '{}'
+  has "the live list protects" 60 jq -e '.blocklist.source == "live"' "$STATE"
+  has "…and it is the live one: a name only it has answers 0.0.0.0" "$(bw_wait)" answer_is "$BLOCKED_LIVE" "$BLOCKED_LIVE=0.0.0.0"
+  # THE FORGET (DESIGN §3, "The cache follows the path"), in both directions. The engine marks the resolver's
+  # knowledge stale in the pass that changes the state or where public names go next, and empties the cache once;
+  # its own line says so. Without it the resolver replays the old path's answer for its TTL (60 s on both paths
+  # here) — after a portal is signed in, that is the portal's page, for every device on the LAN.
+  local f0 e; f0=$(log_count 'the resolver forgets the answers of the path it left')
+  waited_forget() { e=$((SECONDS + 10)); while [ "$(log_count 'the resolver forgets the answers of the path it left')" -lt $1 ] && ((SECONDS < e)); do sleep 0.1; done; }
+  # A name asked the moment before the pause: the proxy's answer, 60 s of TTL ahead of it — a code that does not
+  # forget replays it for that long, well past every wait below.
+  local kept; kept="kept-$(date +%s)-$RANDOM.example"
+  has "…a name asked while ONLINE: the proxy's answer, just now" 10 answer_is "$kept" "$kept=$DOH_IP"
+  captive portal
+  has "PORTAL: the list is paused" 30 jq -e '.state == "PORTAL" and .blocklist.active == false' "$STATE"
+  has "…the selector on the network's DNS" 10 bash -c "test \"\$(selector_mode)\" = dhcp"
+  waited_forget $((f0 + 1))
+  has "THE FORGET, ONLINE to PORTAL: a name the proxy answered while the cat was ONLINE answers with the network's DNS now — not the proxy's, for its TTL" 10 answer_is "$kept" "$kept=$PLAIN_IP"
+  # …so the portal's own names resolve: a name never asked before, answered by the network's DNS. Both paths give it
+  # a TTL of 60 s here, as a portal's DNS would: the resolver will have cached this answer.
+  local fresh held
+  fresh="portal-$(date +%s)-$RANDOM.example"; held="held-$(date +%s)-$RANDOM.example"
+  has "…so the portal's own names resolve: a name never asked before, on the network's DNS" 30 answer_is "$fresh" "$fresh=$PLAIN_IP"
+  has "…and a name asked now is answered by the network's DNS, for its TTL" 10 answer_is "$held" "$held=$PLAIN_IP"
+  echo "  (that lookup last said: $OUT)"
+  has "…and the blocked name is not blocked any more" 10 resolves_normally "$BLOCKED"
+  captive ok
+  has "ONLINE again: the list is back" 30 jq -e '.state == "ONLINE" and .blocklist.source == "live"' "$STATE"
+  has "…the selector on the proxy again" 10 bash -c "test \"\$(selector_mode)\" = doh"
+  waited_forget $((f0 + 2))
+  has "THE FORGET, PORTAL to ONLINE: a name the network's DNS answered during the pause now answers with the proxy's answer — not the portal's, for its TTL" 10 answer_is "$held" "$held=$DOH_IP"
+  has "…and the blocked name answers 0.0.0.0 again" "$(bw_wait)" answer_is "$BLOCKED" "$BLOCKED=0.0.0.0"
+  # THE FORGET, ISOLATED: the same two directions with the blocklist OUT of the moment — the list stays live and the
+  # route never moves, so nothing but the forget empties the cache between the asks: the one-click to the network's
+  # DNS and back.
+  local sweep back
+  sweep="sweep-$(date +%s)-$RANDOM.example"; back="back-$(date +%s)-$RANDOM.example"
+  has "…a name asked on the proxy's path, just now" 10 answer_is "$sweep" "$sweep=$DOH_IP"
+  drop_action dns.set '{"profile":"router"}'
+  has "…the one-click to the network's DNS" 15 jq -e '.dns_profile == "router"' "$STATE"
+  has "…the selector on the network's DNS, the blocklist still in the way" 10 bash -c "test \"\$(selector_mode)\" = dhcp && test \"\$(main_route)\" = blocker"
+  has "THE FORGET ISOLATED, the proxy to the network's DNS: the proxy's answer does not replay" 10 answer_is "$sweep" "$sweep=$PLAIN_IP"
+  has "…and a name asked now is the network's, for its TTL" 10 answer_is "$back" "$back=$PLAIN_IP"
+  drop_action dns.set '{"profile":"adguard"}'
+  has "…the one-click back to the proxy" 15 jq -e '.dns_profile == "adguard"' "$STATE"
+  has "…the selector on the proxy, the blocklist still in the way" 10 bash -c "test \"\$(selector_mode)\" = doh && test \"\$(main_route)\" = blocker"
+  has "THE FORGET ISOLATED, the network's DNS to the proxy: the network's answer does not replay for its TTL" 10 answer_is "$back" "$back=$DOH_IP"
+  uplink down
+  echo "  first answers: own names +$(own_first)s after power-on; $(wc -l < "$WATCH/own" | tr -d ' ') own-name probes, $(wc -l < "$WATCH/public" | tr -d ' ') public probes; the blocked name answered: $(block_answers)"
+  timeline 1
+  ck "THE NAMES: the cat's own names answered at every probe, from the first answer on" "$([ -n "$(own_first)" ] && echo "$(own_fails) misses" || echo "never answered")" "0 misses"
+  ck "…public names too, from the first answer on (grace: 5 s after the lease)" "$(pub_fails "$u0" "$up0:$((up0 + 5))") misses" "0 misses"
+  ck "…0.0.0.0 while it protected" "$(at_least_one "$(block_probes 0.0.0.0)")" yes
+  ck "…the network's own answer while it was paused" "$(at_least_one "$(block_probes "$PLAIN_IP")")" yes
+  ck "…and never nothing" "$(block_nothing) probes with no answer" "0 probes with no answer"
+  ck "THE COUNT: the resolver on :53 was started once — at boot — and never again" "$(( $(main_starts) - 1 )) restarts" "0 restarts"
+  stop_engine; stop_real
+}
+scenario_blocker() {   # the blocker that cannot start, and the one that falls (DESIGN §3.3): the route follows what is up
+  local w=90 t_on r0 r1 dead=0 samp=0 p e end
+  BLOCK_WAIT=6 BLOCK_RETRY=30   # the device's 240/60, at a scale a run can watch
+  FIRSTBOOT=1; reset_world; real_first_boot; boot_real
+  has "the boot sequence reached the engine" 120 test -s "$MOCK/booted"
+  eval "$LAN_UP"
+  has "the cat's own names answer" 150 grep -q ' ok ok$' "$WATCH/own"
+  bk_pid() { local x c; for x in /proc/[0-9]*; do c=$(tr '\0' ' ' < "$x/cmdline" 2>/dev/null) || continue; case "$c" in *dnsmasq*travelcat/dns/blocker.conf*) echo "${x#/proc/}"; return 0 ;; esac; done; return 1; }
+  bk_alive() { bk_pid >/dev/null; }
+  bk_starts() { grep -c 'service start tc-dns.blocker' "$PROCD/log" 2>/dev/null | tr -d ' '; }
+  # A blocker config the image's own dnsmasq refuses (an option it does not know): it exits before it binds.
+  console bc 'cp /etc/travelcat/dns/blocker.conf /etc/travelcat/dns/blocker.conf.ok; echo "this-option-does-not-exist" >> /etc/travelcat/dns/blocker.conf; /usr/sbin/dnsmasq -k -C /etc/travelcat/dns/blocker.conf 2>&1 | tail -n 1'
+  ck "the image's own dnsmasq refuses the broken config: a blocker that exits before it binds — one that never listens" \
+     "$([ -n "$OUT" ] && echo said || echo silent)" said
+  t_on=$(cut -d' ' -f1 /proc/uptime); r0=$(bk_starts)
+  uplink up
+  has "ONLINE: the fallback list is asked for, the blocker cannot come up, and the worker gives it up after BLOCK_WAIT" 60 grep -q 'the blocker did not come up' "$LOG"
+  # The window: w seconds from the ask, sampled from the host every 0.2 s. A sample is bad when the resolver's route
+  # is the blocker and no blocker is alive.
+  end=$(( ${t_on%.*} + w ))
+  while [ "$(cut -d' ' -f1 /proc/uptime | cut -d. -f1)" -lt "$end" ]; do
+    samp=$((samp + 1)); [ "$(main_route)" = blocker ] && ! bk_alive && dead=$((dead + 1)); sleep 0.2
+  done
+  r1=$(( $(bk_starts) - r0 ))
+  ck "THE ROUTE FOLLOWS WHAT IS UP: through the whole window the resolver was never routed at a blocker that was not there ($samp samples)" "$dead" 0
+  ck "…it went round the blocker: direct" "$(main_route)" direct
+  ck "…the cat's own names answered at every probe" "$(own_fails) misses" "0 misses"
+  ck "…public names kept answering (the forwarder was the selector throughout: no probe missed between passes)" "$(pub_fails "$(( ${t_on%.*} + 5 ))") misses" "0 misses"
+  # 1 + w/(BLOCK_WAIT+BLOCK_RETRY) = 3 attempts fit the window; every pass's attempt would be ~10.
+  ck "…and the blocker was not restarted inside the backoff: at most 3 starts in ${w}s, and at least 2 (it is asked again)" \
+     "$([ "$r1" -le 3 ] && echo at-most-3 || echo "MORE ($r1)") $([ "$r1" -ge 2 ] && echo retried || echo "not-retried ($r1)")" "at-most-3 retried"
+  # the broken config put back: the next ask (after the backoff) brings the blocker up, and the resolver goes through it
+  console bc2 'cp /etc/travelcat/dns/blocker.conf.ok /etc/travelcat/dns/blocker.conf'
+  has "the blocker comes back on the next ask after the backoff, with the fallback list, and the resolver goes through it" 60 \
+      bash -c "test \"\$(main_route)\" = blocker && grep -qx fallback '$RUNH/block.mode' 2>/dev/null"
+  has "…and the list protects: a blocked name answers 0.0.0.0" 20 answer_is "$BLOCKED" "$BLOCKED=0.0.0.0"
+  # it served a while (longer than the backoff): dying now is a death in service — restarted at once, no backoff
+  sleep $((BLOCK_RETRY + 4))
+  p=$(bk_pid); r1=$(bk_starts)
+  [ -n "$p" ] && kill -9 "$p" 2>/dev/null
+  has "the blocker died while it served: the resolver goes round it at once" 8 bash -c "test \"\$(main_route)\" = direct"
+  has "…and it is started again at once (a death in service is not a start that failed): back behind the resolver" 25 bash -c "test \"\$(main_route)\" = blocker"
+  ck "…one start for that death" "$(( $(bk_starts) - r1 ))" 1
+  # A blocker that falls within moments of coming up (killed the moment it serves) is asked again on the backoff —
+  # never once a pass: no restart storm.
+  r1=$(bk_starts)
+  e=$(( $(cut -d' ' -f1 /proc/uptime | cut -d. -f1) + 62 ))
+  while [ "$(cut -d' ' -f1 /proc/uptime | cut -d. -f1)" -lt "$e" ]; do
+    p=$(bk_pid) && kill -9 "$p" 2>/dev/null
+    sleep 0.2
+  done
+  ck "A BLOCKER THAT FALLS WITHIN MOMENTS OF COMING UP: at most 3 starts in 62 s — on the backoff, never one a pass" \
+     "$([ "$(( $(bk_starts) - r1 ))" -le 3 ] && echo at-most-3 || echo "MORE ($(( $(bk_starts) - r1 )))")" at-most-3
+  ck "…the cat's own names answered at every probe through all of it" "$(own_fails) misses" "0 misses"
+  has "…and the resolver is still round the blocker: direct" 15 bash -c "test \"\$(main_route)\" = direct"
+  stop_engine; stop_real
+}
+scenario_settle() {   # a cold boot of the image, then ten minutes of the world changing under the resolver
+  local t0
+  FIRSTBOOT=1; reset_world; real_first_boot; boot_real
+  has "the boot sequence reached the engine" 120 test -s "$MOCK/booted"
+  t0=$(cut -d. -f1 "$MOCK/t0" 2>/dev/null || echo 0)   # whole seconds: the shell's arithmetic has no fractions
+  SCHED=(
+    "1|$LAN_UP"
+    '20|uplink up'
+    '60|live_fixture; drop_action blocklist.update "{}"'
+    '130|captive portal'
+    '160|captive ok'
+    '220|uplink down'
+    '250|uplink up'
+    '310|doh fail'
+    '340|doh ok'
+    '400|drop_action dns.set "{\"profile\":\"router\"}"'
+    '430|drop_action dns.set "{\"profile\":\"adguard\"}"'
+    '480|live_fixture; drop_action blocklist.update "{}"'
+  )
+  timeline 620
+  echo "  first answer: own names +$(own_first)s after power-on; public names once the uplink was up (lease at +20s); $(wc -l < "$WATCH/own" | tr -d ' ') own-name probes, $(wc -l < "$WATCH/public" | tr -d ' ') public probes; the blocked name answered: $(block_answers)"
+  ck_first_answer "the router's own names answered within seconds of the resolver's start"
+  ck "…and at every probe through minute 10: both names, asked without pause" "$([ -n "$(own_first)" ] && echo "$(own_fails) misses" || echo "never answered")" "0 misses"
+  ck "public names answered continuously from the first moment the uplink was up (grace: 5 s after each lease, the 2 s before a lease ends)" \
+     "$(pub_fails "$((t0 + 20))" "$((t0 + 20)):$((t0 + 25)),$((t0 + 218)):$((t0 + 220)),$((t0 + 250)):$((t0 + 255))") misses" "0 misses"
+  ck "the resolver on :53 was restarted never after its boot start" "$(( $(main_starts) - 1 )) restarts" "0 restarts"
+  ck "the world did change under it, and both ways answered: $PLAIN_IP = the network's DNS, $DOH_IP = through the DoH proxy" "$(pub_seen)" "$DOH_IP $PLAIN_IP "
+  ck "…and the blocklist was in the way while it protected (0.0.0.0)" "$(at_least_one "$(block_probes 0.0.0.0)")" yes
+  ck "…and a blocked name was never nothing while the uplink was up (unblocked is not nothing)" "$(block_nothing) probes with no answer" "0 probes with no answer"
+  stop_engine; stop_real
+}
+scenario_settle_ota() {   # an update asked for early after boot, the moment the resolver is up: downloading — never "the channel is unreachable"
+  local bid out u0 n0 t0
+  FIRSTBOOT=1; reset_world; real_first_boot
+  bid=$(( $(jq -r .build_id "$B/pristine/etc/travelcat/version.json") + 1000000 )); out=$B/channel/v$bid
+  TC_OTA_BUILD_ID=$bid TC_OTA_URL=https://releases.example ota_stage_release "$out" "settle: an update asked for early after boot" "$IMG"
+  mkdir -p "$B/channel/stable"; cp "$out/manifest.json" "$B/channel/stable/latest.json"; cp "$out/manifest.json.sig" "$B/channel/stable/latest.json.sig"
+  CHANNEL=$B/channel boot_real
+  has "the boot sequence reached the engine" 120 test -s "$MOCK/booted"
+  eval "$LAN_UP"; uplink up   # lan is up, the uplink comes at once: a cat that was plugged in and joined within a minute
+  # the trigger: the first moment the resolver answers a public name
+  has "the resolver is up: a public name answers" 60 test -s "$WATCH/public"
+  u0=$(awk 'NR == 1 { printf "%d", $1 + 1 }' "$WATCH/public"); n0=$(log_count 'channel is unreachable'); t0=$(cut -d. -f1 "$MOCK/t0" 2>/dev/null || echo 0)
+  echo "  [trigger +$((u0 - t0))s after power-on] tc-ota run --force, channel https://releases.example (resolved by the cat itself)"
+  console o1 "uci set travelcat.config.ota_url='https://releases.example'; uci commit travelcat; { /usr/bin/tc-ota run --force; echo updater-rc=\$?; } > /tc-sim/mock/update.out 2>&1 &"
+  has "the update reaches downloading" 90 jq -e '.busy == "downloading"' "$RUNH/ota.json"
+  console ol 'tail -n 6 /var/run/travelcat/ota.log 2>&1; echo "resolver: $(tr "\n" " " < /etc/resolv.conf 2>&1 | cut -c1-80)"; nslookup releases.example 127.0.0.1 2>&1 | tail -n 3 | tr "\n" ";"'
+  echo "  what the updater said, and how the channel's name resolves: $(echo "$OUT" | tr '\n' '|' | cut -c1-700)"
+  ck "…and nothing after the ask said the channel is unreachable" "$(( $(log_count 'channel is unreachable') - n0 ))" 0
+  echo "  $(tail -n 4 "$MOCK/update.out" 2>/dev/null | tr '\n' ';' | cut -c1-300)"
+  SCHED=()
+  timeline 60
+  ck "…the resolver was restarted never while the update ran" "$(( $(main_starts) - 1 )) restarts" "0 restarts"
+  ck "…own names: no miss in the whole scenario" "$([ -n "$(own_first)" ] && echo "$(own_fails) misses" || echo "never answered")" "0 misses"
+  ck "…public names: no miss from the first answer on" "$(pub_fails "$u0") misses" "0 misses"
+  stop_engine; stop_real
+}
 # ---- main -------------------------------------------------------------------------------------------------
-SCENARIOS=(walk wired adopt dns portal_dance degraded actions led ota init api generic restart drain connect teeth trust vpn vpn_timeout wifi_password admin handover jobbusy wpa3 storage storage_resume storage_safety storage_yank extras extras_channel extras_hooks library storage_race storage_lock)
+SCENARIOS=(walk wired adopt dns portal_dance degraded actions led ota init api generic restart drain connect teeth trust vpn vpn_timeout wifi_password admin handover jobbusy wpa3 storage storage_resume storage_safety storage_yank extras extras_channel extras_hooks library storage_race storage_lock resolver settle settle_ota)
 if [[ ${1:-} == list ]]; then printf '%s\n' "${SCENARIOS[@]}"; exit 0; fi
 if [[ ${1:-} == bench ]]; then   # bench '<command>' — one command on a fresh device (engine off), for writing scenarios
   [[ $# -eq 2 ]] || { echo "usage: $0 bench '<command>'" >&2; exit 2; }

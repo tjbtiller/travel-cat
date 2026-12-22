@@ -292,21 +292,72 @@ Five profiles, nothing exotic:
 | Quad9 | `https://dns.quad9.net/dns-query` | 9.9.9.9 / 149.112.112.112 | Blocks malware sites |
 | **Router's own** | — (uses DHCP-learned DNS) | — | Whatever the network gives us |
 
-**Implementation:** `https-dns-proxy` ([doc](https://openwrt.org/docs/guide-user/services/dns/doh_https_dns_proxy))
-runs **one instance — the active profile** — on `127.0.0.1#5353`. dnsmasq:
-- profile active → `noresolv` + `server=127.0.0.1#5353` (+ `list server` plain fallback IPs
-  as `server=/` entries of lowest priority? No: plain fallbacks ride **inside** the DoH
-  client's bootstrap; dnsmasq keeps only the DoH listener),
-- "Router's own" → drop `noresolv`, revert to `resolvfile auto` (DHCP-learned),
-- the pinned `travel.cat` address record survives all switches.
+**Implementation (`tc-state`, since 2026-12-22):** the resolver on :53 (the stock dnsmasq:
+travel.cat, the trusted https name, the probe pins, the cache, DHCP) is **never restarted
+after its boot start** — until then every forwarder change, probe-pin flip and blocklist
+change restarted it, six starts in the first four and a half minutes on a booted cat, each
+one seconds without the cat's own names. It is only reloaded (SIGHUP: the listener stays
+bound) when a file it serves changes, and it forwards to exactly one place, one line in its
+servers file: the **blocker** while a blocklist protects, else the **selector**. Behind it,
+on loopback only, `/etc/init.d/tc-dns` runs four processes with one job each:
+- **forwarder** (`:5302`) — the network's own DNS: netifd's `resolv.conf.auto`, which
+  dnsmasq follows by itself. Engine or no engine, public names answer from the first moment
+  an uplink is up.
+- **selector** (`:5301`) — one forwarder from its servers file, re-read on SIGHUP:
+  `https-dns-proxy` on `127.0.0.1:5353` while a profile is active (plain fallback IPs ride
+  **inside** the DoH client's bootstrap), else the forwarder ("Router's own", §3.1's
+  portal dance, §3.2's degraded fallback). The engine swaps the line whole — one reload,
+  never a moment without an upstream — and switches the proxy in only once it is listening.
+- **blocker** (`:5300`) — the blocklist, a conf-dir (§3.3). dnsmasq reads a conf-dir at
+  start only, so a new list restarts *this* process while the resolver goes round it: public
+  names keep resolving, unblocked for those seconds.
+- **doh** (`:5353`) — `https-dns-proxy` itself, **one instance, the active profile**, its
+  endpoint in `/var/run/travelcat/dns-doh.conf`, there only while the cat is ONLINE. The
+  package's own init script never runs: it rewrites `dhcp.@dnsmasq[0]` and restarts dnsmasq
+  whenever it runs (start, stop, reload, its interface trigger), the second writer §9
+  forbids — `61-travelcat-net` takes its boot link away and empties its configuration.
+An encrypted profile is only switched in after its endpoint has answered a real RFC 8484
+query (sent straight at the plain IP); the §3.2 watchdog asks that same question every 60 s,
+and once more on the next pass after any change. The first-run probe pins are an additional
+hosts file (`/tmp/hosts/travelcat-signpost`). Nothing here is written to uci at runtime: a
+change to the resolver's uci section changes its anonymous section id, which under procd is a
+restart. In the log the resolver is `daemon.info dnsmasq`, the helpers `local1.info dnsmasq`.
 
-*Implementation (2026-12-14, `tc-state`):* the instance is one named section,
-`https-dns-proxy.travelcat`. The package's own init script is disabled and gets an empty
-`dnsmasq_config_update`, because it rewrites `dhcp.@dnsmasq[0]` on start and stop — the second
-writer §9 forbids. An encrypted profile is only switched in after its endpoint has answered a
-real RFC 8484 query (sent straight at the plain IP); the §3.2 watchdog asks that same question
-every 60 s, and once more on the next pass after any change. `resolvfile` is never touched:
-DHCP-learned simply means no static forwarders.
+**The cache follows the path.** The resolver forgets what it has learned whenever where
+public names go next changes: the selector's line (DoH and the network's DNS trade places,
+§3.1, §3.2) or a new state (another network's answers, or no uplink). A captive portal's DNS
+answers with its own page until the user has signed in; cached for its TTL, that answer would
+keep sending the LAN to the portal after the cat is online again. Another endpoint behind the
+same line (a new DoH profile) changes nothing the resolver learned from, and costs it nothing.
+
+**So the resolver is reloaded only for a cause, one reload a cause, and never without one.**
+Three causes, each one line in the engine's log beside the reload it explains:
+- a **forget** — once a worker pass that changed the state, the path, or both (PORTAL to
+  ONLINE changes both and is still one): `the resolver forgets the answers of the path it
+  left`. A reload that same pass makes for its own file is that forget: the next two.
+- a **signpost flip** — the pins go up or down (`portal signpost on|off`).
+- a **route flip** — the resolver is sent round the blocker while it loads a list, and back
+  through it when it answers; a list replaced in place is two.
+
+Why one reload, not two, for a transition that moves both the state and the selector: it is
+one cache, emptied once. Why a route flip is its own reload: a file the resolver reads
+changed, and it must read it again. The simulator holds the engine to this as an identity
+over a whole scenario — reloads = forgets + signpost flips + route flips — with no baseline
+to race.
+
+**An engine that comes back adopts what it finds.** After a restart the helpers, the
+selector's line and the proxy behind it are what the last engine left; the new one raises
+what is down (`tc-dns start` at its start) and re-asserts nothing that is already right.
+
+**The cat's own names are answered in both families, by the resolver itself.** `travel.cat`
+and the trusted https name are `address=` records with `address_as_local`, so the stock
+init writes a `local=` line beside each: the A record is served by the resolver, the AAAA
+question gets a local NODATA, and nothing is forwarded for them. Forwarded, that question
+was answered only while an uplink answered, and refused or left waiting when none does —
+and the image's own resolver library fails a whole lookup on such an answer, A record or
+not. A cat with no uplink is the family's main case. The option is the image's boot
+configuration (§3's "nothing here is written to uci at runtime"); an engine that finds a
+resolver configured by an earlier release puts it right once, as it does the forwarders.
 
 ### 3.1 The portal-vs-privacy dance
 
@@ -319,7 +370,8 @@ stored in `/etc/config/travelcat` and is never lost.
 ### 3.2 Fail-closed-ish default
 
 A watchdog probes the active DoH endpoint every 60 s (single small query). Two
-consecutive failures → dnsmasq falls back to DHCP-learned DNS **and sets
+consecutive failures → the selector sends public names to the forwarder (the network's
+DNS) instead of the proxy **and sets
 `dns_degraded:true`** in state.json. The PWA shows a persistent amber chip:
 "Private DNS unreachable — using the network's DNS until it recovers." When the DoH
 endpoint recovers, the proxy is re-asserted and the chip clears. The user sees a
@@ -356,9 +408,26 @@ free, 580 MHz single core; measured on unit A):
 - **Gating (trust):** blocklist active only when ONLINE on an **untrusted** uplink
   (`protection: strict`). Paused (`paused`) in OFFLINE/ASSOCIATED/PORTAL so captive
   portals can never be blocked; off (`lenient`) on a **trusted** saved network (home)
-  for max speed. `tc-state` owns the `/tmp/dnsmasq.d/travelcat-block` link and the
-  single dnsmasq restart; `/usr/bin/tc-blocklist` only fetches/validates (checks ≥50k
-  PRO entries, ≥30k TIF entries, every line `local=/[A-Za-z0-9._-]+/` or `#`/blank).
+  for max speed. `tc-state` owns the `/var/run/travelcat/dns-block.d/travelcat-block`
+  link and restarts the blocker (/etc/init.d/tc-dns) behind the resolver's back — the
+  resolver on :53 is never restarted for it; while the blocker loads, public names still
+  resolve, unblocked. `/usr/bin/tc-blocklist` fetches and validates (checks ≥50k
+  PRO entries, ≥30k TIF entries, every upstream line `local=/[A-Za-z0-9._-]+/` or `#`/blank)
+  and rewrites each line into the blocker's form, `address=/domain/0.0.0.0`: **a blocked
+  name answers 0.0.0.0 from the cat's resolver, a plain name answers normally** — one
+  lookup shows a loaded list. (Until 2026-12-22 the link went to `/tmp/dnsmasq.d`, a
+  directory the stock init never names — it generates `conf-dir=/tmp/dnsmasq.<section>.d`
+  — so the list never loaded on any image.)
+- **The route follows what is up; the worker never waits on the blocker.** The resolver is sent
+  through the blocker only on a pass that finds it listening (a listener the restart itself did
+  not leave behind: a new socket), never because it was asked for — so a blocker that does not
+  start leaves public names answering, unblocked, instead of pointing the resolver at nothing.
+  A start is issued and the next passes look (`BLOCK_WAIT` = 240 s before it is given up): the
+  worker stays free to swap the selector for a portal or restart the proxy meanwhile. A blocker
+  that did not come up is not restarted again inside `BLOCK_RETRY` (60 s) — and neither is one
+  that fell within moments of coming up (the same backoff); one that served a while and died is
+  restarted at once. A list that does not load leaves the cat unblocked on that path until the
+  next list or the next ask.
 - Live state in state.json: `blocklist: {active, source: live|fallback|off, entries}`.
 
 ---

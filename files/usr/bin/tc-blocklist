@@ -1,14 +1,19 @@
 #!/bin/sh
 # tc-blocklist — fetch and validate the DNS blocklists into RAM (DESIGN §4).
 #
-# Two Hagezi lists in ready-made dnsmasq format (`local=/domain/`, no forwarding):
+# Two Hagezi lists in dnsmasq format, rewritten on the way in. Upstream they are `local=/domain/`
+# (NXDOMAIN); here a list line becomes `address=/domain/0.0.0.0`, so a blocked name ANSWERS 0.0.0.0
+# from the cat's resolver — one lookup tells a loaded list from an unloaded one. (Until now the
+# engine linked the list into /tmp/dnsmasq.d, a directory the stock init never names: unloaded, unseen.)
 #   Multi PRO  (~236k domains: ads, trackers, telemetry, phishing, malware, scams, fakes)
 #   TIF Mini   (~126k domains: live threat-intelligence feeds — malware/phishing/C2)
-# ~363k entries measured ~6 MB RSS in dnsmasq 2.93 on this box (device bench 2026-12-18:
-# 300k entries = 5,816 kB VmRSS vs 1,232 kB baseline). Everything lives under /var/run
-# (= /tmp, RAM): no flash wear. If the live download is missing/old, the small bundled
-# fallback (flash, ~10k sampled threat domains) protects until the download completes.
-# tc-state owns which file dnsmasq loads and restarts dnsmasq only when it changes.
+# ~363k entries: about 20 MB in the blocker (dnsmasq 2.93: 27 MB RSS against 7 MB with no list,
+# measured under qemu-user on the build host 2026-12-21; not determined on the device), and
+# seconds to read on a 580 MHz CPU.
+# Everything lives under /var/run (= /tmp, RAM): no flash wear. If the live download is
+# missing/old, the small bundled fallback (flash, ~10k sampled threat domains) protects until
+# the download completes. tc-state owns which of these the blocker holds (/etc/init.d/tc-dns)
+# and reloads it behind the resolver's back when it changes.
 #
 # Usage: tc-blocklist update     (cron 04:37 and on demand by tc-state)
 #        tc-blocklist fallback   (materialize the bundled fallback list into RAM)
@@ -24,6 +29,11 @@ TIF_URL='https://cdn.jsdelivr.net/gh/hagezi/dns-blocklists@latest/dnsmasq/tif.mi
 TIF_URL2='https://raw.githubusercontent.com/hagezi/dns-blocklists/main/dnsmasq/tif.mini.txt'
 MIN_PRO=50000
 MIN_TIF=30000
+HEADER="# Travel Cat blocklist — a blocked name answers 0.0.0.0 (address=/domain/0.0.0.0)"
+
+as_answers() {   # a validated list (`local=/domain/` lines) as the blocker reads it: one address record a line
+	sed -n 's|^local=/\([A-Za-z0-9._-]*\)/$|address=/\1/0.0.0.0|p' "$1"
+}
 
 log() { logger -t tc-blocklist "$*" 2>/dev/null || true; }
 
@@ -107,25 +117,27 @@ update)
 		tif_n=0
 		log "warning: TIF Mini unavailable, keeping Multi PRO only"
 	}
-	cp "$RUN/blocklist.pro.new" "$RUN/blocklist.combined.new"
-	if [ "$tif_n" -gt 0 ] 2>/dev/null; then
-		cat "$RUN/blocklist.tif.new" >> "$RUN/blocklist.combined.new"
-	fi
+	{
+		printf '%s\n' "$HEADER"
+		as_answers "$RUN/blocklist.pro.new"
+		if [ "$tif_n" -gt 0 ] 2>/dev/null; then as_answers "$RUN/blocklist.tif.new"; fi
+	} > "$RUN/blocklist.combined.new"
 	total=$((pro_n + tif_n))
 	mv -f "$RUN/blocklist.combined.new" "$LIVE"
 	printf '%s\n' "$total" > "$ENTRIES"
 	STATUS_DONE=1
 	block_status_write 0 "$(date +%s)" ""
-	touch "$RUN/blocklist.new"   # flag: tc-state relinks and restarts dnsmasq
+	touch "$RUN/blocklist.new"   # flag: tc-state relinks the list and reloads the blocker
 	log "updated: $total domains (pro=$pro_n tif=$tif_n)"
 	;;
 fallback)
 	[ -s "$FALLBACK_GZ" ] || { log "no bundled fallback list"; exit 1; }
 	[ -d "$RUN" ] || mkdir -p "$RUN"
 	tmp=$RUN/blocklist.fallback.new
-	gzip -dc "$FALLBACK_GZ" > "$tmp" 2>/dev/null || { rm -f "$tmp"; exit 1; }
+	{ printf '%s\n' "$HEADER"; gzip -dc "$FALLBACK_GZ" 2>/dev/null | sed -n 's|^local=/\([A-Za-z0-9._-]*\)/$|address=/\1/0.0.0.0|p'; } > "$tmp"
+	[ -s "$tmp" ] && [ "$(grep -c '^address=/' "$tmp")" -gt 0 ] || { rm -f "$tmp"; log "no bundled fallback list"; exit 1; }
 	mv -f "$tmp" "$RUN/blocklist.fallback"
-	grep -c '^local=/' "$RUN/blocklist.fallback" > "$RUN/blocklist.fallback.entries" 2>/dev/null ||
+	grep -c '^address=/' "$RUN/blocklist.fallback" > "$RUN/blocklist.fallback.entries" 2>/dev/null ||
 		echo 0 > "$RUN/blocklist.fallback.entries"
 	;;
 *)

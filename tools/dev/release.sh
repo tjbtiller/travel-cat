@@ -7,12 +7,16 @@
 #               them exactly once (build/proof/<build-id>.json). Stops there.
 # publish     : requires that receipt (publish-ota.sh verifies the images on disk still hash-
 #               match it and never re-runs suites) -> GitHub snapshot through
-#               ~/tools/travelcat-gh-push.sh (SNAPSHOT COMMITS ONLY) -> flash both routers by
-#               API through cat.sh, unit B first then unit A -> summary.
+#               ~/tools/travelcat-gh-push.sh (SNAPSHOT COMMITS ONLY) -> the flash leg by API through
+#               cat.sh (tools/dev/flash-unit.sh, flash_both): unit B first, unit A only once B is
+#               green, this PC's Wi-Fi back on unit B -> summary.
 # no argument : both, in sequence.
 #
 # The stop between the two is where a lane waits on another lane's on-unit proof of the built
 # image: nothing is published until someone runs `publish`.
+#
+# A red unit B ends the leg: unit A is not flashed (release.sh once went on to the second cat after
+# the first had failed on the same image; its red was only counted at the end).
 #
 # Per unit (unit B, then unit A — tools/dev/flash-unit.sh, every request through cat.sh): the TV
 # bundle brought to the store's current (extras.install when it is installed but behind), the followed
@@ -112,9 +116,7 @@ echo "== GitHub snapshot"
 
 # ---- the flash: unit B, then unit A -------------------------------------------------------------------------------
 . tools/dev/flash-unit.sh
-flash_unit B "$bid" || FLASH_RED=1
-flash_unit A "$bid" || FLASH_RED=1
-pc_home_B || FLASH_RED=1
+flash_both "$bid" || FLASH_RED=1   # unit B, then unit A only once B is green, then this PC back on unit B
 
 cat <<EOF
 
@@ -122,8 +124,8 @@ cat <<EOF
    build $bid (Travel Cat $version), channel $channel, tip $tip
    proof: $receipt ($(jq -r '.checks | length' "$receipt") checks, $(jq -r '.proof_seconds // "?"' "$receipt")s) — consumed, suites NOT re-run
    github: snapshot only (development history stayed local)
-   units: B then A — TV bundle current, restart by API, install by API (one retry after a memory refusal),
-          the channel list back, then every check; each red is named above by unit and check
+   units: B then A (A only once B is green) — TV bundle current, restart by API, install by API (one retry after
+          a memory refusal), the channel list back, then every check; each red is named above by unit and check
 EOF
 [ "${FLASH_RED:-0}" = 0 ] || die "RED — at least one unit or check is red (see the RED lines above)"
 ) 8>&-

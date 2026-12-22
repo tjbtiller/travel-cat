@@ -1,0 +1,52 @@
+#!/bin/sh /etc/rc.common
+# tc-dns — what stands behind the router's resolver (/usr/bin/tc-state writes what they read).
+# The resolver itself is the stock dnsmasq on :53 (travel.cat, the https name, the probe pins, the
+# cache, DHCP). It starts once per boot and is never restarted: a restart is seconds in which
+# travel.cat does not answer. So whatever used to change its configuration now changes in one of
+# these instead, all on loopback (docs/DESIGN.md §3):
+#   blocker   :5300  dnsmasq holding the blocklist in a conf-dir. A conf-dir is read at start only, so
+#                   a new list is a restart of THIS process — the engine routes the resolver round it
+#                   meanwhile, and public names never notice.
+#   selector  :5301  dnsmasq with one forwarder from its servers file, re-read on SIGHUP: the DoH proxy,
+#                   or the forwarder. The engine swaps it whole.
+#   forwarder :5302  dnsmasq with nothing but netifd's resolv.conf.auto: the network's own DNS servers,
+#                   followed by dnsmasq itself as it always did — engine or no engine.
+#   doh       :5353  https-dns-proxy, one instance, its endpoint in /var/run/travelcat/dns-doh.conf,
+#                   there only while the engine wants the proxy. The package's own init script never
+#                   runs on this cat: it rewrites dnsmasq's forwarders in uci and restarts dnsmasq.
+# START=19: with dnsmasq (S19dnsmasq sorts first), so the chain is up before a client can ask.
+# shellcheck disable=SC2034  # START/STOP are read by /etc/rc.common
+START=19
+STOP=10
+USE_PROCD=1
+
+dnsmasq_helper() {   # <instance> <config>: a dnsmasq of our own, with respawn, its log on stderr
+	procd_open_instance "$1"
+	procd_set_param command /usr/sbin/dnsmasq -k -C "$2"
+	procd_set_param respawn
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+start_service() {   # [instance]: that one alone (rc.common then adds it to the running service)
+	local which=${1:-} url boot
+	mkdir -p /var/run/travelcat/dns-block.d /tmp/resolv.conf.d
+	case "${which:-all}" in all|blocker) dnsmasq_helper blocker /etc/travelcat/dns/blocker.conf ;; esac
+	case "${which:-all}" in all|selector) dnsmasq_helper selector /etc/travelcat/dns/selector.conf ;; esac
+	case "${which:-all}" in all|forwarder) dnsmasq_helper forwarder /etc/travelcat/dns/forwarder.conf ;; esac
+	case "${which:-all}" in
+	all|doh)
+		[ -s /var/run/travelcat/dns-doh.conf ] || return 0   # the engine asks for the proxy by writing this file
+		IFS='|' read -r url boot < /var/run/travelcat/dns-doh.conf
+		procd_open_instance doh
+		procd_set_param command /usr/sbin/https-dns-proxy -r "$url" -b "$boot" -a 127.0.0.1 -p 5353 -u nobody -g nogroup
+		procd_set_param respawn
+		procd_set_param stderr 1
+		procd_close_instance ;;
+	esac
+	return 0
+}
+
+reload_service() {   # reload [selector|blocker|forwarder]: SIGHUP — the helper keeps its port bound while it re-reads
+	procd_send_signal tc-dns "${1:-*}" HUP
+}

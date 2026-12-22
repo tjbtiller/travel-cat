@@ -506,10 +506,51 @@ pc_home_B() {   # after unit A: this PC's Wi-Fi is back on unit B, asserted
     echo "== RED — unit B: this PC's Wi-Fi is not on unit B after unit A (cat.sh could not attach and assert it)"; return 1
   fi
 }
+flash_both() {   # <build-id>: the release's flash leg — unit B, then unit A ONLY once B is green, then this PC back on unit B
+  local rc=0
+  if ! flash_unit B "$1"; then
+    # release.sh used to go on to unit A whatever unit B had done (a red B was only counted at the end):
+    # the second cat was flashed after a first one had just failed on the same image
+    echo "   unit A is not flashed: unit B is red — a red unit stops the leg, and nothing else changes"
+    pc_home_B || true
+    return 1
+  fi
+  flash_unit A "$1" || rc=1
+  pc_home_B || rc=1
+  return $rc
+}
 
 # ---- the selftest ------------------------------------------------------------------------------------------
+flash_leg_selftest() {   # cases 20–21, called from flash_unit_selftest: its stand-in, its call log and its fail count are the caller's
+  local out rc
+  # 20. the release's leg: a red unit B means unit A is not flashed, and this PC's Wi-Fi is still back on unit B
+  reset; touch "$B/wrong-after-reboot"
+  out=$(env $common bash -c 'set -euo pipefail; . tools/dev/flash-unit.sh; flash_both 202612211747' 2>&1); rc=$?
+  [ $rc != 0 ] && grep -q 'RED — unit B: restart' <<<"$out" && grep -q 'unit A is not flashed: unit B is red' <<<"$out" \
+    && [ "$(count '^A[[:blank:]]')" = 0 ] && [ "$(tail -1 "$T/stub/calls" | cut -f1,2 | tr '\t' ' ')" = "B op state" ] && [ ! -e "$T/stub/leak" ] \
+    && [ "$(awk '$1 == "uuid-A1" {print $3}' "$T/stub/nmprofs")" = yes ]
+  check $? "the release's leg: a red unit B means unit A is not flashed, and this PC's Wi-Fi is still back on unit B"
+
+  # 21. …and a green unit B is followed by unit A
+  reset; out=$(env $common bash -c 'set -euo pipefail; . tools/dev/flash-unit.sh; flash_both 202612211747' 2>&1); rc=$?
+  [ $rc = 0 ] && ! grep -q 'RED —' <<<"$out" && [ "$(count '^B[[:blank:]]op ota\.install')" = 1 ] && [ "$(count '^A[[:blank:]]op ota\.install')" = 1 ] \
+    && order '^B[[:blank:]]op ota\.install' '^A[[:blank:]]op ota\.install' \
+    && [ "$(tail -1 "$T/stub/calls" | cut -f1,2 | tr '\t' ' ')" = "B op state" ] && [ ! -e "$T/stub/leak" ]
+  check $? "the release's leg: a green unit B is followed by unit A, then this PC's Wi-Fi is back on unit B"
+}
 flash_unit_selftest() {   # the whole step against a stand-in unit: no router, no NetworkManager, no browser
-  local T fail=0
+  local T fail=0 fn_missing body f n_fn
+  # 0. every function the step's own body names at column 0 is defined now that the file is sourced (the body ends
+  #    at the selftest section: below it, column-0 definitions belong to the stand-in's embedded scripts). One
+  #    unbalanced quote in ONE definition once swallowed the three definitions after it, bash -n stayed green, and
+  #    the helpers were "command not found" at run time (2026-12-22). Named by the file, asked of the shell.
+  body=$(sed -n '1,/^# ---- the selftest/p' "${BASH_SOURCE[0]}"); fn_missing=""
+  for f in $(grep -o -E '^[a-z_][a-z0-9_]*\(\) \{' <<<"$body" | sed 's/() {//' | sort -u); do
+    declare -F "$f" >/dev/null || fn_missing="$fn_missing$f "
+  done
+  n_fn=$(grep -c -E '^[a-z_][a-z0-9_]*\(\) \{' <<<"$body")
+  if [ -z "$fn_missing" ]; then echo "flash-unit --selftest: PASS every function the step's body names is defined ($n_fn)"
+  else echo "flash-unit --selftest: RED — named by the file, not defined in the shell: $fn_missing" >&2; fail=1; fi
   T=$(mktemp -d); trap '[ "${TC_FLASH_KEEP:-0}" = 1 ] || rm -rf "$T"' EXIT
   mkdir -p "$T/bin"
   # the stand-in for cat.sh: answers from files under $STUB/<unit>/, records every call in $STUB/calls. A
@@ -799,7 +840,9 @@ STUB
   reset; out=$(env $common bash -c 'set -euo pipefail; . tools/dev/flash-unit.sh; flash_unit A 202612211747' 2>&1); rc=$?
   [ $rc = 0 ] && [ "$(count '^autoconnect')" = 0 ] && [ "$(grep -c . "$T/stub/nmprofs")" = 3 ]
   check $? "unit A's leg holds nothing: the PC's profiles are touched in unit B's leg only"
-  [ $fail = 0 ] && echo "flash-unit --selftest: green — dry run, extras.install for a bundle behind the store, scan while away, one retry after a memory refusal, fail-closed on the wrong unit, red by name for no TLS key, DNS and the Channels tab; a young boot's reboot rule and its restarting resolver waited out; an unreachable check asked again; unit A's networks held off auto-join for unit B's leg"
+
+  flash_leg_selftest   # cases 20–21: the release's leg, on this stand-in
+  [ $fail = 0 ] && echo "flash-unit --selftest: green — dry run, extras.install for a bundle behind the store, scan while away, one retry after a memory refusal, fail-closed on the wrong unit, red by name for no TLS key, DNS and the Channels tab; a young boot's reboot rule and its restarting resolver waited out; an unreachable check asked again; unit A's networks held off auto-join for unit B's leg; the release's leg stops at a red unit"
   return $fail
 }
 

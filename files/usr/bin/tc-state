@@ -28,7 +28,10 @@ TICK=${TC_TICK:-2}                  # seconds between passes; state.json is rewr
 JOIN_TIMEOUT=${TC_JOIN_TIMEOUT:-40} # seconds a user-requested join may take before fallback to travelmate
 OVERLAY_REBOOT_AFTER=${TC_OVERLAY_REBOOT_AFTER:-90}  # extroot yanked: grace before self-heal reboot
 OVERLAY_UI_IDLE=${TC_OVERLAY_UI_IDLE:-900}           # app used in the last 15 min: keep banner, wait for idle before restarting
-DNS_TICK=${TC_DNS_TICK:-1}          # DNS worker loop (its own process: proxy/dnsmasq restarts take ~15 s)
+DNS_TICK=${TC_DNS_TICK:-1}          # DNS worker loop (its own process: the proxy's start and a blocker load take seconds)
+DNS_LISTEN_WAIT=${TC_DNS_LISTEN_WAIT:-15}   # seconds the DoH proxy gets to bind its port after its start
+BLOCK_WAIT=${TC_BLOCK_WAIT:-240}    # seconds the blocker gets to come up with a list (365k lines on a 580 MHz CPU)
+BLOCK_RETRY=${TC_BLOCK_RETRY:-60}   # seconds before the blocker is asked again after it did not come up
 PROBE_EVERY=${TC_PROBE_EVERY:-60}   # captive probe while ASSOCIATED/ONLINE; every pass while PORTAL
 DOH_EVERY=${TC_DOH_EVERY:-60}       # DoH watchdog while ONLINE
 SCAN_CACHE=${TC_SCAN_CACHE:-60}     # picker scans run ONLY on request (network.scan); results this fresh are reused
@@ -47,9 +50,31 @@ PORTAL_ANSWERS=$RUN/portal                    # what /www/<probe> leads to: tmpf
 PORTAL_PAGE=/usr/lib/travelcat/portal.html    # the one answer, served at every probe path (as index.html)
 DOH_PORT=5353
 DOH_QUERY='AAABAAABAAAAAAAAB2V4YW1wbGUDY29tAAABAAE'           # example.com A, RFC 8484 GET
-DNSMASQ='dhcp.@dnsmasq[0]'
-# one https-dns-proxy instance: the active profile, on 127.0.0.1:$DOH_PORT (DESIGN §3)
-DOHCFG=https-dns-proxy.travelcat
+DNSMASQ='dhcp.@dnsmasq[0]'    # the resolver's uci section: the engine writes it once, to take forwarders out of it
+# The resolver chain (DESIGN §3). dnsmasq on :53 is the resolver every client talks to; it starts
+# once per boot and is never restarted, because a restart is seconds during which travel.cat
+# itself does not answer. Everything that changes at runtime is a file a reload (SIGHUP — the
+# listener stays bound) re-reads, or a helper's own start — never the resolver's. One process,
+# one job, all on loopback (/etc/init.d/tc-dns; /etc/init.d/travelcat-identity lays the files down
+# before anything reads them):
+#   dnsmasq   :53    travel.cat, the https name, the probe pins, the cache, DHCP. ONE forwarder, from
+#                    $MAIN_SERVERS: the blocker while a list protects, else the selector
+#   blocker   :5300  the blocklist, a conf-dir (read at start only): a new list restarts THIS
+#                    process, while the resolver goes round it
+#   selector  :5301  where public names go next: the DoH proxy, or the forwarder ($SELECTOR_SERVERS,
+#                    swapped whole in one reload: never a moment without an upstream)
+#   forwarder :5302  the network's own DNS: netifd's resolv.conf.auto, followed by dnsmasq itself
+#   doh       :5353  https-dns-proxy, one instance, the active profile; only while the cat is ONLINE
+MAIN_SERVERS=$RUN/dns-main.servers
+SELECTOR_SERVERS=$RUN/dns-selector.servers
+DOH_FILE=$RUN/dns-doh.conf            # "<resolver url>|<bootstrap servers>": the endpoint the proxy instance runs
+BLOCK_DIR=$RUN/dns-block.d            # the blocker's conf-dir: one link, travelcat-block, or none
+PINS=/tmp/hosts/travelcat-signpost   # /tmp/hosts is dnsmasq's additional-hosts directory
+FORWARDER_PORT=5302 SELECTOR_PORT=5301 BLOCKER_PORT=5300
+VIA_BLOCKER='server=127.0.0.1#5300'
+VIA_SELECTOR='server=127.0.0.1#5301'
+VIA_DOH='server=127.0.0.1#5353'
+VIA_FORWARDER='server=127.0.0.1#5302'
 NL='
 '
 
@@ -73,7 +98,7 @@ scan_at=0 obs_last="" obs_assoc=0 obs_ipv4=0 obs_ssid="" upd_running=0
 joining="" join_at=0 tm_stopped=0 dns_worker_pid="" overlay_bad_since=0
 LED="" LED_ON=255 led_cur="" blink_pid=""
 # trust + DNS blocklist (DESIGN §4): protection = strict | lenient | paused
-uplink_trusted="" protection=paused block_source=off block_entries=0 dns_dirty=0
+uplink_trusted="" protection=paused block_source=off block_entries=0
 portal_pins_on=""                      # the DNS worker's own: whether the signpost pins are in dnsmasq now
 block_updated=0 block_busy=0 block_error=""
 # AP security (user's own Wi-Fi password; the key never leaves /etc/config/wireless) + physical admin grant
@@ -197,112 +222,204 @@ EOF
 }
 
 # ---- DNS enforcement ------------------------------------------------------------------------------------
-dnsmasq_apply() {   # $1 = noresolv ('' or 1), $2 = forwarders; both empty = DHCP-learned DNS (resolvfile)
-	uci -q delete "$DNSMASQ".noresolv
-	uci -q delete "$DNSMASQ".server
-	[ -z "$1" ] || uci set "$DNSMASQ".noresolv="$1"
-	local s
-	# shellcheck disable=SC2086   # one forwarder per word: the splitting is the point
-	for s in $2; do uci add_list "$DNSMASQ".server="$s"; done
-	uci commit dhcp
-	# Bench 2026-12-18: on first boot after flashing, `reload` left dnsmasq serving its
-	# pre-address config (dig travel.cat -> REFUSED until a manual restart). restart re-execs
-	# dnsmasq from the regenerated CONFIGFILE so committed records always take effect.
-	/etc/init.d/dnsmasq restart >/dev/null 2>&1
+dns_reload() {   # $1 = main | selector: SIGHUP — the listener stays bound and answers while it re-reads its files
+	case $1 in
+	main) /etc/init.d/dnsmasq reload >/dev/null 2>&1; dns_dirty=0 ;;   # a reload empties the cache: whatever was stale is gone
+	*) /etc/init.d/tc-dns reload "$1" >/dev/null 2>&1 ;;
+	esac
+}
+dns_stale() { dns_dirty=1; }   # what the resolver has learned no longer holds (another state, another path): it must forget
+dns_forget() {   # once a pass that marked the resolver's knowledge stale — and once only: a pass where the state and the
+	if [ "$dns_dirty" = 1 ]; then   # path both changed empties the cache once. A reload the pass already made (the pins,
+		dns_dirty=0   # the route) emptied it. A captive portal's DNS answers with its own page until the user has signed
+		dns_reload main   # in; cached, that would keep sending the LAN there for the answers' TTLs after the cat is online.
+		log "the resolver forgets the answers of the path it left"
+	fi
+}                   # The listener stays bound throughout: never a restart, whose gap the LAN would notice.
+dns_listening() {   # $1 = port: something is bound on 127.0.0.1:<port> (UDP or TCP), as /proc/net says
+	local hex
+	hex=$(printf '%04X' "$1")
+	grep -qi ": 0100007F:$hex " /proc/net/udp /proc/net/tcp 2>/dev/null
+}
+dns_file() {   # $1 = file, $2 = contents: written whole or not at all (a reader never sees it half-written)
+	printf '%s\n' "$2" > "$1.tmp" && mv -f "$1.tmp" "$1"
+}
+dns_main_route() {   # $1 = blocker | direct: the resolver's one forwarder, through the blocker or round it
+	[ "$1" = "$block_via" ] && return 0
+	case $1 in
+	blocker) dns_file "$MAIN_SERVERS" "$VIA_BLOCKER" ;;
+	*) dns_file "$MAIN_SERVERS" "$VIA_SELECTOR" ;;
+	esac
+	dns_reload main
+	block_via=$1
+}
+dns_select() {   # $1 = doh | dhcp: where the selector sends public names next — one line, one reload, and the resolver forgets
+	local want
+	case $1 in doh) want=$VIA_DOH ;; *) want=$VIA_FORWARDER ;; esac
+	[ "$(cat "$SELECTOR_SERVERS" 2>/dev/null)" = "$want" ] && return 0   # the same line again: a new proxy behind it is none of the selector's
+	dns_file "$SELECTOR_SERVERS" "$want"
+	dns_reload selector
+	dns_stale
+}
+dns_wait_listen() {   # $1 = port, $2 = seconds: until something is bound there (the proxy listens, the blocker is up)
+	local i=0
+	while [ "$i" -lt "$2" ]; do
+		dns_listening "$1" && return 0
+		i=$((i + 1))
+		sleep 1
+	done
+	dns_listening "$1"
+}
+dns_wait_gone() {   # $1 = port, $2 = seconds: until nothing is bound there any more (a stopped instance)
+	local i=0
+	while [ "$i" -lt "$2" ]; do
+		dns_listening "$1" || return 0
+		i=$((i + 1))
+		sleep 1
+	done
+	dns_listening "$1" && return 1
+	return 0
 }
 
-doh_start() {   # $1 = profile. Same command again is a no-op, a changed endpoint restarts the instance.
-	local info url boot
+doh_start() {   # $1 = profile. The proxy is tc-dns's `doh` instance, run from $DOH_FILE: the same endpoint
+	local info url boot want was=0   # again is a no-op, a changed one restarts the instance.
 	info=$(profile_info "$1")
 	url=${info%%|*} boot=${info#*|}
-	if [ "$url" != "$(uci -q get $DOHCFG.resolver_url)" ] || [ "$boot" != "$(uci -q get $DOHCFG.bootstrap_dns)" ]; then
-		uci set $DOHCFG=https-dns-proxy
-		uci set $DOHCFG.resolver_url="$url"
-		uci set $DOHCFG.bootstrap_dns="$boot"
-		uci set $DOHCFG.listen_addr=127.0.0.1
-		uci set $DOHCFG.listen_port="$DOH_PORT"
-		uci commit https-dns-proxy
+	want="$url|$boot"
+	dns_listening "$DOH_PORT" && was=1
+	[ "$was" = 1 ] && [ "$(cat "$DOH_FILE" 2>/dev/null)" = "$want" ] && { doh_on=1; return 0; }
+	if [ "$was" = 1 ]; then   # a new endpoint: the old listener goes first, so "listening" later means the new one
+		/etc/init.d/tc-dns stop doh >/dev/null 2>&1
+		dns_wait_gone "$DOH_PORT" "$DNS_LISTEN_WAIT"
 	fi
-	/etc/init.d/https-dns-proxy start >/dev/null 2>&1
+	dns_file "$DOH_FILE" "$want"
+	/etc/init.d/tc-dns start doh >/dev/null 2>&1
 	doh_on=1
 }
 
-doh_stop() {
-	[ "$doh_on" = 1 ] || return 0
-	/etc/init.d/https-dns-proxy stop >/dev/null 2>&1
+doh_stop() {   # the file goes too: a start of the whole service (an engine that comes back) must not raise the proxy
+	if [ "$doh_on" != 1 ]; then [ -e "$DOH_FILE" ] && rm -f "$DOH_FILE"; return 0; fi
+	rm -f "$DOH_FILE"
+	/etc/init.d/tc-dns stop doh >/dev/null 2>&1
 	doh_on=0
 }
 
-portal_pins_present() {   # what dnsmasq serves right now: one marker entry is the whole set's witness
-	case "$(uci -q get "$DNSMASQ".address 2>/dev/null)" in
-	*connectivitycheck.gstatic.com*) return 0 ;;
-	esac
-	return 1
-}
+portal_pins_present() { [ -e "$PINS" ]; }   # the hosts file is what the resolver serves after its next reload
 
 portal_answers_on() { rm -rf "$PORTAL_ANSWERS"; mkdir -p "$PORTAL_ANSWERS" && cp "$PORTAL_PAGE" "$PORTAL_ANSWERS/index.html"; }
 portal_answers_off() { rm -rf "$PORTAL_ANSWERS"; }
 
-portal_pins_assert() {   # the first-run signpost, owned like every other dnsmasq record (worker only).
-	local on=0 h u          # Flips are rare: no uplink + setup not done. A flip is one uci commit and
-	[ "$state" = OFFLINE ] && [ "$(jsonfilter -i "$STATE" -e '@.walkthrough_done' 2>/dev/null)" != true ] && on=1
-	# The pins live in uci and outlive a boot; the answers are tmpfs and do not: with the pins up and no
-	# answer in the docroot (every boot of a cat mid-hand-over), the answers go back before anything else
+portal_pins_assert() {   # the first-run signpost: one additional hosts file (the probes' names -> the cat) in the
+	local on=0 h          # resolver's hosts directory (worker only). Flips are rare: no uplink + setup not
+	[ "$state" = OFFLINE ] && [ "$(jsonfilter -i "$STATE" -e '@.walkthrough_done' 2>/dev/null)" != true ] && on=1   # done. A flip is that file and one reload: never a uci commit, never a restart
+	# The answers are tmpfs and do not outlive a boot: with the pins up and no answer in the docroot (every
+	# boot of a cat mid-hand-over), the answers go back before anything else
 	[ "$portal_pins_on" != 1 ] || [ -e "$PORTAL_ANSWERS" ] || portal_answers_on
 	[ "$on" = "$portal_pins_on" ] && return 0
 	portal_pins_on=$on
 	if [ "$on" = 1 ]; then
 		portal_answers_on   # first: a phone that has a probe hostname resolving to the cat must find its answer
-		for h in $PORTAL_PIN_HOSTS; do
-			u="$DNSMASQ.address=/$h/$PORTAL_PIN_IP"
-			uci -q del_list "$u"
-			uci add_list "$u"
-		done
+		{ for h in $PORTAL_PIN_HOSTS; do echo "$PORTAL_PIN_IP $h"; done; } > "$RUN/signpost.tmp" &&
+			mv -f "$RUN/signpost.tmp" "$PINS"
 		log "portal signpost on: the setup screen opens by itself while there is no uplink"
 	else
-		for h in $PORTAL_PIN_HOSTS; do uci -q del_list "$DNSMASQ.address=/$h/$PORTAL_PIN_IP"; done
+		rm -f "$PINS"
 		log "portal signpost off: the probes pass through"
 	fi
-	uci commit dhcp
-	/etc/init.d/dnsmasq restart >/dev/null 2>&1
-	[ "$on" = 1 ] || portal_answers_off   # last: the hostnames stop resolving here before their answers leave
+	dns_reload main   # the hostnames answer (or stop answering) here
+	[ "$on" = 1 ] || portal_answers_off   # last: before their answers leave
 }
 
-dns_assert() {   # the portal-vs-privacy dance (DESIGN §3.1) and the degraded fallback (§3.2),
-	local want=dhcp   # re-asserted whenever the answer changes
+dns_assert() {   # the portal-vs-privacy dance (DESIGN §3.1) and the degraded fallback (§3.2), on the selector
+	local want=dhcp   # whose one line says where public names go next
 	[ "$state" = ONLINE ] && [ "$profile" != router ] && [ "$degraded" = 0 ] && want="doh:$profile"
-	if [ "$want" = "$dns_cur" ] && [ "$dns_dirty" = 0 ]; then return 0; fi
-	if [ "$want" != "$dns_cur" ]; then
-		case $want in
-		dhcp)
-			dnsmasq_apply '' ''   # DHCP DNS first, then the proxy goes: dnsmasq never points at a dead listener
+	[ "$want" = "$dns_cur" ] && return 0
+	case $want in
+	dhcp)
+		dns_select dhcp
+		dns_cur=dhcp
+		doh_stop
+	;;
+	doh:*)
+		# An encrypted profile is only switched in once its endpoint has answered AND its proxy is
+		# listening: until then the network's DNS carries the selector, which is never pointed at a dead
+		# listener. Otherwise the network's DNS carries on and the chip says so.
+		if doh_ok "$profile" && doh_start "$profile" && dns_wait_listen "$DOH_PORT" "$DNS_LISTEN_WAIT"; then
+			dns_select doh
+			dns_cur=$want
+		else
+			degraded=1 doh_fail=0 doh_ok=0
 			doh_stop
-		;;
-		doh:*)
-			# An encrypted profile is only switched in once its endpoint has answered; otherwise the
-			# network's DNS carries on and the chip says so.
-			if doh_ok "$profile"; then
-				doh_start "$profile"
-				dnsmasq_apply 1 "127.0.0.1#$DOH_PORT"
-			else
-				degraded=1 doh_fail=0 doh_ok=0
-				log "private DNS unreachable: using the network's DNS"
-				want=dhcp
-				dnsmasq_apply '' ''
-				doh_stop
-			fi
-			doh_at=$UP
-		;;
-		esac
-		dns_cur=$want
-	else
-		# forwarders unchanged; only the blocklist link changed — restart dnsmasq once
-		case $want in
-		dhcp) dnsmasq_apply '' '' ;;
-		doh:*) dnsmasq_apply 1 "127.0.0.1#$DOH_PORT" ;;
-		esac
+			log "private DNS unreachable: using the network's DNS"
+			[ "$dns_cur" = dhcp ] || dns_assert   # out of DoH, the same step
+		fi
+		doh_at=$UP
+	;;
+	esac
+}
+
+dns_sock_ino() {   # $1 = port: the inode of what is bound on 127.0.0.1:<port> (UDP), if anything is. A start is
+	awk -v p="$(printf '0100007F:%04X' "$1")" '$2 == p && $4 == "07" { print $10; exit }' /proc/net/udp 2>/dev/null   # proven by a NEW inode
+}                   # — not by a listener: the one the restart is replacing may still be there a moment after it.
+block_enforce() {   # $1 = <off|fallback|live>:<the list file's stamp> as the main loop asks for it. Any change is the
+	local want=${1%%:*} src="" ino   # blocker's to make — another mode, or the same mode with another list file — never the resolver's (worker only)
+	# The route follows what is up. The resolver goes through the blocker only on a pass that finds it
+	# listening — never because it was asked for — so a blocker that does not start leaves public names
+	# answering, unblocked, instead of nowhere. And the worker never waits on it: a start is issued, and the
+	# next passes look. (It waited BLOCK_WAIT inside a pass, once per failed start: a portal pause or a
+	# proxy restart queued behind it for minutes.)
+	# The blocker is a process like any other: if it died while the resolver goes through it, round it at once.
+	# It is asked for again at once if it served a while — and on the backoff if it fell within moments of
+	# coming up: a list or a box that will not keep it up must not be restarted every pass.
+	if [ "$block_via" = blocker ] && ! dns_listening "$BLOCKER_PORT"; then
+		dns_main_route direct
+		block_cur=""
+		if [ $((UP - block_up)) -lt "$BLOCK_RETRY" ]; then block_hold=$UP; else block_hold=0; fi
+		log "blocklist: the blocker is gone — round it until it is back"
 	fi
-	dns_dirty=0
+	[ -n "$1" ] || return 0
+	if [ "$1" = "$block_asked" ]; then   # the request the blocker already answers, or is loading, or last failed
+		[ "$block_cur" = "$want" ] && return 0
+		if [ "$block_asked_at" -gt 0 ]; then   # a start is in flight
+			if dns_listening "$BLOCKER_PORT" && [ "$(dns_sock_ino "$BLOCKER_PORT")" != "$block_ino" ]; then
+				block_cur=$want block_asked_at=0 block_up=$UP
+				dns_file "$RUN/block.applied" "$1"   # what the blocker holds: an engine that comes back asks for none of it again
+				echo "$block_cur" > "$RUN/block.mode"
+				dns_main_route blocker
+				log "blocklist: $want"
+			elif [ $((UP - block_asked_at)) -ge "$BLOCK_WAIT" ]; then   # given up: the resolver stays round it
+				block_asked_at=0 block_hold=$UP
+				echo "" > "$RUN/block.mode"
+				log "blocklist: the blocker did not come up"
+			fi
+			return 0
+		fi
+		[ "$block_hold" -gt 0 ] && [ $((UP - block_hold)) -lt "$BLOCK_RETRY" ] && return 0   # it did not come up: wait before asking again
+	fi
+	block_asked=$1 block_hold=0
+	# While the blocker (re)loads a list the resolver goes round it, and back through it once it answers:
+	# from a client's side the resolver never blinks; for those seconds the cat is simply unblocked.
+	dns_main_route direct
+	rm -f "$BLOCK_DIR/travelcat-block"
+	if [ "$want" != off ]; then
+		[ "$want" = live ] && src=$RUN/blocklist.live || src=$RUN/blocklist.fallback
+		rm -f "$RUN/tc-block.tmp"
+		if ln "$src" "$RUN/tc-block.tmp" 2>/dev/null || cp "$src" "$RUN/tc-block.tmp" 2>/dev/null; then
+			mv -f "$RUN/tc-block.tmp" "$BLOCK_DIR/travelcat-block"
+		else
+			rm -f "$RUN/tc-block.tmp"; want=off   # there is no list file to hold: nothing is claimed
+		fi
+	fi
+	ino=$(dns_sock_ino "$BLOCKER_PORT")   # the listener being replaced, if any: still there a moment after the restart
+	/etc/init.d/tc-dns restart blocker >/dev/null 2>&1
+	if [ "$want" = off ]; then   # nothing is asked of the blocker now: it comes back empty in its own time, the resolver stays round it
+		block_cur=off block_asked_at=0 block_up=$UP
+		dns_file "$RUN/block.applied" "$1"
+		echo off > "$RUN/block.mode"
+		log "blocklist: off"
+		return 0
+	fi
+	block_ino=$ino block_asked_at=$UP
 }
 
 # ---- saved-network trust + DNS blocklist (DESIGN §4) -------------------------------------------------
@@ -371,8 +488,8 @@ block_kick_update() {
 	/usr/bin/tc-blocklist mark-busy >/dev/null 2>&1   # busy shows in the next state before the child starts
 	( /usr/bin/tc-blocklist update ) >/dev/null 2>&1 &
 }
-block_apply() {
-	local want=off cur=off flag=0 src=""
+block_apply() {   # decides WHICH list protects (main loop), and asks the DNS worker for it; what the blocker
+	local want=off src="" stamp=0   # really holds is in block.mode, written by the worker when it is true
 	block_read_status
 	case $protection in
 	strict)
@@ -385,29 +502,18 @@ block_apply() {
 		fi
 	;;
 	esac
-	[ -f "$RUN/block.mode" ] && read -r cur _ < "$RUN/block.mode"
-	[ -f "$RUN/blocklist.new" ] && { flag=1; rm -f "$RUN/blocklist.new"; }
-	if [ "$want" != "$cur" ] || { [ "$want" = live ] && [ "$flag" = 1 ]; }; then
-		mkdir -p /tmp/dnsmasq.d
-		if [ "$want" = off ]; then
-			rm -f /tmp/dnsmasq.d/travelcat-block
-		else
-			if [ "$want" = live ]; then src="$RUN/blocklist.live"; else src="$RUN/blocklist.fallback"; fi
-			rm -f "/tmp/.tc-block.$$"
-			if ln "$src" "/tmp/.tc-block.$$" 2>/dev/null; then
-				mv -f "/tmp/.tc-block.$$" /tmp/dnsmasq.d/travelcat-block
-			else
-				rm -f "/tmp/.tc-block.$$"
-				cp "$src" /tmp/dnsmasq.d/travelcat-block || want=off
-			fi
-			[ "$want" = off ] || chmod 644 /tmp/dnsmasq.d/travelcat-block 2>/dev/null
-		fi
-		echo "$want" > "$RUN/block.mode"
-		dns_dirty=1
-		log "blocklist: $want"
-	fi
-	block_source=$want
+	[ -f "$RUN/blocklist.new" ] && rm -f "$RUN/blocklist.new"
 	case $want in
+	live) src=$RUN/blocklist.live ;;
+	fallback) src=$RUN/blocklist.fallback ;;
+	esac
+	[ -n "$src" ] && stamp=$(date -r "$src" +%s 2>/dev/null)
+	case $stamp in ''|*[!0-9]*) stamp=0 ;; esac   # a new list file (its stamp) is a new request, mode unchanged
+	[ "$want:$stamp" = "$(cat "$RUN/block.want" 2>/dev/null)" ] || dns_file "$RUN/block.want" "$want:$stamp"
+	block_source=""
+	[ -f "$RUN/block.mode" ] && read -r block_source _ < "$RUN/block.mode"
+	case $block_source in live|fallback) ;; *) block_source=off ;; esac
+	case $block_source in
 	live) block_entries=$(cat "$RUN/blocklist.entries" 2>/dev/null) ;;
 	fallback) block_entries=$(cat "$RUN/blocklist.fallback.entries" 2>/dev/null) ;;
 	*) block_entries=0 ;;
@@ -1537,7 +1643,7 @@ enter_state() {   # $1 = the new state
 }
 
 tick() {   # one pass: consume actions, look at the world, decide, publish (DNS is enforced by dns_worker)
-	local new interval probe_now=0 d dirty_after=0
+	local new interval probe_now=0 d
 	command -v vpn_process_pending >/dev/null 2>&1 && vpn_process_pending   # finish previous tick's import
 	drain_actions
 	command -v vpn_mullvad_result >/dev/null 2>&1 && vpn_mullvad_result
@@ -1602,13 +1708,7 @@ tick() {   # one pass: consume actions, look at the world, decide, publish (DNS 
 		fi
 	fi
 	trust_eval
-	block_apply
-	# DNS work stays in dns_worker; signal after state publication so the worker never re-asserts
-	# the previous state's DNS (e.g. DHCP during a PORTAL→ONLINE transition).
-	if [ "$dns_dirty" = 1 ]; then
-		dirty_after=1
-		dns_dirty=0
-	fi
+	block_apply   # asks the DNS worker (block.want) for the list; the worker alone touches the blocker
 	storage_probe
 	media_probe
 	media_sync_apply
@@ -1625,21 +1725,31 @@ tick() {   # one pass: consume actions, look at the world, decide, publish (DNS 
 	led_render
 	publish
 	overlay_watchdog
-	[ "$dirty_after" = 1 ] && : > "$RUN/dns.dirty"
 }
 
-# DNS enforcement runs in its own worker: https-dns-proxy/dnsmasq init scripts can take ~15-20 s,
-# and the main loop must keep draining actions and publishing connectivity state meanwhile.
+# DNS enforcement runs in its own worker: the DoH proxy's start and a blocker load take seconds,
+# and the main loop must keep draining actions and publishing connectivity state meanwhile. The
+# worker's truth is what is on the system — the files the resolver and its helpers read, and who
+# is listening — so a restarted engine (or any engine: the files outlive it) needs no restart to
+# learn what is served.
 dns_worker() {
 	local last_state="" last_profile="" st
-	degraded=0 doh_at=0 doh_fail=0 doh_ok=0 doh_on=0 dns_cur="" dns_dirty=0
-	portal_pins_present && portal_pins_on=1 || portal_pins_on=0   # never restart dnsmasq to learn what it serves
+	degraded=0 doh_at=0 doh_fail=0 doh_ok=0 doh_on=0 dns_dirty=0
+	profile=$(uci -q get travelcat.config.dns_profile)
+	profile_ok "$profile" || profile=adguard
+	case "$(cat "$SELECTOR_SERVERS" 2>/dev/null)" in *'#5353'*) dns_cur="doh:$profile" ;; *) dns_cur=dhcp ;; esac
+	[ "$dns_cur" != "doh:$profile" ] || dns_listening "$DOH_PORT" || dns_cur=""   # pointed at a proxy that is not there: say it all again
+	dns_listening "$DOH_PORT" && doh_on=1
+	portal_pins_present && portal_pins_on=1 || portal_pins_on=0
+	block_cur=$(cat "$RUN/block.mode" 2>/dev/null)
+	case $block_cur in off|fallback|live) dns_listening "$BLOCKER_PORT" || block_cur="" ;; *) block_cur="" ;; esac
+	case "$(cat "$MAIN_SERVERS" 2>/dev/null)" in *#5300*) block_via=blocker ;; *) block_via=direct ;; esac
+	case $block_cur in fallback|live) [ "$block_via" = blocker ] || block_cur="" ;; esac   # an engine that died mid-load
+	block_asked=$(cat "$RUN/block.applied" 2>/dev/null)
+	case $block_cur in '') block_asked="" ;; *) case $block_asked in "$block_cur":*) ;; *) block_asked="" ;; esac ;; esac   # only a request for what the blocker holds counts as asked
+	block_hold=0 block_up=0 block_asked_at=0 block_ino=""   # no start of the blocker is in flight for a worker that is new: what it finds, it asks for
 	while :; do
 		now
-		if [ -f "$RUN/dns.dirty" ]; then
-			rm -f "$RUN/dns.dirty"
-			dns_dirty=1
-		fi
 		st=$(jsonfilter -i "$STATE" -e '@.state' 2>/dev/null)
 		[ -n "$st" ] || st=OFFLINE
 		state=$st
@@ -1648,12 +1758,18 @@ dns_worker() {
 		if [ "$state" != "$last_state" ] || [ "$profile" != "$last_profile" ]; then
 			doh_fail=0 doh_ok=0
 			[ "$state" = ONLINE ] || degraded=0
+			# A new state is a new network's answers (another uplink, a portal in front of it, or gone): what the
+			# resolver learned in the old one is not what this one would say. Not on the first pass of a worker: that
+			# one finds a state, it does not change one.
+			[ -z "$last_state" ] || [ "$state" = "$last_state" ] || dns_stale
 			last_state=$state last_profile=$profile
 		fi
 		[ "$state" = ONLINE ] || degraded=0
 		dns_assert
-		portal_pins_assert
+		portal_pins_assert   # a flip of the pins reloads the resolver: that reload forgets too
+		dns_forget   # and whatever is still stale (a new state, a new path, both), the resolver forgets now — one reload
 		doh_watch
+		block_enforce "$(cat "$RUN/block.want" 2>/dev/null)"   # never waits on the blocker: last in the pass because the link and the restart are its slowest steps
 		d=$(cat "$RUN/dns.degraded" 2>/dev/null || true)
 		if [ "$degraded" != "$d" ]; then
 			printf '%s\n' "$degraded" > "$RUN/dns.degraded.tmp" && mv -f "$RUN/dns.degraded.tmp" "$RUN/dns.degraded"
@@ -1694,20 +1810,39 @@ adopt() {   # once per start: make this engine the only writer there is
 	now; scan_at=0   # the first explicit scan request must not be served from a cache
 	led_find
 	[ -z "$LED" ] || echo none > "$LED/trigger"   # detach whatever the stock led service attached
-	# https-dns-proxy's own init script rewrites dnsmasq's forwarders on start/stop (dhcp_backup,
-	# doh_server). With dnsmasq_config_update empty it never touches dhcp again; its stock
-	# Cloudflare/Google instances give way to the one instance dns_assert writes.
-	/etc/init.d/https-dns-proxy stop >/dev/null 2>&1
-	uci set https-dns-proxy.config.dnsmasq_config_update=''
+	# The https-dns-proxy package's own init script rewrites dnsmasq's forwarders in uci and restarts
+	# dnsmasq whenever it runs, so nothing of it runs on this cat: the image's uci-defaults take its boot
+	# link away and empty its configuration before anything boots (61-travelcat-net), and the proxy is
+	# tc-dns's `doh` instance. A configuration restored from an older cat is put right here — written
+	# only where it is wrong, so an engine start changes nothing on a cat that is already right.
+	[ "$(uci -q show https-dns-proxy.config.dnsmasq_config_update 2>/dev/null)" = "https-dns-proxy.config.dnsmasq_config_update=''" ] ||
+		uci set https-dns-proxy.config.dnsmasq_config_update=''
 	while [ -n "$(uci -q get https-dns-proxy.@https-dns-proxy[0])" ]; do
 		uci -q delete https-dns-proxy.@https-dns-proxy[0]
 	done
-	uci commit https-dns-proxy
-	/etc/init.d/https-dns-proxy disable >/dev/null 2>&1
-	uci -q delete "$DNSMASQ".doh_server
-	uci -q delete "$DNSMASQ".doh_backup_server
-	uci -q delete "$DNSMASQ".doh_backup_noresolv
-	uci commit dhcp
+	uci -q changes https-dns-proxy 2>/dev/null | grep -q . && uci commit https-dns-proxy
+	/etc/init.d/https-dns-proxy enabled 2>/dev/null && /etc/init.d/https-dns-proxy disable >/dev/null 2>&1
+	# The resolver's forwarders live in files now (the servers file the DNS worker writes, the DoH
+	# proxy the worker starts). Forwarders an earlier engine or the DoH package left in uci would be
+	# served instead, and every later change to them a restart of the resolver: once, if ever.
+	# The cat's own names are answered in both families, here (DESIGN §3): a configuration restored from an earlier
+	# release has no address_as_local, and its AAAA question would be forwarded again.
+	if [ "$(uci -q get "$DNSMASQ".noresolv)" != 1 ] || [ -z "$(uci -q get "$DNSMASQ".serversfile)" ] ||
+		[ -n "$(uci -q get "$DNSMASQ".server 2>/dev/null)" ] || [ -n "$(uci -q get "$DNSMASQ".doh_server 2>/dev/null)" ] ||
+		[ "$(uci -q get "$DNSMASQ".address_as_local)" != 1 ]; then
+		uci set "$DNSMASQ".noresolv='1'
+		uci set "$DNSMASQ".serversfile="$MAIN_SERVERS"
+		uci set "$DNSMASQ".address_as_local='1'
+		uci -q delete "$DNSMASQ".server
+		uci -q delete "$DNSMASQ".doh_server
+		uci -q delete "$DNSMASQ".doh_backup_server
+		uci -q delete "$DNSMASQ".doh_backup_noresolv
+		uci commit dhcp
+		log "resolver forwarders were in uci (an earlier release): moved to the engine's files — one restart"
+	fi
+	# what stands behind the resolver (/etc/init.d/tc-dns): running from boot; a start
+	# is idempotent under procd, and brings back one that is not running
+	/etc/init.d/tc-dns start >/dev/null 2>&1
 }
 
 case "${1:-}" in
@@ -1722,7 +1857,6 @@ drain)
 	trap 'exit 0' TERM INT HUP
 	adopt
 	log "engine started"
-	rm -f "$RUN/dns.dirty"   # first tick re-asserts the blocklist link and marks it if needed
 	tick   # publish the first truth before the DNS worker reads it (no stale-state race)
 	rm -f "$RUN/dns.degraded"
 	dns_worker &

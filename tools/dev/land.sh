@@ -34,6 +34,9 @@ cd "$(dirname "$0")/../.."
 
 FREE_RE='^(docs/|docs-private/|README|AGENTS|\.gitignore|VERSION|tools/dev/|tools/[^/]+\.sh$)'
 diff_files() { git diff --name-only feat/open-wifi..."$1"; }   # from the merge-base: only THIS branch's changes
+red_names() {   # a suite's failing checks BY NAME, bounded: "  FAIL <check>: …" / "not ok <n> — <check>" lines
+  printf '%s\n' "$1" | grep -E '^[[:space:]]*(FAIL|not ok|✗)([[:space:]]|$)' | cut -c1-240 | head -n 8 || true
+}
 comments_only() {   # a shell file whose every changed line is a comment or blank
   [ -z "$(git diff feat/open-wifi..."$1" -- "$2" | grep -E '^[+-]' | grep -v -E '^(\+\+\+|---)' \
         | grep -v -E '^[+-][[:space:]]*(#|$)' || true)" ]
@@ -83,15 +86,23 @@ case ${1:-} in
       *) echo "land.sh --selftest: RED — tcstate:<scenario> and ota:<scenario> must name the simulator's own scenario" >&2; fail=1 ;; esac
     # a failed suite's alone-rerun (the proof step's, and proof-rerun.sh's one answer): the scenarios a
     # simulator takes, the whole suite for one that does not — a firstboot stage never reaches --stage
-    pr() { tools/dev/proof-rerun.sh "$@"; }
-    [ "$(pr firstboot 'tools/simulate-firstboot.sh all' 'generic (none)')" = "tools/simulate-firstboot.sh all" ] \
-      || { echo "land.sh --selftest: RED — a red firstboot stage must rerun the whole suite (its simulator has no --stage)" >&2; fail=1; }
-    [ "$(pr firstboot 'tools/simulate-firstboot.sh all')" = "tools/simulate-firstboot.sh all" ] || { echo "land.sh --selftest: RED — a red firstboot reruns whole" >&2; fail=1; }
-    [ "$(pr tcstate 'tools/simulate-tcstate.sh' connect library)" = "tools/simulate-tcstate.sh connect library" ] \
-      || { echo "land.sh --selftest: RED — a red tcstate reruns its failed scenarios alone" >&2; fail=1; }
-    [ "$(pr ota 'tools/simulate-ota.sh' install)" = "tools/simulate-ota.sh install" ] || { echo "land.sh --selftest: RED — a red ota reruns its failed scenario alone" >&2; fail=1; }
-    [ "$(pr tcstate 'tools/simulate-tcstate.sh')" = "tools/simulate-tcstate.sh" ] || { echo "land.sh --selftest: RED — a suite that named no scenario reruns whole" >&2; fail=1; }
-    [ "$(pr web 'node tools/simulate-web.mjs' x)" = "node tools/simulate-web.mjs" ] || { echo "land.sh --selftest: RED — a suite without scenarios reruns its own command" >&2; fail=1; }
+    # …under the simulator lock, as every other simulator run takes it (the alone-rerun once ran bare)
+    pr() { tools/dev/proof-rerun.sh "$@"; }; L='flock --close -w 3600 /tmp/tc-sim.lock '
+    [ "$(pr firstboot 'tools/simulate-firstboot.sh all' 'generic (none)')" = "${L}tools/simulate-firstboot.sh all" ] \
+      || { echo "land.sh --selftest: RED — a red firstboot stage must rerun the whole suite under the simulator lock (its simulator has no --stage)" >&2; fail=1; }
+    [ "$(pr firstboot 'tools/simulate-firstboot.sh all')" = "${L}tools/simulate-firstboot.sh all" ] || { echo "land.sh --selftest: RED — a red firstboot reruns whole under the simulator lock" >&2; fail=1; }
+    [ "$(pr tcstate 'tools/simulate-tcstate.sh' connect library)" = "${L}tools/simulate-tcstate.sh connect library" ] \
+      || { echo "land.sh --selftest: RED — a red tcstate reruns its failed scenarios alone under the simulator lock" >&2; fail=1; }
+    [ "$(pr ota 'tools/simulate-ota.sh' install)" = "${L}tools/simulate-ota.sh install" ] || { echo "land.sh --selftest: RED — a red ota reruns its failed scenario alone under the simulator lock" >&2; fail=1; }
+    [ "$(pr tcstate 'tools/simulate-tcstate.sh')" = "${L}tools/simulate-tcstate.sh" ] || { echo "land.sh --selftest: RED — a suite that named no scenario reruns whole under the simulator lock" >&2; fail=1; }
+    [ "$(pr web 'node tools/simulate-web.mjs' x)" = "${L}node tools/simulate-web.mjs" ] || { echo "land.sh --selftest: RED — a suite without scenarios reruns its own command under the simulator lock" >&2; fail=1; }
+    # a red suite's failing checks are printed BY NAME: the web suite's are "  FAIL <check>: …" lines above its
+    # JSON summary, which tail -2 never reached — a red landing printed two brace lines and no check (2026-12-21)
+    [ "$(red_names "$(printf '%s\n' '  PASS a' '  FAIL extras offer: count 0, expected 1' '  PASS b' '{"total": 392,' ' "failed": 1}')")" = "  FAIL extras offer: count 0, expected 1" ] \
+      || { echo "land.sh --selftest: RED — a red web check must be printed by name" >&2; fail=1; }
+    [ -z "$(red_names "$(printf '%s\n' '  PASS a' '{"total": 392, "failed": 0}')")" ] || { echo "land.sh --selftest: RED — a green suite prints no failing check" >&2; fail=1; }
+    # the proof's leak sweep, on stand-ins (no simulator): what the matrix left behind is named and ended
+    tools/dev/leak-sweep.sh --selftest || fail=1
     # the failed stages of a suite's output, one per line, spaces kept — and never fatal: a red suite
     # that names no failed RESULT line (the web suite answers with a JSON summary) once ended the proof
     # step under set -e before that suite's rerun and before the next suite ran
@@ -153,6 +164,23 @@ RESULT identity (rom): pass=93 fail=0
     E_OTA='{"name":"ota","rc":0,"pass":296,"fail":0,"seconds":695,"ok":true}'
     E_WEB='{"name":"web","rc":0,"pass":377,"fail":0,"seconds":245,"ok":true}'
     E_E2E='{"name":"e2e","rc":0,"pass":58,"fail":0,"seconds":171,"ok":true}'
+    # …and the proof step's receipt names what the matrix left behind, each by what was done to it and its
+    # command line, while the same entries written BY HAND make the same receipt and touch nothing on the box.
+    # (lk: alive means not a zombie — a child this shell has not reaped yet still answers kill -0)
+    lk() { [ -d "/proc/$1" ] && [ "$(awk '{print $3}' "/proc/$1/stat" 2>/dev/null)" != Z ]; }
+    mkdir -p "$RT/build/leak-selftest"
+    python3 -m http.server 0 --bind 127.0.0.1 --directory "$RT/build/leak-selftest" >/dev/null 2>&1 & LK=$!
+    sleep 0.5
+    pr_entries "$E_FIRSTBOOT" "$E_TCSTATE" "$E_OTA" "$E_WEB" "$E_E2E"; pr generic >/dev/null 2>&1
+    [ "$(jq -c 'has("leaked")' "$RT/build/proof/$RTID.json" 2>/dev/null)" = false ] && lk "$LK" \
+      || { echo "land.sh --selftest: RED — a receipt written by hand sweeps nothing" >&2; fail=1; }
+    pr_entries "$E_FIRSTBOOT" "$E_TCSTATE" "$E_OTA" "$E_WEB" "$E_E2E"
+    ( exec -a "bash tools/build-image.sh" bash -c "tools/dev/proof-receipt.sh '$RT' '$RTID' generic; true" ) >/dev/null 2>&1
+    [ "$(jq -r --arg k "ended $LK (this-checkout" '(.leaked // []) | map(select(startswith($k))) | length' "$RT/build/proof/$RTID.json" 2>/dev/null)" = 1 ] \
+      && ! lk "$LK" \
+      || { echo "land.sh --selftest: RED — the proof step's receipt must name and end what the matrix left behind" >&2; fail=1; }
+    { kill "$LK" 2>/dev/null || true; wait "$LK" 2>/dev/null || true; }   # a stand-in the sweep ended answers wait with 143: no verdict of this test's
+    rm -rf "$RT/build/leak-selftest" "$RT/build/proof/$RTID.json"
     pr_refused() {   # pr_refused <the tool's whole refusal line> <entries…>: no receipt, and the reason named
       pr_entries "${@:2}"
       local out; out=$(pr generic 2>&1); rm -f "$RT/build/proof/.$RTID.body.json.checks"
@@ -294,6 +322,7 @@ run_list() {   # TC_LAND_CHECKS, or the full suite list: one receipt entry per c
     echo "== proving: $spec"
     t_c=$SECONDS; ok=true
     if ! out=$(run_spec "$spec" 2>&1 </dev/null); then ok=false; fi
+    red_names "$out" | sed 's/^/   failing check: /'
     printf '%s\n' "$out" | tail -2
     pass=$(grep -o -E 'pass=[0-9]+' <<<"$out" | tail -1 | grep -o '[0-9]*'); pass=${pass:-$([ "$ok" = true ] && echo 1 || echo 0)}
     fail=$(grep -o -E 'fail=[0-9]+' <<<"$out" | tail -1 | grep -o '[0-9]*'); fail=${fail:-$([ "$ok" = true ] && echo 0 || echo 1)}

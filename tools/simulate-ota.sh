@@ -66,6 +66,7 @@ stage() {   # says why and RETURNS (1): a helper ends a run only through its cal
   extract_rootfs "$IMG" "$B/pristine"   # (which starts from an empty directory)
   mkdir -p "$B/pristine/tc-sim/shims" "$B/pristine/tc-sim/mock"
   cp -a files/. "$B/pristine/"   # what the next build ships in place of the image's copies
+  overlay_links "$B/pristine"   # …with the rc.d links the ImageBuilder makes for a script the image predates (tc-ota, tc-dns)
   # TC_OTA_AS=<commit>: the device runs that commit's updater pair, /usr/bin/tc-ota and its tc-media — the
   # bytes a cat runs (scenario live, docs/OTA.md §10; and the "before" of scenario room)
   for f in tc-ota tc-media; do
@@ -78,7 +79,6 @@ stage() {   # says why and RETURNS (1): a helper ends a run only through its cal
   # the unit's identity is gitignored (whatever the builder baked): read it from the image
   ID_HOST=$(jq -r .hostname "$B/pristine/etc/travelcat/unit.json")
   ID_SSID=$(jq -r .ssid "$B/pristine/etc/travelcat/unit.json")
-  ln -sf ../init.d/tc-ota "$B/pristine/etc/rc.d/S11tc-ota"   # what the ImageBuilder does for an overlay init script
   if [ ! -s "$TC_OTA_KEY" ]; then   # no release key here (another host): a throwaway pair, trusted by this sandbox only
     TC_OTA_KEY=$B/test.sec; export TC_OTA_KEY
     ota_usign -G -p "$B/pristine/etc/travelcat/ota.pubkey" -s "$TC_OTA_KEY" -c "simulate-ota throwaway key" >/dev/null
@@ -946,7 +946,7 @@ EOF
 # ---- what a keep-config upgrade really keeps ---------------------------------------------------------------
 newrom() {   # newrom <build> <pubkey marker>: a fresh ROM with this overlay — the image after an upgrade
   rm -rf "$B/rom"; extract_rootfs "$IMG" "$B/rom"; cp -a files/. "$B/rom/"
-  ln -sf ../init.d/tc-ota "$B/rom/etc/rc.d/S11tc-ota"
+  overlay_links "$B/rom"
   jq ".build_id = $1" "$B/rom/etc/travelcat/version.json" > "$B/v.json"; mv -f "$B/v.json" "$B/rom/etc/travelcat/version.json"
   printf 'untrusted comment: marker\n%s\n' "$2" > "$B/rom/etc/travelcat/ota.pubkey"
   romfs_of "$B/rom"
