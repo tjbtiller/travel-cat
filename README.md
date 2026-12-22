@@ -175,16 +175,16 @@ tarballs are also built as a fallback path.
   health checks trigger automatic rollback of a bad build.
 - Details, channel layout, manifest schema, and release rules: [`docs/OTA.md`](docs/OTA.md).
 
-## Status (2026-12-20)
+## Status (2026-12-21)
 
-- **Images built (build `202612210036`, commit `5252f0d`):** OpenWrt 25.12.6 (`ramips/mt76x8`,
+- **Images built (build `202612220515`, commit `a4c0534`):** OpenWrt 25.12.6 (`ramips/mt76x8`,
   `cudy_tr1200-v1`, kernel 6.12.112), three sysupgrade artifacts per build (one per identity plus
-  generic fallback), 10.75 MiB each (11,272,467 B; the TLS module for the Library's https listener
-  joined the image); checksums and package list are recorded in
-  [`docs/IMAGE-MANIFEST.md`](docs/IMAGE-MANIFEST.md).
-- **Headless proofs green on build `202612210036` (`5252f0d`):** `simulate-firstboot.sh all` GREEN
-  (568), `simulate-tcstate.sh` 824/824, `simulate-ota.sh` 257/257, `simulate-web.mjs` 377/0,
-  `tools/e2e/selftest-abort.sh` 58/0.
+  generic fallback), 10.75 MiB each (11,272,467 B); checksums and package list are recorded in
+  [`docs/IMAGE-MANIFEST.md`](docs/IMAGE-MANIFEST.md). The channel image is the generic one, release
+  `v202612220515`, sha256 `8c1b8d145cd1dc1a604a76b493d524846da073740697dd42bba7858ea6faea10`.
+- **Headless proofs green on build `202612220515` (`a4c0534`), every suite on its first attempt:**
+  `simulate-firstboot.sh all` GREEN (894), `simulate-tcstate.sh` 930/930, `simulate-ota.sh` 308/308,
+  `simulate-web.mjs` 392/0, `tools/e2e/selftest-abort.sh` 58/0.
 - **Bench-verified on TR1200 v1 hardware:** flashing and first-boot flow, factory-reset
   identity re-arm, first-boot `travel.cat` DNS behaviour (fixed by restarting dnsmasq), open-AP
   behaviour, firewall/flow-offload configuration, and blocklist memory usage measurements.

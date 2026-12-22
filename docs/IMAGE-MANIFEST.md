@@ -44,7 +44,23 @@ real gift identity and its identity tar was regenerated — both are **local-onl
 (cable flash from this box only; never a GitHub release asset, OTA channel, extras origin or any
 public URL). The public channel carries the generic image only.
 
-**Current build: 2026-12-20 `feat/open-wifi` @ `5252f0d`, build_id `202612210036`, image stamp
+**Current build: 2026-12-21 `feat/open-wifi` @ `a4c0534`, build_id `202612220515`, image stamp
+commit `a4c0534`** (release `v202612220515`, generic image only; its sha256 as built is
+`8c1b8d145cd1dc1a604a76b493d524846da073740697dd42bba7858ea6faea10`, 11,272,467 B). Brings the
+hand-over onto the public line: at a new home the first-run guide shows again and the saved uplink is
+forgotten (`walkthrough.restart` — "Set up again" in Settings, behind the side-slider grant), a
+WPA3-only home Wi-Fi joins, and on a new network the sign-in page opens by itself: the OS probe paths
+are answered by a page under the one CGI prefix `/cgi-bin`. (Release `v202612212208`, published and
+withdrawn from stable on 2026-12-21, put a second prefix on uhttpd's command line instead, and no CGI
+ran on a real cat; `v202612211747`, published the same day, preceded it.) With it: a missing job flag
+means no job is running, so a restart and "Set up again" work in the first half hour after power-on;
+and there is no LuCI row and no `/luci/` (the dispatcher's source was served there). Proofs on
+`a4c0534`, on these images, every suite on its first attempt: firstboot **894/0** (uhttpd started
+through the image's own init script), tcstate **930/0** (34 scenarios), OTA **308/0**, web **392/0**,
+e2e selftest **58/0**. The unit images and identity tars are **local-only, never public**; this
+manifest refresh is committed after the build stamp, so images do not embed it.
+
+**Previous build: 2026-12-20 `feat/open-wifi` @ `5252f0d`, build_id `202612210036`, image stamp
 commit `5252f0d`** (release `v202612210036`, generic image only). Brings the recipient-experience
 audit onto the public line: the cat's clock runs on US Mountain time (`70-travelcat-migrate` schema 3,
 so the quiet hour and every cron line fall at a real local hour — docs/OTA.md §3.1), a wired `wan`
@@ -60,7 +76,7 @@ the full run under load; the scenario is green alone), OTA **257/257**, web **37
 and identity tars are **local-only, never public**; this manifest refresh is committed after the build
 stamp, so images do not embed it.
 
-**Previous build: 2026-12-20 `feat/open-wifi` @ `4afcb8e`, build_id `202612202009`, image stamp
+**Build before that: 2026-12-20 `feat/open-wifi` @ `4afcb8e`, build_id `202612202009`, image stamp
 commit `4afcb8e`** (release `v202612202009`, generic image only). Adds the overlay guard that
 refuses a build whose owner key list has no `ssh-rsa` line (`fea11a5`), and a `tc-extras` that lists
 a bundle with `tar -tvzf` and refuses any member that is not a regular file or directory before it
@@ -102,18 +118,18 @@ were last run on build `202612191204` (`6f42c56`); the e2e selftest was not re-r
 
 | File | Bytes | sha256 | What it is |
 |---|---|---|---|
-| `travelcat-25.12.6-unit-A-sysupgrade.bin` | 11272467 | `68b54dc3d774f05d42f525f32bdebb1589a7bd698740029eab91a6c302419a55` | **Unit A** — owner gift identity in ROM (untracked `identities/unit-A`), open AP, OTA key + version stamp, key-only root posture (RSA owner SSH key, no password), extroot/Tailscale + Library + music + offline-scan/VHT20 + ux fix + extras client + extras runtime hooks + storage resume/yank self-heal + OTA AP-health fix + `keep_identity` + PWA install-row honesty + shared TLS + extra page hook + Software update row on every tier + extras offers + BTN_0 slider handler + recipient-experience fixes (Mountain clock, wired uplink, TLS media listener, hidden files refused, support contact), re-arms after any reset; **local-only, never public** — cable flash only |
-| `travelcat-25.12.6-unit-B-sysupgrade.bin` | 11272467 | `ab15946338a730e21059345664363a1fbfda9a79f1746b41cd9086a75dc14545` | **Unit B** — owner gift identity in ROM (untracked `identities/unit-B`), open AP, OTA key + version stamp, key-only root posture (RSA owner SSH key, no password), same feature set as Unit A; **local-only, never public** — cable flash only |
-| `travelcat-25.12.6-unit-generic-sysupgrade.bin` | 11272467 | `6831648ab78adb246f024f9a1c96b8a95ce4f860bb52d66ae35c672181ace7e7` | **Channel image** (`v202612210036` release asset) — generic public identity in ROM (`Travel Cat` / `Unit A express` / `unit-a` as `unit.conf` + `identity-override.conf`); a kept or flashed `unit.conf` wins over it, so a cat adopting it by OTA keeps its name; OTA key + version stamp |
+| `travelcat-25.12.6-unit-A-sysupgrade.bin` | 11272467 | `a2074e637490a75e4f51407f4b76b255aafb5912ae1171bc326c0802f3e706f3` | **Unit A** — owner gift identity in ROM (untracked `identities/unit-A`), open AP, OTA key + version stamp, key-only root posture (RSA owner SSH key, no password), extroot/Tailscale + Library + music + offline-scan/VHT20 + ux fix + extras client + extras runtime hooks + storage resume/yank self-heal + OTA AP-health fix + `keep_identity` + PWA install-row honesty + shared TLS + extra page hook + Software update row on every tier + extras offers + BTN_0 slider handler + recipient-experience fixes (Mountain clock, wired uplink, TLS media listener, hidden files refused, support contact), re-arms after any reset; **local-only, never public** — cable flash only |
+| `travelcat-25.12.6-unit-B-sysupgrade.bin` | 11272467 | `5d6d1f09eeec3c4ef6d2fc1007e97d8c4284da7f0ce809900923aaf6b800f352` | **Unit B** — owner gift identity in ROM (untracked `identities/unit-B`), open AP, OTA key + version stamp, key-only root posture (RSA owner SSH key, no password), same feature set as Unit A; **local-only, never public** — cable flash only |
+| `travelcat-25.12.6-unit-generic-sysupgrade.bin` | 11272467 | `8c1b8d145cd1dc1a604a76b493d524846da073740697dd42bba7858ea6faea10` | **Channel image** (`v202612220515` release asset) — generic public identity in ROM (`Travel Cat` / `Unit A express` / `unit-a` as `unit.conf` + `identity-override.conf`); a kept or flashed `unit.conf` wins over it, so a cat adopting it by OTA keeps its name; OTA key + version stamp |
 | `travelcat-identity-A.tar.gz` | 281 | `334338b43adb54673299dd83312908cb16a9b60d37c778532311f3bd246e7aa4` | Identity for `sysupgrade -f` onto the generic image (no PSK, no root_password) |
 | `travelcat-identity-B.tar.gz` | 278 | `3d1079003cc1da1fb558d9d7dfa65db64488aa7bd1cdcba2d52d67d3bb34208c` | same (owner gift identity for unit B) — **local-only, never public** |
 | `travelcat-25.12.6-unit-{A,B,generic}-sysupgrade.manifest` | 6899 | `bc661b2463b50651692accc4b10257d206e3cdccf1eae20835e7f0afc93ecf02` | Full package list, 224 packages, identical for all three |
-| `SHA256SUMS` | 851 | `31967bed369e44402c6420cd225de685acdad071e1e297798723bb8d0abf412a` | machine-checkable copy of the above (all 8 entries `OK` under `sha256sum -c`) |
+| `SHA256SUMS` | 851 | `a414ee46df1529c99a05ee87e8fad8c1d3f387cc3d20eeb4b7226c78fe4c7c40` | machine-checkable copy of the above (all 8 entries `OK` under `sha256sum -c`) |
 
 Baked OTA stamp and key (unit A; B/generic carry the same build_id/commit but no shared identity):
-`/etc/travelcat/version.json` = `{"product":"travel-cat","version":"1.0.0","build_id":202612210036,
-"commit":"5252f0d","openwrt":"25.12.6","target":"ramips/mt76x8","profile":"cudy_tr1200-v1",
-"date":"2026-12-21T00:36:03Z"}` (220 B; B stamp date `00:36:40Z`, generic `00:37:13Z`);
+`/etc/travelcat/version.json` = `{"product":"travel-cat","version":"1.0.0","build_id":202612220515,
+"commit":"a4c0534","openwrt":"25.12.6","target":"ramips/mt76x8","profile":"cudy_tr1200-v1",
+"date":"2026-12-22T05:15:05Z"}` (220 B; B stamp date `05:15:38Z`, generic `05:16:09Z`);
 `/etc/travelcat/ota.pubkey` byte-identical to
 `keys/ota.pubkey` (sha256 `777c144c35e119f95d23ad6e06c80dde848d94fb67fc80bc198291a568332eaa`,
 fingerprint `80c43204c820806d`); `/etc/config/travelcat` `ota_url` =
